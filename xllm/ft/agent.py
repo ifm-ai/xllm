@@ -50,6 +50,7 @@ from xllm.ft.progress import PROGRESS_ENV, Progress, progress_path
 from xllm.ft.replica import (DUMP_LOAD_EXIT, NO_COMMON_STEP_EXIT, NODE_FAULT_EXIT, PEER_FAULT_EXIT, dump_files,
                              job_slot_dir, meta_path, slot_path, valid_steps)
 from xllm.ft.scheduler import SlurmMailbox, mailbox_dir
+from xllm.ft.sizing import SIZING_EXIT
 from xllm.ft.spare_check import run_spare_check
 
 logger = logging.getLogger()
@@ -654,6 +655,8 @@ class Agent:
             failed = [(i, c) for i, c in enumerate(codes) if c not in (None, 0)]
             if any(c == NODE_FAULT_EXIT for _, c in failed):  # the in-memory copies cannot work on this node
                 self.store.set(f"bad/{self.phys}", "UCC does not work for the in-memory copies on this node")
+            if failed and all(c == SIZING_EXIT for _, c in failed):
+                return "refused"
             if failed and not all(c == PEER_FAULT_EXIT for _, c in failed):  # else: the faulty node's agent requests
                 if any(c == NO_COMMON_STEP_EXIT for _, c in failed):
                     self.store.set(f"nocommon/{gen}", "1")  # memory cannot restore: next generation from disk
@@ -821,6 +824,7 @@ class Agent:
                 time.sleep(self.conf.hb_interval)
             self.store.set("finished", "1")
             t0 = time.monotonic()
+            self.write_finished_marker()
             # every registered agent that can still ack: not barred or lost, and not silent past the node deadline
             others = len([p for p in range(int(self.store.add("next_phys", 0))) if p != self.phys
                           and self.store.check([f"host/{p}"]) and self.get_or(f"spare/{p}", "") not in ("barred", "lost")
@@ -831,6 +835,15 @@ class Agent:
             self.wait_finished()
         logger.info(f"ft agent {self.phys}: run finished")
         return EXIT_FINISHED
+
+    def write_finished_marker(self):
+        """The sbatch script requeues the job unless this file exists (scripts/ft_train.sbatch)."""
+        job, restart = os.environ["FT_EPOCH"].split(":")
+        marker = Path(self.conf.dump_dir) / f"ft_finished.{job}.{restart}"
+        try:
+            marker.write_text(f"finished at generation {self.gen()}\n")
+        except OSError as e:  # the run did finish; without the marker the script requeues once more, from disk
+            logger.error(f"ft leader: could not write {marker} ({e})")
 
     def wait_finished(self):
         while not self.store.check(["finished"]):  # raises if the leader is gone before it finished
@@ -910,6 +923,10 @@ class Agent:
                 outcome = self.monitor(gen)
                 if outcome == "finished":
                     return self.finish()
+                if outcome == "refused":  # a configuration error: the job ends and is not requeued
+                    self.kill()
+                    self.store.set("end", "the ft sizing gate refused ft (see the trainers' log)")
+                    return SIZING_EXIT
                 self.state("exiting", gen)
                 if not self.kill():
                     self.store.set("end", f"physical node {self.phys}: a trainer survived SIGKILL")
