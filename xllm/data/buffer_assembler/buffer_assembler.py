@@ -102,9 +102,12 @@ class BufferAssembler:
                               (encode_packed_seqs)
       - next_refill_state   : the streamer, packer, token-credit, consumed-span and RNG states
                               the next refill starts from, captured when it was started
-      A reload with both puts these back instead of re-reading and re-tokenizing the
-      active slot's data; it reaches the same state, so the batches that follow are the
-      same. A state without them (older checkpoints) is reloaded by the rebuild.
+      - fast_restore_key    : the sequence length, source budgets (in refill order) and packer
+                              they were packed with
+      A reload with these and the same key puts them back instead of re-reading and
+      re-tokenizing the active slot's data; it reaches the same state, so the batches that
+      follow are the same. A state without them (older checkpoints), or saved by a loader
+      configured differently (e.g. another seq_len or data mix), is reloaded by the rebuild.
     """
 
     def __init__(
@@ -436,7 +439,17 @@ class BufferAssembler:
                     "rng_state": self._next_rng_state,
                 })
                 state["active_seqs"] = encode_packed_seqs(self._buffers[self._active][state["popping_idx"]:])
+                state["fast_restore_key"] = self._fast_restore_key()
             return state
+
+    def _fast_restore_key(self) -> Dict[str, Any]:
+        # the saved sequences are valid only for the loader that packed them: sequence length, sources, their
+        # weights, order and buffer size (ds_budgets), and packer
+        return {
+            "seq_len": self.seq_len,
+            "ds_budgets": list(self.ds_budgets.items()),
+            "packer": type(self.packer).__name__,
+        }
 
     def _popped_spans(self) -> ConsumedSpans:
         """Token spans of the active slot's popped sequences: what the model trained on since its refill."""
@@ -532,7 +545,8 @@ class BufferAssembler:
     def set_state(self, state: Dict[str, Any]) -> None:
         self._wait_prefetch()
         state = self._adapt_to_mix(state)
-        if "active_seqs" in state and "next_refill_state" in state:
+        if "active_seqs" in state and "next_refill_state" in state \
+                and state.get("fast_restore_key") == self._fast_restore_key():
             self._set_state_fast(state)
             return
 
