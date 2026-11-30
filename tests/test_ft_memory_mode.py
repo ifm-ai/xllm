@@ -49,9 +49,28 @@ def test_ft_trainer_ignores_sigusr1(monkeypatch):
     saved = signal.getsignal(signal.SIGUSR1)
     try:
         signal.signal(signal.SIGUSR1, lambda *a: None)  # as xLLM's init_signal_handler() leaves it
-        cfg = types.SimpleNamespace(ft=types.SimpleNamespace(slot_dir="/x", k=0, mtbf_sys=1.0, copy_transport="ucc",
-                                                         ucx_net_devices="", copy_send_fraction=0.5), dcp_for_optimizer=False)
+        cfg = types.SimpleNamespace(ft=types.SimpleNamespace(enabled=True, slot_dir="/x", k=0, mtbf_sys=1.0,
+                                                         copy_transport="ucc", ucx_net_devices="",
+                                                         copy_send_fraction=0.5), dcp_for_optimizer=False)
         trainer.FtTrainer(cfg, None, None)
         assert signal.getsignal(signal.SIGUSR1) is signal.SIG_IGN
     finally:
         signal.signal(signal.SIGUSR1, saved)
+
+
+def test_a_memory_restart_copies_without_waiting_for_the_gpu_check(monkeypatch):
+    import types
+
+    import xllm.ft.trainer as trainer
+    from xllm.ft.sizing import GpuPeakRecorder
+
+    monkeypatch.setattr(trainer, "startup_gate", lambda *a: GpuPeakRecorder())
+    monkeypatch.setattr(trainer, "Replica", lambda *a: None)
+    monkeypatch.setattr(trainer, "gpus_per_node", lambda: 8)
+    cfg = types.SimpleNamespace(ft=types.SimpleNamespace(enabled=True, slot_dir="/x", k=0, mtbf_sys=1.0,
+                                                         copy_transport="ucc", ucx_net_devices="",
+                                                         copy_send_fraction=0.5), dcp_for_optimizer=False)
+    monkeypatch.setenv("FT_RESTORE", "disk")
+    assert not trainer.FtTrainer(cfg, None, None).gpu_peak.copies_allowed  # first start: after the GPU check
+    monkeypatch.setenv("FT_RESTORE", "memory")
+    assert trainer.FtTrainer(cfg, None, None).gpu_peak.copies_allowed

@@ -65,6 +65,10 @@ class FtTrainer:
         ignore_requeue_signal()  # already done at startup by train.py; also for a trainer built another way
         # sizing gate: host memory now, GPU memory after the first steps
         self.gpu_peak = startup_gate(model, optimizer, str(job_slot_dir(cfg.ft.slot_dir)), cfg.dcp_for_optimizer)
+        if memory_restart(cfg):
+            # the copies a memory restart restores from passed the GPU check in an earlier generation of this run,
+            # with this model on these GPUs: copy from the first step (the check of the first steps still runs)
+            self.gpu_peak.allowed = True
         gloo_ifname = rail_netdev(rail_nic(get_local_rank(), cfg.ft.ucx_net_devices))  # gloo fallback only
         self.replica = Replica(model, optimizer, cfg.ft.slot_dir, cfg.ft.k, cfg.ft.mtbf_sys, gpus_per_node(),
                                self.gpu_peak, cfg.ft.copy_transport, gloo_ifname,
