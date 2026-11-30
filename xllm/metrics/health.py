@@ -64,6 +64,11 @@ _GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS = (
 # the sublayer's own output. Only "post_ffn", the layer output, is required; any other point is
 # presence-driven, like kq: every layer records it or no layer does. On MoE and MoVA layers
 # "post_ffn" is after the MoE.
+#
+# Every decoder block has to record every point, in its unfused forward and in its fused
+# autograd.Function alike. A model built only from blocks that do not record a point logs no keys
+# for it, silently; a model mixing blocks that do and do not records it for some layers only,
+# which skips all health metrics on every sampled step, with a warning.
 _ACTIVATION_POINTS = ("post_attention", "post_ffn")
 _REQUIRED_ACTIVATION_POINT = "post_ffn"
 _MatrixParameterPaths = Tuple[Tuple[str, str], ...]
