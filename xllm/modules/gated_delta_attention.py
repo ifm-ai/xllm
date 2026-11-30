@@ -37,6 +37,7 @@ from xllm.modules.fused_ops import (
 )
 from xllm.utils import get_init_fn
 from xllm.optim.muon_spec import register_muon
+from xllm.optim.roles import register_role
 
 
 class GatedDeltaAttention(nn.Module):
@@ -71,6 +72,7 @@ class GatedDeltaAttention(nn.Module):
         timenorm_backend: str = 'cub',
         timenorm_eps: float = 1e-5,
         rmsnorm_eps: float = 1e-6,
+        stream_eps_scale: float = 1.0,
         apply_bias_term: bool = False,
         memory_efficient_norm: bool = False,
         residual_func: str = 'base',
@@ -118,7 +120,7 @@ class GatedDeltaAttention(nn.Module):
 
         self.timenorm = TimestepDecayNorm(
             mdim, timenorm_num_groups, timenorm_beta1, timenorm_beta2,
-            eps=timenorm_eps, backend=timenorm_backend,
+            eps=timenorm_eps * stream_eps_scale, backend=timenorm_backend,
             memory_efficient=memory_efficient_norm
         )
 
@@ -267,7 +269,7 @@ class GatedDeltaAttention(nn.Module):
 
         self.residual = build_residual(
             residual_func, 2 * layer_id + 1, mdim, num_heads=residual_heads,
-            num_features=hdim, eps=rmsnorm_eps, init_std=init_std
+            num_features=hdim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
         )
 
         # Muon (xllm/optim/muon.py): one Newton-Schulz block per head (each of a kv head's two softdelta
@@ -280,6 +282,13 @@ class GatedDeltaAttention(nn.Module):
         if self.forget_gate is not None:
             register_muon(self.forget_gate, layout="m (h d)", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wo, tp_dim=1)
+
+        # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values); biases,
+        # norm gains and the depthwise causal-conv kernels are the blocks' vectors
+        for module in (self.wv, self.wr, self.q_conv, self.k_conv, self.v_conv, self.timenorm):
+            register_role(module, "bias", "hidden_vector")
+        for module in (self.q_conv, self.k_conv, self.v_conv, self.timenorm, self.query_norm, self.key_norm):
+            register_role(module, "weight", "hidden_vector")
 
     def _receive_prev_count(self, x, bos_mask):
         bsz, seq_len, _ = x.size()
