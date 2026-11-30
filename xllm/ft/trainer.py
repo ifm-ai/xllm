@@ -27,7 +27,7 @@ def prepare_log_dir(cfg):
 class FtTrainer:
     def __init__(self, cfg, model, optimizer):
         # sizing gate: host memory now, GPU memory after the first steps
-        self.gpu_peak = startup_gate(model, cfg.ft.slot_dir, cfg.dcp_for_optimizer)
+        self.gpu_peak = startup_gate(model, optimizer, cfg.ft.slot_dir, cfg.dcp_for_optimizer)
 
     def step_start(self, step: int):
         self.gpu_peak.record(step)
