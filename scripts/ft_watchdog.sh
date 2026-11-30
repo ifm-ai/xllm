@@ -73,7 +73,7 @@ leader_silent() {  # sets silent: seconds since the leader's renewal counter las
 
 cleanup() {  # the batch script's cleanup of the RAM copies, best effort: srun may not work from outside the job
   timeout 300 srun --jobid "$JOB" --overlap --ntasks-per-node=1 ${LAUNCH:-} \
-    bash -c "rm -rf ${FT_SLOT_DIR:-/dev/shm/xllm_ft}/ft_${JOB}_*" >/dev/null 2>&1 || say "could not free the RAM copies"
+    bash -c "rm -rf ${FT_SLOT_DIR:-/dev/shm/xllm_ft}/job_${JOB} ${FT_SLOT_DIR:-/dev/shm/xllm_ft}/ft_${JOB}_*" >/dev/null 2>&1 || say "could not free the RAM copies"
 }
 
 say() { echo "ft watchdog $(hostname) $(date +%T): $*" >&2; }

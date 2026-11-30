@@ -35,7 +35,8 @@ def test_train_script_invariants():
     assert step.split("\n")[1].rstrip().endswith("&")  # in the background, so a USR1 interrupts the wait
     assert step.split("\n")[2].startswith("wait $!")
     assert "trap '' USR1" in step  # no second requeue after the run is over
-    assert 'timeout 300 srun --overlap --ntasks-per-node=1 $LAUNCH bash -c "rm -rf $FT_SLOT_DIR/ft_' in text
+    assert ('timeout 300 srun --overlap --ntasks-per-node=1 $LAUNCH bash -c '
+            '"rm -rf $FT_SLOT_DIR/job_${SLURM_JOB_ID} $FT_SLOT_DIR/ft_${SLURM_JOB_ID}_*"') in text  # slots and progress
     spare = SPARE.read_text()
     assert "set -u" in spare and "${LAUNCH:-}" in spare and "--wait=0" in spare
 

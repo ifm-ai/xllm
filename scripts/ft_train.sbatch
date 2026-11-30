@@ -46,7 +46,7 @@ echo "$RESTART" > "$MAILBOX/.run.$$" && mv -f "$MAILBOX/.run.$$" "$MAILBOX/run" 
 cleanup() {
   touch "$MAILBOX/stop"                                     # the helper cancels the refill jobs it submitted
   # RAM copies are never reused; same container as the trainers, so the same /dev/shm; bounded, so a requeue still fits
-  timeout 300 srun --overlap --ntasks-per-node=1 $LAUNCH bash -c "rm -rf $FT_SLOT_DIR/ft_${SLURM_JOB_ID}_*"
+  timeout 300 srun --overlap --ntasks-per-node=1 $LAUNCH bash -c "rm -rf $FT_SLOT_DIR/job_${SLURM_JOB_ID} $FT_SLOT_DIR/ft_${SLURM_JOB_ID}_*"
 }
 requeue_or_fail() {
   trap '' USR1                                              # one requeue, even if a USR1 comes during the cleanup
