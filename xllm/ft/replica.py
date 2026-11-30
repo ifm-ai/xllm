@@ -448,6 +448,12 @@ def newest_slot(path_of_slot: Callable[[int], Path], rank: int) -> Optional[int]
     return steps[max(steps)] if steps else None
 
 
+def drop_newer(path_of_slot: Callable[[int], Path], rank: int, step: int):
+    for s, slot in valid_steps(path_of_slot, rank).items():
+        if s > step:
+            invalidate(path_of_slot(slot))
+
+
 @torch.no_grad()
 def init_optimizer_state(model: torch.nn.Module, optimizer: torch.optim.Optimizer):
     """Creates the optimizer state with its real shapes, sharding and devices (it is overwritten right after).
@@ -520,34 +526,44 @@ def restore(replica: Replica) -> Optional[Dict[str, Any]]:
         logger.error(f"ft: no in-memory step held by every rank (this rank holds {sorted(candidates or [])})")
         return None
 
+    # copies newer than the agreed step belong to a run that is abandoned now: never offer them again
+    drop_newer(lambda s: slot_path(replica.slot_dir, "own", rank, s), rank, step)
+    if replica.peer_src is not None:
+        drop_newer(lambda s: slot_path(replica.slot_dir, "peer", replica.peer_src, s), replica.peer_src, step)
+
     init_optimizer_state(replica.model, replica.optimizer)
     tensors = state_tensors(replica.model, replica.optimizer)
     nbytes = sum(t.numel() * t.element_size() for t in tensors)
-    if holder_of:  # send the held copy and its metadata to the rank that now owns that state
+    group = replica.host_group
+    if holder_of:  # send the held copy and its metadata, host to host, to the rank that now owns that state
         path = slot_path(replica.slot_dir, "peer", replica.peer_src, held[step])
-        payload = torch.from_file(str(path), shared=False, size=path.stat().st_size, dtype=torch.uint8).cuda()
-        meta = torch.frombuffer(bytearray(meta_path(path).read_bytes()), dtype=torch.uint8).cuda()
-        sizes = torch.tensor([payload.numel(), meta.numel()], device="cuda")
-        dist.send(sizes, replica.peer_src, group=replica.group)
-        dist.send(payload, replica.peer_src, group=replica.group)
-        dist.send(meta, replica.peer_src, group=replica.group)
-    if node_replaced:
-        sizes = torch.empty(2, dtype=torch.int64, device="cuda")
-        dist.recv(sizes, replica.peer_of, group=replica.group)
-        payload = torch.empty(int(sizes[0].item()), dtype=torch.uint8, device="cuda")
-        meta_t = torch.empty(int(sizes[1].item()), dtype=torch.uint8, device="cuda")
-        dist.recv(payload, replica.peer_of, group=replica.group)
-        dist.recv(meta_t, replica.peer_of, group=replica.group)
-        meta = pickle.loads(bytes(meta_t.cpu().numpy()))
-    else:
-        path = slot_path(replica.slot_dir, "own", rank, own[step])
-        payload = torch.from_file(str(path), shared=False, size=path.stat().st_size, dtype=torch.uint8).cuda()
-        meta = read_meta(path)
+        payload = torch.from_file(str(path), shared=False, size=path.stat().st_size, dtype=torch.uint8)
+        meta_t = torch.frombuffer(bytearray(meta_path(path).read_bytes()), dtype=torch.uint8)
+        dist.send(torch.tensor([payload.numel(), meta_t.numel()]), replica.peer_src, group=group, tag=0)
+        dist.send(payload, replica.peer_src, group=group, tag=1)
+        dist.send(meta_t, replica.peer_src, group=group, tag=2)
+    if node_replaced:  # receive it straight into an own slot: this rank has its own copy again
+        sizes = torch.empty(2, dtype=torch.int64)
+        dist.recv(sizes, replica.peer_of, group=group, tag=0)
+        assert int(sizes[0]) == nbytes, "the held copy does not match the training state"
+        path = slot_path(replica.slot_dir, "own", rank, 0)
+        buf = reserve_slot(path, nbytes)
+        invalidate(path)
+        meta_t = torch.empty(int(sizes[1]), dtype=torch.uint8)
+        dist.recv(buf, replica.peer_of, group=group, tag=1)
+        dist.recv(meta_t, replica.peer_of, group=group, tag=2)
+        publish(path, bytes(meta_t.numpy()))
+        own = {step: 0}
+        del buf
+    path = slot_path(replica.slot_dir, "own", rank, own[step])
+    payload = torch.from_file(str(path), shared=False, size=path.stat().st_size, dtype=torch.uint8)
+    meta = read_meta(path)
     assert meta["step"] == step and meta["rank"] == rank and meta["nbytes"] == nbytes == payload.numel()
-    unpack(tensors, payload)
-    replica.own_newest = None if node_replaced else own[step]  # the next copies keep the restored ones
-    if holder_of:
-        replica.peer_newest = held[step]
+    unpack(tensors, payload)  # tensor by tensor from the host: no full-size buffer on the GPU
+    replica.own_newest = own[step]  # the next copies keep the restored ones
+    if replica.peer_src is not None:
+        replica.peer_newest = newest_slot(lambda s: slot_path(replica.slot_dir, "peer", replica.peer_src, s),
+                                          replica.peer_src)
     replica.force_copy = True  # after the first good step, copy at once: fresh copies everywhere
     logger.info(f"ft: restored step {step} from memory{' (state received from its holder)' if node_replaced else ''}")
     return meta["training_state"]

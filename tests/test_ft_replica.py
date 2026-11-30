@@ -252,3 +252,14 @@ def test_the_copy_holds_the_state_of_the_copy_step_and_publishes_its_metadata_la
     assert events[-1][1] == slot_path(str(tmp_path), "own", 0, 1).name and r.own_newest == 1
     assert r._hold(r.timings[0]) >= r.timings[0]["host_s"]
     r.close()
+
+
+def test_a_restore_drops_the_copies_newer_than_the_agreed_step(tmp_path):
+    from xllm.ft.replica import drop_newer
+
+    path = lambda s: slot_path(str(tmp_path), "own", 2, s)  # noqa: E731
+    for slot, step in ((0, 30), (1, 40)):
+        reserve_slot(path(slot), 8)
+        publish(path(slot), pickle.dumps({"step": step, "epoch": run_epoch(), "rank": 2}))
+    drop_newer(path, 2, 30)  # another rank lacked step 40
+    assert valid_steps(path, 2) == {30: 0}
