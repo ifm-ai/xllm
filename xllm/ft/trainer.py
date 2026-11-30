@@ -73,8 +73,11 @@ class FtTrainer:
         # a send through the GPU's NCCL rail competes with NCCL: pace it; through a NIC NCCL does not use, it goes
         # as fast as it can (measured: no cost to the training)
         send_fraction = cfg.ft.copy_send_fraction if is_rail(get_local_rank(), nic) else 0.0
+        # UCC on this node alone is tested by the first local rank of each NIC (the test starts two processes)
+        local = get_local_rank()
+        first = local == min(i for i in range(gpus_per_node()) if rail_nic(i, cfg.ft.ucx_net_devices) == nic)
         self.replica = Replica(model, optimizer, cfg.ft.slot_dir, cfg.ft.k, cfg.ft.mtbf_sys, gpus_per_node(),
-                               self.gpu_peak, send_fraction)
+                               self.gpu_peak, send_fraction, first)
         self.progress = Progress.for_trainer()  # None when ft runs without the agent
 
     def restore(self, cfg) -> Dict[str, Any]:

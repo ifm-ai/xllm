@@ -19,6 +19,9 @@ import logging
 import math
 import os
 import pickle
+import socket
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -208,38 +211,141 @@ def new_rings(rings: List[List[int]], backend: str):
 
 
 class CopyTransportError(RuntimeError):
-    """UCC did not start on every rank: no in-memory copies."""
+    """
+    UCC did not start on every rank: no in-memory copies. faulty_nodes are the logical nodes found at fault (their
+    copies cannot work there: replace them); empty when no node can be blamed (no UCC in this torch, or a fault the
+    check cannot place), which no node swap fixes.
+    """
+
+    def __init__(self, message: str, faulty_nodes: Set[int] = frozenset()):
+        super().__init__(message)
+        self.faulty_nodes = sorted(faulty_nodes)
 
 
-def host_group(rings: List[List[int]], peer_of: int, peer_src: int):
+def faulty_nodes(checks: List[List[int]], gpus_per_node: int) -> Optional[Set[int]]:
+    """
+    The nodes at fault from each rank's UCC check, [local error, received from the previous node, received from the
+    next node]: a rank that could not start UCC, or received from neither neighbour, puts its node at fault (its
+    neighbours each miss one direction only). None when ranks failed but no node can be blamed: with two nodes the
+    previous and the next are the same node, a broken link between two working nodes fails one direction on each
+    side, and every node at fault is a cause no swap fixes (e.g. no UCC in this torch).
+    """
+    nodes = len(checks) // gpus_per_node
+    failed, bad = False, set()
+    for rank, (error, from_prev, from_next) in enumerate(checks):
+        if error or not (from_prev and from_next):
+            failed = True
+        if error or (nodes > 2 and not from_prev and not from_next):
+            bad.add(rank // gpus_per_node)
+    if not failed:
+        return set()
+    return bad if bad and len(bad) < nodes else None
+
+
+UCC_PAIR_CHILD = (
+    "import datetime, sys, torch, torch.distributed as d; r = int(sys.argv[1]); "
+    "s = d.TCPStore('127.0.0.1', int(sys.argv[2]), 2, r == 0, timeout=datetime.timedelta(seconds=60)); "
+    "d.init_process_group('ucc', rank=r, world_size=2, store=s); "
+    "w = [d.isend(torch.zeros(1, dtype=torch.int64), 1 - r), d.irecv(torch.zeros(1, dtype=torch.int64), 1 - r)]; "
+    "[x.wait() for x in w]; d.destroy_process_group()"
+)
+
+
+def ucc_alone(timeout: float) -> str:
+    """
+    UCC on this node alone, with this rank's UCX settings (its NIC, UCX_NET_DEVICES): two child processes exchange
+    8 bytes over UCC, through the NIC (shared memory excluded unless UCX_TLS is set). '' when it works, else why not.
+    A node whose UCX cannot start fails here without its peers. In children, because torch shares one UCC context
+    among a process's UCC groups, created with the first one, and a crash there (measured: SIGSEGV for a NIC that is
+    missing) cannot take this rank down. A one-rank group does not do: UCC then needs no network and passes.
+    """
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = dict(os.environ)
+    env.setdefault("UCX_TLS", "^sm")
+    procs = [subprocess.Popen([sys.executable, "-c", UCC_PAIR_CHILD, str(r), str(port)], env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for r in (0, 1)]
+    try:
+        errs = [p.communicate(timeout=timeout)[1] for p in procs]
+    except subprocess.TimeoutExpired:
+        for p in procs:
+            p.kill()
+        return f"UCC on this node alone did not finish in {timeout:.0f} s"
+    if all(p.returncode == 0 for p in procs):
+        return ""
+    lines = [line for err in errs for line in err.splitlines() if line.strip()]
+    return f"UCC on this node alone failed (exit codes {[p.returncode for p in procs]}): {lines[-1] if lines else ''}"
+
+
+def host_group(rings: List[List[int]], peer_of: int, peer_src: int, gpus_per_node: int, self_test: bool = True):
     """
     The process group of the neighbour copies, over host memory: UCC, RDMA through the rank's NIC (see
-    xllm/ft/rail.py), without the GPU. One ring per GPU index. Collective over all ranks: when UCC is unavailable or
-    does not start on some rank, every rank raises (no slower transport is substituted).
+    xllm/ft/rail.py), without the GPU. One ring per GPU index. Collective over all ranks: when UCC does not work on
+    some rank, every rank raises CopyTransportError, with the nodes at fault (no slower transport is substituted).
     """
-    ok, group, why = 0, None, "this torch has no UCC"
+    found = {"error": 1, "from_prev": 0, "from_next": 0, "group": None, "why": "this torch has no UCC"}
+
+    def check():  # in a thread: a UCC that blocks inside setup (a peer that never joins) must not hang this rank
+        found["group"] = group = new_rings(rings, "ucc")
+        # UCC connects lazily: exchange 8 bytes with both neighbours now, so a broken transport shows here, and
+        # where (both directions fail only on the node at fault)
+        got = [torch.zeros(1, dtype=torch.int64) for _ in range(2)]
+        recvs = [dist.irecv(got[0], peer_src, group=group, tag=0), dist.irecv(got[1], peer_of, group=group, tag=1)]
+        sends = [dist.isend(torch.zeros(1, dtype=torch.int64), peer_of, group=group, tag=0),
+                 dist.isend(torch.zeros(1, dtype=torch.int64), peer_src, group=group, tag=1)]
+        deadline = timer() + HOST_GROUP_WARMUP_S
+        while not all(w.is_completed() for w in recvs + sends) and timer() < deadline:
+            time.sleep(0.01)
+        found.update(error=0, from_prev=int(recvs[0].is_completed()), from_next=int(recvs[1].is_completed()))
+
+    def in_thread(fn, timeout: float) -> str:
+        """Runs fn with a deadline: '' when it worked, else why not."""
+        out = [f"did not finish in {timeout:.0f} s"]
+
+        def run():
+            try:
+                fn()
+                out[0] = ""
+            except Exception as e:
+                out[0] = repr(e)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(timeout)
+        return out[0]
+
     if dist.is_ucc_available():
-        try:
-            group = new_rings(rings, "ucc")
-            # UCC connects lazily: move 8 bytes around the ring now, so a broken transport shows here
-            works = [dist.isend(torch.zeros(1, dtype=torch.int64), peer_of, group=group),
-                     dist.irecv(torch.zeros(1, dtype=torch.int64), peer_src, group=group)]
-            deadline = timer() + HOST_GROUP_WARMUP_S
-            while not all(w.is_completed() for w in works) and timer() < deadline:
-                time.sleep(0.01)
-            ok = int(all(w.is_completed() for w in works))
-            why = "" if ok else f"8 bytes did not reach the neighbour in {HOST_GROUP_WARMUP_S:.0f} s"
-        except Exception as e:
-            why = repr(e)
+        # first UCC on each rank alone, agreed over NCCL: a cross-node UCC setup with a peer whose UCC fails
+        # crashed the healthy ranks (SIGSEGV in ProcessGroupUCC::initComm when the peer's store connection reset)
+        found["why"] = ucc_alone(HOST_GROUP_WARMUP_S) if self_test else ""  # one rank per NIC and node tests it
+        found["error"] = int(bool(found["why"]))
+        local = torch.tensor([found["error"]], device="cuda", dtype=torch.int32)
+        every = torch.empty(dist.get_world_size(), device="cuda", dtype=torch.int32)
+        dist.all_gather_into_tensor(every, local)
+        if not every.any().item():
+            found["why"] = in_thread(check, HOST_GROUP_WARMUP_S + 30)
+            if found["why"]:
+                found.update(error=0, from_prev=0, from_next=0)
+        elif not found["error"]:  # UCC works alone here: not at fault, the cross-node check is skipped
+            found.update(from_prev=1, from_next=1)
+    error, from_prev, from_next, group, why = (found[k] for k in ("error", "from_prev", "from_next", "group", "why"))
+    if not why and not (from_prev and from_next):
+        why = (f"8 bytes from the {'previous' if not from_prev else 'next'} node"
+               f"{' and the next' if not from_prev and not from_next else ''} did not arrive in "
+               f"{HOST_GROUP_WARMUP_S:.0f} s")
     if why:
-        logger.error(f"ft: UCC did not start for the in-memory copies: {why}")
-    agreed = torch.tensor([ok], device="cuda")
-    dist.all_reduce(agreed, op=dist.ReduceOp.MIN)
-    if not agreed.item():
-        raise CopyTransportError("ft: UCC did not start on every rank; the in-memory copies need it (see the trainers' "
-                                 "log)")
-    logger.info("ft: neighbour copies over UCC")
-    return group
+        logger.error(f"ft: UCC does not work for the in-memory copies of this rank: {why}")
+    mine = torch.tensor([error, from_prev, from_next], device="cuda", dtype=torch.int32)
+    every = torch.empty(3 * dist.get_world_size(), device="cuda", dtype=torch.int32)
+    dist.all_gather_into_tensor(every, mine)
+    bad = faulty_nodes(every.view(-1, 3).tolist(), gpus_per_node)
+    if bad == set():
+        logger.info("ft: neighbour copies over UCC")
+        return group
+    if bad is None:
+        raise CopyTransportError("ft: UCC does not work for the in-memory copies and no node can be blamed (see the "
+                                 "trainers' log)")
+    raise CopyTransportError(f"ft: UCC does not work for the in-memory copies on logical node(s) {sorted(bad)}", bad)
 
 
 class Replica:
@@ -253,6 +359,7 @@ class Replica:
         gpus_per_node: int,
         gpu_peak: GpuPeakRecorder,
         send_fraction: float = 0.0,
+        ucc_self_test: bool = True,
     ):
         self.model, self.optimizer = model, optimizer
         self.send_fraction = send_fraction  # pace of the neighbour copy, see send_rate()
@@ -271,7 +378,7 @@ class Replica:
         self.host_group = None  # the neighbour copies, over host memory
         if multi_node:
             rings = [list(range(i, self.world, gpus_per_node)) for i in range(gpus_per_node)]
-            self.host_group = host_group(rings, self.peer_of, self.peer_src)
+            self.host_group = host_group(rings, self.peer_of, self.peer_src, gpus_per_node, ucc_self_test)
         self.device = torch.cuda.current_device()
         self.stream = torch.cuda.Stream()
         # the slot each kind of copy wrote last (the next copy overwrites the other one)

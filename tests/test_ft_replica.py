@@ -167,9 +167,37 @@ def test_ft_stops_on_every_rank_without_ucc(monkeypatch):
     import xllm.ft.replica as rep
 
     monkeypatch.setattr(rep.dist, "is_ucc_available", lambda: False)
-    monkeypatch.setattr(rep.dist, "all_reduce", lambda t, op=None, group=None: None)
-    with pytest.raises(rep.CopyTransportError, match="UCC did not start"):
-        rep.host_group([[0, 1]], 1, 1)  # no slower transport is substituted
+    monkeypatch.setattr(rep.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(rep.dist, "all_gather_into_tensor", lambda out, t, group=None: out.copy_(t))
+    with pytest.raises(rep.CopyTransportError, match="no node can be blamed") as e:
+        rep.host_group([[0]], 0, 0, 1)  # no slower transport is substituted
+    assert e.value.faulty_nodes == []  # no UCC anywhere: no node swap fixes it
+
+
+def test_ucc_alone_tells_a_broken_ucx_apart(monkeypatch):
+    import torch.distributed as dist
+
+    from xllm.ft.replica import ucc_alone
+
+    if not dist.is_ucc_available():
+        pytest.skip("torch built without UCC")
+    assert ucc_alone(120) == ""
+    monkeypatch.setenv("UCX_TLS", "ft_test_no_such_transport")
+    assert "failed" in ucc_alone(120)
+
+
+def test_the_node_whose_ucc_fails_is_found():
+    from xllm.ft.replica import faulty_nodes
+
+    ok, g = [0, 1, 1], 2
+    assert faulty_nodes([ok] * 8, g) == set()  # 4 nodes of 2 ranks, all fine
+    # node 2's NIC is down: its ranks receive from neither neighbour, nodes 1 and 3 each miss one direction
+    checks = [ok] * 2 + [[0, 1, 0]] * 2 + [[0, 0, 0]] * 2 + [[0, 0, 1]] * 2
+    assert faulty_nodes(checks, g) == {2}
+    assert faulty_nodes([ok] * 6 + [[1, 0, 0], ok], g) == {3}  # UCC failed to start on one rank of node 3
+    assert faulty_nodes([ok] * 2 + [[0, 1, 0]] * 2 + [[0, 0, 1]] * 2 + [ok] * 2, g) is None  # a link, not a node
+    assert faulty_nodes([[0, 0, 0]] * 4, g) is None  # two nodes: the previous and the next are the same node
+    assert faulty_nodes([[1, 0, 0]] * 8, g) is None  # every node: no swap fixes it
 
 
 def test_ranks_agree_on_the_newest_step_they_all_hold():
