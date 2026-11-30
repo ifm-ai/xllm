@@ -6,13 +6,18 @@ UCX picks NICs on its own and does not know which GPU a rank drives: all ranks o
 the NIC that shares the closest PCIe switch with its GPU, found from the PCI topology in sysfs, the one NCCL picks.
 """
 
+import fcntl
 import logging
 import os
 import re
+import socket
+import struct
 from pathlib import Path
 from typing import Dict, List, Optional
 
 logger = logging.getLogger()
+
+SIOCGIFADDR = 0x8915
 
 
 def pci_path(sysfs: Path, bdf: str) -> List[str]:
@@ -82,3 +87,20 @@ def pin_ucx_rail(local_rank: int, override: str = ""):
         os.environ["UCX_NET_DEVICES"] = f"{nic}:1"
         logger.info(f"ft: in-memory copies of local rank {local_rank} go through {nic}")
 
+
+def ipv4(ifname: str) -> Optional[str]:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            addr = fcntl.ioctl(s.fileno(), SIOCGIFADDR, struct.pack("256s", ifname[:15].encode()))
+        except OSError:
+            return None
+    return socket.inet_ntoa(addr[20:24])
+
+
+def rail_netdev(nic: Optional[str], sysfs: Path = Path("/sys")) -> Optional[str]:
+    """The IPoIB interface of the NIC, if it has an IPv4 address (for gloo)."""
+    if nic is None:
+        return None
+    net = sysfs / "class/infiniband" / nic / "device/net"
+    names = sorted(p.name for p in net.glob("*")) if net.is_dir() else []
+    return next((n for n in names if ipv4(n) is not None), None)

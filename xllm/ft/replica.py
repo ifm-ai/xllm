@@ -1,14 +1,16 @@
 """
 In-memory copies of the training state for in-allocation recovery (ft).
 
-Every k steps each rank packs its local training state on the GPU: parameters,
-optimizer state and persistent buffers, byte for byte. It keeps one copy in a
-RAM-backed slot on its own node and sends one to the rank G places ahead (the
-next node), which holds it for this rank. Each kind of copy alternates between
-two slots, A and B. A slot's metadata file is removed before the slot is
-overwritten and written last, so a copy cut off halfway never hides the
-previous one. The copy runs on its own CUDA stream, communicator and thread;
-when any rank is still writing the previous copy, all ranks skip this one.
+Every k steps each rank copies its local training state byte for byte into a RAM-backed slot on its own node: the
+persistent buffers at once (some change during the next backward, e.g. the MoE router bias), the parameters and
+optimizer state straight from the live tensors on a side CUDA stream. Those only change in the optimizer step, so
+the copy overlaps the next forward and backward, and the next optimizer step waits for it. The slot files are
+mapped and registered with CUDA once, so no staging buffer exists on the GPU or the host. A background thread then
+sends the slot host to host (UCC, or gloo) to the rank G places ahead (the same GPU on the next node), which
+receives it straight into the slot it holds for this rank. Each kind of copy alternates between two slots, A and
+B, overwriting the older one. A slot's metadata file is removed before the slot is overwritten and written last,
+so a copy cut off halfway never hides the previous one. When any rank is still sending the previous copy, all
+ranks skip this one.
 """
 
 import logging
@@ -16,6 +18,7 @@ import math
 import os
 import pickle
 import threading
+import time
 from pathlib import Path
 from timeit import default_timer as timer
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -23,9 +26,12 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import torch
 import torch.distributed as dist
 
+from xllm.distributed import get_local_synchronization
 from xllm.ft.sizing import GpuPeakRecorder
 
 logger = logging.getLogger()
+
+HOST_GROUP_WARMUP_S = 120.0  # a transport that does not move 8 bytes in this time is broken: fall back to gloo
 
 
 def run_epoch() -> Tuple[str, str]:
@@ -47,24 +53,124 @@ def local_tensor(t: torch.Tensor) -> torch.Tensor:
     return t.to_local() if hasattr(t, "to_local") else t
 
 
-def state_tensors(model: torch.nn.Module, optimizer: torch.optim.Optimizer) -> List[torch.Tensor]:
-    """The local tensors that make up a rank's training state, in a fixed order."""
-    out = []
+def nbytes(t: torch.Tensor) -> int:
+    return t.numel() * t.element_size()
+
+
+def state_parts(model: torch.nn.Module, optimizer: torch.optim.Optimizer) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+    """The local tensors that make up a rank's training state, in a fixed order: the parameters, each followed by
+    its optimizer state (both change only in the optimizer step), then the persistent buffers."""
+    params = []
     for p in model.parameters():
-        out.append(local_tensor(p))
+        params.append(local_tensor(p))
         state = optimizer.state.get(p, {})
-        out += [local_tensor(state[k]) for k in sorted(state) if isinstance(state[k], torch.Tensor)]
+        params += [local_tensor(state[k]) for k in sorted(state) if isinstance(state[k], torch.Tensor)]
+    buffers = []
     for module in model.modules():
         for name, buf in module.named_buffers(recurse=False):
             if buf is not None and name not in module._non_persistent_buffers_set:
-                out.append(local_tensor(buf))
-    return out
+                buffers.append(local_tensor(buf))
+    return params, buffers
 
 
-def pack(tensors: List[torch.Tensor], out: torch.Tensor) -> torch.Tensor:
-    # some state lives on the CPU (e.g. AdamW's per-parameter step); restore copies it back in place
-    flat = [t.detach().to(out.device).contiguous().reshape(-1).view(torch.uint8) for t in tensors]
-    return torch.cat(flat, out=out[: sum(f.numel() for f in flat)])
+def state_tensors(model: torch.nn.Module, optimizer: torch.optim.Optimizer) -> List[torch.Tensor]:
+    params, buffers = state_parts(model, optimizer)
+    return params + buffers
+
+
+def copy_to_host(tensors: List[torch.Tensor], out: torch.Tensor, off: int = 0) -> int:
+    """
+    Copies the tensors' bytes one after the other into the host buffer out, from offset off; returns the end offset.
+    CPU tensors (e.g. AdamW's per-parameter step) are copied at once; CUDA tensors are queued on the current stream,
+    asynchronously when out is pinned or registered, a non-contiguous one through a contiguous copy on its device.
+    """
+    for t in tensors:
+        t = t.detach()
+        n = nbytes(t)
+        if not t.is_contiguous():
+            t = t.contiguous()
+        out[off:off + n].copy_(t.reshape(-1).view(torch.uint8), non_blocking=t.is_cuda)
+        off += n
+    return off
+
+
+def invalidate(path: Path):
+    meta_path(path).unlink(missing_ok=True)  # the slot is invalid from here until publish()
+
+
+def publish(path: Path, meta: bytes):
+    """Marks a slot complete: its metadata is written last, atomically."""
+    mp = meta_path(path)
+    tmp = mp.with_suffix(".tmp")
+    tmp.write_bytes(meta)
+    os.replace(tmp, mp)
+
+
+def reserve_slot(path: Path, size: int) -> torch.Tensor:
+    """The slot file mapped in memory (writes go to the file), created with its space reserved if needed."""
+    if not path.exists() or path.stat().st_size != size:
+        invalidate(path)
+        with open(path, "wb") as f:
+            # reserve the space: on tmpfs a truncate does not, and a full /dev/shm would then kill the trainer with
+            # SIGBUS in a later copy instead of failing here
+            os.posix_fallocate(f.fileno(), 0, size)
+    return torch.from_file(str(path), shared=True, size=size, dtype=torch.uint8)
+
+
+def register(t: torch.Tensor):
+    """Pins host memory for asynchronous device-to-host copies (measured: about 0.25 s per GiB)."""
+    err = torch.cuda.cudart().cudaHostRegister(t.data_ptr(), t.numel(), 0)
+    if int(err) != 0:
+        raise RuntimeError(f"cudaHostRegister failed with {err}")
+
+
+def new_rings(rings: List[List[int]], backend: str):
+    """Every rank creates every ring, in the same order (torch names groups with local synchronization from a
+    per-rank count); returns this rank's ring."""
+    mine = None
+    for ring in rings:
+        group = dist.new_group(ring, backend=backend, use_local_synchronization=get_local_synchronization())
+        if dist.get_rank() in ring:
+            mine = group
+    return mine
+
+
+def host_group(transport: str, rings: List[List[int]], peer_of: int, peer_src: int, gloo_ifname: Optional[str]):
+    """
+    The process group of the neighbour copies, over host memory: UCC (RDMA through the rank's rail, see
+    xllm/ft/rail.py) or, when UCC is unavailable or does not start on every rank, gloo (TCP, over the rail's IPoIB
+    interface when it has an address). One ring per GPU index. Collective over all ranks.
+    """
+    ok, group = 0, None
+    if transport == "ucc" and dist.is_ucc_available():
+        try:
+            group = new_rings(rings, "ucc")
+            # UCC connects lazily: move 8 bytes around the ring now, so a broken transport shows here
+            works = [dist.isend(torch.zeros(1, dtype=torch.int64), peer_of, group=group),
+                     dist.irecv(torch.zeros(1, dtype=torch.int64), peer_src, group=group)]
+            deadline = timer() + HOST_GROUP_WARMUP_S
+            while not all(w.is_completed() for w in works) and timer() < deadline:
+                time.sleep(0.01)
+            ok = int(all(w.is_completed() for w in works))
+        except Exception as e:
+            logger.warning(f"ft: UCC did not start for the copies ({e!r})")
+    elif transport == "ucc":
+        logger.warning("ft: this torch has no UCC")
+    agreed = torch.tensor([ok], device="cuda")
+    dist.all_reduce(agreed, op=dist.ReduceOp.MIN)
+    if agreed.item():
+        logger.info("ft: neighbour copies over UCC")
+        return group
+    saved = os.environ.get("GLOO_SOCKET_IFNAME")
+    if gloo_ifname is not None:
+        os.environ["GLOO_SOCKET_IFNAME"] = gloo_ifname  # read when the group is built
+    try:
+        group = new_rings(rings, "gloo")
+    finally:
+        if gloo_ifname is not None:
+            os.environ.pop("GLOO_SOCKET_IFNAME") if saved is None else os.environ.update(GLOO_SOCKET_IFNAME=saved)
+    logger.info(f"ft: neighbour copies over gloo ({gloo_ifname or 'default interface'})")
+    return group
 
 
 class Replica:
@@ -77,6 +183,8 @@ class Replica:
         mtbf_sys: float,
         gpus_per_node: int,
         gpu_peak: GpuPeakRecorder,
+        transport: str = "ucc",
+        gloo_ifname: Optional[str] = None,
     ):
         self.model, self.optimizer = model, optimizer
         self.slot_dir = slot_dir
@@ -90,19 +198,78 @@ class Replica:
         self.gpus_per_node = gpus_per_node
         self.peer_of = (self.rank + gpus_per_node) % self.world if multi_node else None
         self.peer_src = (self.rank - gpus_per_node) % self.world if multi_node else None
-        self.group = dist.new_group(list(range(self.world)))  # never queued behind training collectives
+        # NCCL: the copy decisions
+        self.group = dist.new_group(list(range(self.world)), use_local_synchronization=get_local_synchronization())
+        self.host_group = None  # the neighbour copies, over host memory
+        if multi_node:
+            rings = [list(range(i, self.world, gpus_per_node)) for i in range(gpus_per_node)]
+            self.host_group = host_group(transport, rings, self.peer_of, self.peer_src, gloo_ifname)
+        self.device = torch.cuda.current_device()
         self.stream = torch.cuda.Stream()
-        self.busy = False
-        self.force_copy = False  # set by a memory restore: copy at the first allowed step
-        self.restored_slot: Optional[int] = None  # the forced copy goes to the other slot
-        self.thread: Optional[threading.Thread] = None
-        self.gpu_mine = self.gpu_recv = self.host_mine = self.host_recv = None
-        self.recv_nbytes = 0
-        self.probe: Optional[Dict[str, float]] = None  # auto k: timings of the first copy
         Path(slot_dir).mkdir(parents=True, exist_ok=True)
+        # the slot each kind of copy wrote last (the next copy overwrites the other one)
+        self.own_newest = newest_slot(lambda s: slot_path(slot_dir, "own", self.rank, s), self.rank)
+        self.peer_newest = None
+        if multi_node:
+            self.peer_newest = newest_slot(lambda s: slot_path(slot_dir, "peer", self.peer_src, s), self.peer_src)
+        self.nbytes = 0
+        self.own: List[torch.Tensor] = []  # the mapped slot files, own ones registered with CUDA
+        self.peer: List[torch.Tensor] = []
+        self.registered: List[torch.Tensor] = []
+        self.setup: Optional[threading.Thread] = None
+        self.ready = self.setup_failed = False
+        self.busy = False
+        self.pending: Optional[torch.cuda.Event] = None  # device-to-host copy that the next optimizer step waits for
+        self.stall: Optional[Tuple[torch.cuda.Event, torch.cuda.Event]] = None  # that wait, timed on the GPU
+        self.force_copy = False  # set by a memory restore: copy at the first allowed step
+        self.thread: Optional[threading.Thread] = None
+        self.timings: List[Dict[str, Any]] = []  # one per copy: step, host_s, stall_s, d2h_s, send_s
+        self.probe: Optional[Dict[str, Any]] = None  # auto k: the first copy and the step time around it
 
+    # ------------------------------------------------------------------ slots
+    def _start_setup(self):
+        """Maps the slot files and registers the own ones in the background (seconds per GiB); copies wait for it."""
+        self.nbytes = sum(nbytes(t) for t in state_tensors(self.model, self.optimizer))
+        self.setup = threading.Thread(target=self._setup, daemon=True)
+        self.setup.start()
+
+    def _setup(self):
+        t0 = timer()
+        try:
+            torch.cuda.set_device(self.device)
+            recv_nbytes = 0
+            if self.peer_of is not None:
+                # shards can differ in size between ranks: learn the size of the state this rank will hold
+                sizes = torch.tensor([self.nbytes, 0], dtype=torch.int64)
+                self._pair([sizes[:1]], [sizes[1:]])
+                recv_nbytes = int(sizes[1])
+            for s in (0, 1):
+                t = reserve_slot(slot_path(self.slot_dir, "own", self.rank, s), self.nbytes)
+                register(t)
+                self.registered.append(t)
+                self.own.append(t)
+            if self.peer_of is not None:
+                self.peer = [reserve_slot(slot_path(self.slot_dir, "peer", self.peer_src, s), recv_nbytes)
+                             for s in (0, 1)]
+            self.ready = True
+            if self.rank == 0:
+                logger.info(f"ft: copy slots of {self.nbytes / 2**30:.2f} GiB set up in {timer() - t0:.1f} s")
+        except Exception as e:  # e.g. /dev/shm full: the sizing gate should have refused ft
+            self.setup_failed = True
+            logger.error(f"ft: the copy slots could not be set up, in-memory copies stay off: {e!r}")
+
+    def _pair(self, sends: List[torch.Tensor], recvs: List[torch.Tensor]):
+        """Sends to peer_of and receives from peer_src at once, over the host group; tag i pairs the i-th tensors."""
+        works = [dist.isend(t, self.peer_of, group=self.host_group, tag=i) for i, t in enumerate(sends)]
+        works += [dist.irecv(t, self.peer_src, group=self.host_group, tag=i) for i, t in enumerate(recvs)]
+        for w in works:
+            w.wait()
+
+    # ------------------------------------------------------------------ copies
     def maybe_copy(self, step: int, training_state: Callable[[], Dict[str, Any]]):
         """Call after the optimizer and scheduler steps. Collective over all ranks."""
+        if self.setup is None:
+            self._start_setup()
         if not self.gpu_peak.copies_allowed:
             return
         forced = self.force_copy
@@ -112,143 +279,143 @@ class Replica:
             return
         elif self.k > 0 and step % self.k != 0:
             return
-        busy = torch.tensor([int(self.busy)], device="cuda")
-        dist.all_reduce(busy, op=dist.ReduceOp.MAX, group=self.group)
-        if busy.item():
-            logger.warning(f"ft: copy at step {step} skipped, the previous copy is still being written")
+        blocked = torch.tensor([int(self.busy), int(not self.ready)], device="cuda")
+        dist.all_reduce(blocked, op=dist.ReduceOp.MAX, group=self.group)
+        busy, unready = blocked.tolist()
+        if busy or unready:
+            why = "the previous copy is still being sent" if busy else "the slots are not set up"
+            logger.warning(f"ft: copy at step {step} skipped, {why}")
+            if forced:
+                self.force_copy = True
             return
-        self._start_copy(step, training_state(), forced)
+        self._start_copy(step, training_state())
 
     def _set_auto_k(self, step: int) -> bool:
-        """Auto k: copy once at the first allowed step, then k* = sqrt(2 C MTBF) / t from its measured cost."""
+        """Auto k: copy once at the first allowed step, then k* = sqrt(2 C MTBF) / t, with C the time that copy held
+        the training loop (not the background send)."""
         if self.probe is None:
-            self.probe = {"step": step, "t0": timer(), "copy_s": -1.0}
+            self.probe = {"step": step, "t0": timer(), "copy": None}
             return True
         busy = torch.tensor([int(self.busy)], device="cuda")  # every rank must take the same branch
         dist.all_reduce(busy, op=dist.ReduceOp.MAX, group=self.group)
         if busy.item():
             return False
         t = (timer() - self.probe["t0"]) / max(1, step - self.probe["step"])
-        cost = torch.tensor([self.probe["copy_s"], t], device="cuda", dtype=torch.float64)
+        copy = self.probe["copy"]
+        hold = self._hold(copy) if copy is not None else None
+        cost = torch.tensor([-1.0 if hold is None else hold, t], device="cuda", dtype=torch.float64)
         dist.all_reduce(cost, op=dist.ReduceOp.MAX, group=self.group)
         c, t = cost.tolist()
-        if c < 0:  # the probe copy failed on some rank: probe again
+        if c < 0:  # the probe copy was skipped: probe again
             self.probe = None
             return False
         self.k = max(1, int(math.sqrt(2 * c * self.mtbf_sys) / t))
-        logger.info(f"ft: copy cost {c:.2f} s, step {t:.3f} s, MTBF {self.mtbf_sys:.0f} s -> copy every {self.k} steps")
+        logger.info(f"ft: copy holds the loop {c:.3f} s, step {t:.3f} s, MTBF {self.mtbf_sys:.0f} s -> "
+                    f"copy every {self.k} steps")
         return False
 
-    def prepare(self, nbytes: int):
-        """Allocates the copy buffers and learns the size of the state this rank holds. Collective (pairs)."""
-        if self.gpu_mine is None:
-            self.gpu_mine = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
-            self.host_mine = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
-            if self.peer_of is not None:
-                # shards can differ in size between ranks: learn the size of the state this rank will hold
-                sizes = torch.tensor([nbytes, 0], device="cuda")
-                dist.batch_isend_irecv(
-                    [
-                        dist.P2POp(dist.isend, sizes[:1], self.peer_of, group=self.group),
-                        dist.P2POp(dist.irecv, sizes[1:], self.peer_src, group=self.group),
-                    ]
-                )[-1].wait()
-                torch.cuda.synchronize()
-                self.recv_nbytes = int(sizes[1].item())
-                self.gpu_recv = torch.empty(self.recv_nbytes, dtype=torch.uint8, device="cuda")
-                self.host_recv = torch.empty(self.recv_nbytes, dtype=torch.uint8, pin_memory=True)
+    def _hold(self, copy: Dict[str, Any]) -> Optional[float]:
+        """Seconds the copy held the training loop: issuing it, plus the wait at the next optimizer step (known once
+        that step ran on the GPU: call where the stream is drained)."""
+        if copy["stall_s"] is None and copy.get("stall") is not None:
+            start, end = copy.pop("stall")
+            end.synchronize()
+            copy["stall_s"] = start.elapsed_time(end) / 1e3
+        return None if copy["stall_s"] is None else copy["host_s"] + copy["stall_s"]
 
-    def _start_copy(self, step: int, training_state: Dict[str, Any], forced: bool = False):
-        if forced and self.restored_slot is not None:
-            slot = 1 - self.restored_slot  # keep the restored copy until the new one is complete
-        else:
-            slot = (step // self.k) % 2 if self.k > 0 else 0
-        tensors = state_tensors(self.model, self.optimizer)
-        nbytes = sum(t.numel() * t.element_size() for t in tensors)
-        self.prepare(nbytes)
-        assert nbytes == self.gpu_mine.numel(), "the training state changed size"
-        meta = pickle.dumps({"step": step, "epoch": run_epoch(), "rank": self.rank, "nbytes": nbytes,
+    def _start_copy(self, step: int, training_state: Dict[str, Any]):
+        t0 = timer()
+        if self.timings and self.rank == 0 and self._hold(self.timings[-1]) is not None:
+            last = self.timings[-1]
+            logger.info(f"ft: copy of step {last['step']} held the training loop {self._hold(last):.3f} s "
+                        f"({last['stall_s']:.3f} s at the optimizer step)")
+        slot = 0 if self.own_newest is None else 1 - self.own_newest
+        params, buffers = state_parts(self.model, self.optimizer)
+        assert sum(nbytes(t) for t in params + buffers) == self.nbytes, "the training state changed size"
+        meta = pickle.dumps({"step": step, "epoch": run_epoch(), "rank": self.rank, "nbytes": self.nbytes,
                              "training_state": training_state})
-        pack(tensors, self.gpu_mine)
+        out = self.own[slot]
+        invalidate(slot_path(self.slot_dir, "own", self.rank, slot))
+        # the buffers now (they come last): some change during the next backward
+        copy_to_host(buffers, out, sum(nbytes(t) for t in params))
+        torch.cuda.current_stream().synchronize()
+        # parameters and optimizer state change only in the optimizer step: copy them while the next step runs
         ready = torch.cuda.Event()
         ready.record()
-        works, meta_recv = [], None
         with torch.cuda.stream(self.stream):
             self.stream.wait_event(ready)
-            if self.peer_of is not None:
-                # the metadata size changes between copies: exchange it first (before the payload is queued,
-                # so reading it back does not wait for the device-to-host copy)
-                meta_t = torch.frombuffer(bytearray(meta), dtype=torch.uint8).cuda()
-                lens = torch.tensor([meta_t.numel(), 0], device="cuda")
-                dist.batch_isend_irecv(
-                    [
-                        dist.P2POp(dist.isend, lens[:1], self.peer_of, group=self.group),
-                        dist.P2POp(dist.irecv, lens[1:], self.peer_src, group=self.group),
-                    ]
-                )[-1].wait()
-                meta_recv = torch.empty(int(lens[1].item()), dtype=torch.uint8, device="cuda")
-            self.host_mine.copy_(self.gpu_mine, non_blocking=True)
-            if self.peer_of is not None:
-                works = dist.batch_isend_irecv(
-                    [
-                        dist.P2POp(dist.isend, self.gpu_mine, self.peer_of, group=self.group),
-                        dist.P2POp(dist.irecv, self.gpu_recv, self.peer_src, group=self.group),
-                        dist.P2POp(dist.isend, meta_t, self.peer_of, group=self.group),
-                        dist.P2POp(dist.irecv, meta_recv, self.peer_src, group=self.group),
-                    ]
-                )
-            sent = torch.cuda.Event()
-            sent.record(self.stream)
+            copy_to_host(params, out)
+            done = torch.cuda.Event()
+            done.record(self.stream)
+        self.pending = done
+        record = {"step": step, "host_s": timer() - t0, "stall_s": None, "d2h_s": None, "send_s": None}
+        self.timings.append(record)
+        if self.probe is not None and self.probe["copy"] is None:
+            self.probe["copy"] = record
         self.busy = True
-        self.thread = threading.Thread(
-            target=self._write, args=(slot, meta, works, meta_recv, sent, timer()), daemon=True
-        )
+        self.thread = threading.Thread(target=self._send, args=(slot, meta, done, t0, record), daemon=True)
         self.thread.start()
 
-    def _write(self, slot: int, meta: bytes, works, meta_recv, sent, t0: float):
+    def wait_copy(self):
+        """Call right before the optimizer step: it must not change the tensors while they are being copied. The
+        stream waits on the GPU, the host does not block; the wait is timed for the auto k."""
+        if self.pending is None:
+            return
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        torch.cuda.current_stream().wait_event(self.pending)
+        end.record()
+        self.timings[-1]["stall"] = (start, end)
+        self.pending = None
+
+    def _send(self, slot: int, meta: bytes, done: torch.cuda.Event, t0: float, record: Dict[str, Any]):
+        copied = None
         try:
-            self._write_slots(slot, meta, works, meta_recv, sent, t0)
+            done.synchronize()
+            record["d2h_s"] = timer() - t0
+            copied = meta
+            publish(slot_path(self.slot_dir, "own", self.rank, slot), meta)
+            self.own_newest = slot
         except Exception as e:  # e.g. /dev/shm full: this copy is lost (its meta was removed first), the next one retries
-            logger.error(f"ft: copy of step {pickle.loads(meta)['step']} failed: {e!r}")
+            logger.error(f"ft: own copy of step {pickle.loads(meta)['step']} failed: {e!r}")
+        try:
+            if self.peer_of is not None:
+                t1 = timer()
+                self._exchange(slot, copied)
+                record["send_s"] = timer() - t1
+            if self.rank == 0 and copied is not None:
+                logger.info(f"ft: copy of step {record['step']}: device to host in {record['d2h_s']:.2f} s, "
+                            f"sent in {record['send_s'] or 0:.2f} s")
+        except Exception as e:
+            logger.error(f"ft: neighbour copy of step {pickle.loads(meta)['step']} failed: {e!r}")
         finally:
             self.busy = False
 
-    def _write_slots(self, slot: int, meta: bytes, works, meta_recv, sent, t0: float):
-        with torch.cuda.stream(self.stream):
-            for w in works:
-                w.wait()
-            if self.peer_of is not None:
-                self.host_recv.copy_(self.gpu_recv, non_blocking=True)
-                meta_host = meta_recv.cpu()
-            done = torch.cuda.Event()
-            done.record(self.stream)
-        sent.synchronize()
-        done.synchronize()
-        write_slot(slot_path(self.slot_dir, "own", self.rank, slot), self.host_mine, meta)
-        if self.peer_of is not None:
-            write_slot(slot_path(self.slot_dir, "peer", self.peer_src, slot), self.host_recv, bytes(meta_host.numpy()))
-        if self.probe is not None and self.probe["copy_s"] < 0:
-            self.probe["copy_s"] = timer() - t0
-        if self.rank == 0:
-            logger.info(f"ft: copy of step {pickle.loads(meta)['step']} written in {timer() - t0:.2f} s")
+    def _exchange(self, slot: int, meta: Optional[bytes]):
+        """Sends this rank's copy to peer_of (meta None: its device-to-host copy failed, send nothing) and receives
+        peer_src's into the peer slot it holds for that rank."""
+        head = torch.tensor([-1 if meta is None else len(meta), 0], dtype=torch.int64)
+        self._pair([head[:1]], [head[1:]])
+        sends = [] if meta is None else [self.own[slot], torch.frombuffer(bytearray(meta), dtype=torch.uint8)]
+        recvs, path = [], None
+        if int(head[1]) >= 0:
+            pslot = 0 if self.peer_newest is None else 1 - self.peer_newest
+            path = slot_path(self.slot_dir, "peer", self.peer_src, pslot)
+            invalidate(path)
+            meta_in = torch.empty(int(head[1]), dtype=torch.uint8)
+            recvs = [self.peer[pslot], meta_in]
+        self._pair(sends, recvs)
+        if path is not None:
+            publish(path, bytes(meta_in.numpy()))
+            self.peer_newest = pslot
 
     def close(self):
-        if self.thread is not None:
-            self.thread.join()
-
-
-def write_slot(path: Path, data: torch.Tensor, meta: bytes):
-    mp = meta_path(path)
-    mp.unlink(missing_ok=True)  # the slot is invalid from here until the new metadata is in place
-    if not path.exists() or path.stat().st_size != data.numel():
-        with open(path, "wb") as f:
-            # reserve the space: on tmpfs a truncate does not, and a full /dev/shm would then kill the trainer with
-            # SIGBUS in the copy below instead of failing here (the caller loses this copy and the next one retries)
-            os.posix_fallocate(f.fileno(), 0, data.numel())
-    torch.from_file(str(path), shared=True, size=data.numel(), dtype=torch.uint8).copy_(data)
-    tmp = mp.with_suffix(".tmp")
-    tmp.write_bytes(meta)
-    os.replace(tmp, mp)
+        for thread in (self.setup, self.thread):
+            if thread is not None:
+                thread.join()
+        for t in self.registered:
+            torch.cuda.cudart().cudaHostUnregister(t.data_ptr())
+        self.registered, self.own, self.peer = [], [], []
 
 
 def read_meta(path: Path) -> Optional[Dict[str, Any]]:
@@ -276,6 +443,11 @@ def valid_steps(path_of_slot: Callable[[int], Path], rank: int) -> Dict[int, int
     return out
 
 
+def newest_slot(path_of_slot: Callable[[int], Path], rank: int) -> Optional[int]:
+    steps = valid_steps(path_of_slot, rank)
+    return steps[max(steps)] if steps else None
+
+
 @torch.no_grad()
 def init_optimizer_state(model: torch.nn.Module, optimizer: torch.optim.Optimizer):
     """Creates the optimizer state with its real shapes, sharding and devices (it is overwritten right after).
@@ -295,7 +467,7 @@ def unpack(tensors: List[torch.Tensor], buf: torch.Tensor):
         src = buf[off:off + n].to(t.device)
         if t.is_contiguous():
             t.view(-1).view(torch.uint8).copy_(src)
-        else:  # through a contiguous buffer, in the order pack() wrote it
+        else:  # through a contiguous buffer, in the order copy_to_host() wrote it
             t.copy_(src.view(t.dtype).view(t.shape))
         off += n
     assert off == buf.numel(), "the copy does not match the training state"
@@ -349,7 +521,6 @@ def restore(replica: Replica) -> Optional[Dict[str, Any]]:
     init_optimizer_state(replica.model, replica.optimizer)
     tensors = state_tensors(replica.model, replica.optimizer)
     nbytes = sum(t.numel() * t.element_size() for t in tensors)
-    replica.prepare(nbytes)
     if holder_of:  # send the held copy and its metadata to the rank that now owns that state
         path = slot_path(replica.slot_dir, "peer", replica.peer_src, held[step])
         payload = torch.from_file(str(path), shared=False, size=path.stat().st_size, dtype=torch.uint8).cuda()
@@ -372,7 +543,9 @@ def restore(replica: Replica) -> Optional[Dict[str, Any]]:
         meta = read_meta(path)
     assert meta["step"] == step and meta["rank"] == rank and meta["nbytes"] == nbytes == payload.numel()
     unpack(tensors, payload)
-    replica.restored_slot = None if node_replaced else own[step]
+    replica.own_newest = None if node_replaced else own[step]  # the next copies keep the restored ones
+    if holder_of:
+        replica.peer_newest = held[step]
     replica.force_copy = True  # after the first good step, copy at once: fresh copies everywhere
     logger.info(f"ft: restored step {step} from memory{' (state received from its holder)' if node_replaced else ''}")
     return meta["training_state"]

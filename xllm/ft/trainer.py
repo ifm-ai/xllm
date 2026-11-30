@@ -12,9 +12,10 @@ import sys
 from pathlib import Path
 from typing import Any, Dict
 
+from xllm.distributed.slurm import get_local_rank
 from xllm.ft.node import gpus_per_node
 from xllm.ft.progress import Progress
-from xllm.ft.rail import pin_ucx_rail
+from xllm.ft.rail import pin_ucx_rail, rail_netdev, rail_nic
 from xllm.ft.replica import NO_COMMON_STEP_EXIT, Replica, restore
 from xllm.ft.sizing import startup_gate
 
@@ -51,8 +52,6 @@ def training_state(optimizer, scheduler, state, data_iterator) -> Dict[str, Any]
 
 def pin_copy_rail(cfg):
     """Before torch.distributed starts: the copies of this rank go through the NIC closest to its GPU."""
-    from xllm.distributed.slurm import get_local_rank
-
     pin_ucx_rail(get_local_rank(), cfg.ft.ucx_net_devices)
 
 
@@ -66,8 +65,9 @@ class FtTrainer:
         ignore_requeue_signal()  # already done at startup by train.py; also for a trainer built another way
         # sizing gate: host memory now, GPU memory after the first steps
         self.gpu_peak = startup_gate(model, optimizer, cfg.ft.slot_dir, cfg.dcp_for_optimizer)
+        gloo_ifname = rail_netdev(rail_nic(get_local_rank(), cfg.ft.ucx_net_devices))  # gloo fallback only
         self.replica = Replica(model, optimizer, cfg.ft.slot_dir, cfg.ft.k, cfg.ft.mtbf_sys, gpus_per_node(),
-                               self.gpu_peak)
+                               self.gpu_peak, cfg.ft.copy_transport, gloo_ifname)
         self.progress = Progress.for_trainer()  # None when ft runs without the agent
 
     def restore(self, cfg) -> Dict[str, Any]:
@@ -81,6 +81,10 @@ class FtTrainer:
         self.gpu_peak.record(step)
         if self.progress is not None:
             self.progress.pause(False)  # the save or eval of the previous step is over
+
+    def before_optimizer_step(self):
+        """The optimizer step waits for the in-memory copy still reading the parameters and optimizer state."""
+        self.replica.wait_copy()
 
     def step_end(self, optimizer, scheduler, state, data_iterator):
         """After the optimizer and scheduler steps: the in-memory copy every k steps, progress for the agent."""

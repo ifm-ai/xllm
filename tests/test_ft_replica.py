@@ -1,69 +1,85 @@
 import pickle
+import threading
 
+import pytest
 import torch
 
-from xllm.ft.replica import meta_path, pack, read_meta, run_epoch, slot_path, unpack, valid_steps, write_slot
+from xllm.ft.replica import (copy_to_host, invalidate, meta_path, publish, read_meta, reserve_slot, run_epoch,
+                             slot_path, unpack, valid_steps)
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
-def test_pack_unpack_is_byte_exact_for_any_dtype_and_device():
-    src = [torch.randn(5, 3), torch.randn(7).to(torch.bfloat16), torch.tensor(12.0), torch.arange(4, dtype=torch.int64)]
-    buf = torch.empty(sum(t.numel() * t.element_size() for t in src), dtype=torch.uint8)
-    pack(src, buf)
-    dst = [torch.zeros_like(t) for t in src]
-    unpack(dst, buf)
+def raw(t: torch.Tensor) -> bytes:
+    return bytes(t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy())
+
+
+def test_copy_to_host_lays_tensors_out_back_to_back_byte_exact():
+    step = torch.tensor(12.0)  # AdamW's per-parameter step: a 0-dim CPU tensor
+    src = [torch.randn(6, 4).t(), torch.randn(5, 3), torch.randn(7).to(torch.bfloat16), step,  # non-contiguous
+           torch.arange(4, dtype=torch.int64)]
+    total = sum(t.numel() * t.element_size() for t in src)
+    buf = torch.zeros(total + 8, dtype=torch.uint8)
+    assert copy_to_host(src, buf, 8) == total + 8
+    assert bytes(buf[8:].numpy()) == b"".join(raw(t) for t in src)
+    dst = [torch.zeros(6, 4).t()] + [torch.zeros_like(t) for t in src[1:]]
+    unpack(dst, buf[8:])
     for a, b in zip(src, dst):
-        assert a.dtype == b.dtype and torch.equal(a.view(-1).view(torch.uint8), b.view(-1).view(torch.uint8))
+        assert a.dtype == b.dtype and raw(a) == raw(b)
 
 
 def test_valid_steps_ignore_other_runs_ranks_and_torn_slots(tmp_path, monkeypatch):
     monkeypatch.setenv("SLURM_JOB_ID", "9")
     monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
-    data = torch.zeros(8, dtype=torch.uint8)
     good = {"step": 30, "epoch": run_epoch(), "rank": 3, "nbytes": 8, "training_state": {}}
-    write_slot(slot_path(str(tmp_path), "own", 3, 0), data, pickle.dumps(good))
+    reserve_slot(slot_path(str(tmp_path), "own", 3, 0), 8)
+    publish(slot_path(str(tmp_path), "own", 3, 0), pickle.dumps(good))
     stale = dict(good, step=40, epoch=("9", "0"))  # written before the requeue
-    write_slot(slot_path(str(tmp_path), "own", 3, 1), data, pickle.dumps(stale))
+    reserve_slot(slot_path(str(tmp_path), "own", 3, 1), 8)
+    publish(slot_path(str(tmp_path), "own", 3, 1), pickle.dumps(stale))
     assert valid_steps(lambda s: slot_path(str(tmp_path), "own", 3, s), 3) == {30: 0}
     assert valid_steps(lambda s: slot_path(str(tmp_path), "own", 3, s), 4) == {}  # not this rank's state
-    meta_path(slot_path(str(tmp_path), "own", 3, 0)).unlink()  # a copy cut off halfway has no metadata
+    invalidate(slot_path(str(tmp_path), "own", 3, 0))  # a copy cut off halfway has no metadata
     assert valid_steps(lambda s: slot_path(str(tmp_path), "own", 3, s), 3) == {}
 
 
-def test_write_slot_publishes_metadata_last(tmp_path):
+def test_a_slot_is_mapped_shared_and_kept_while_its_size_holds(tmp_path):
     path = tmp_path / "ft_x_own_r000000_s0"
-    write_slot(path, torch.arange(16, dtype=torch.uint8), pickle.dumps({"step": 1}))
-    assert read_meta(path) == {"step": 1}
-    assert path.read_bytes() == bytes(range(16))
-    assert not meta_path(path).with_suffix(".tmp").exists()
+    slot = reserve_slot(path, 16)
+    slot.copy_(torch.arange(16, dtype=torch.uint8))  # writes reach the file
+    publish(path, pickle.dumps({"step": 1}))
+    assert path.read_bytes() == bytes(range(16)) and not meta_path(path).with_suffix(".tmp").exists()
+    reserve_slot(path, 16)  # a new generation maps it again: the copy stays valid
+    assert read_meta(path) == {"step": 1} and path.read_bytes() == bytes(range(16))
+    reserve_slot(path, 32)  # the state changed size: the old copy is gone
+    assert read_meta(path) is None and path.stat().st_size == 32
 
 
 def test_unpack_into_non_contiguous_tensors():
     src = [torch.randn(4, 6)]
     buf = torch.empty(4 * 6 * 4, dtype=torch.uint8)
-    pack(src, buf)
+    copy_to_host(src, buf)
     dst = torch.zeros(6, 4).t()  # non-contiguous view
     unpack([dst], buf)
     assert torch.equal(dst, src[0])
 
 
-def test_a_failed_copy_is_logged_and_does_not_stop_later_copies():
+class Failing:
+    def synchronize(self):
+        raise RuntimeError("device-to-host copy failed")
+
+
+def test_a_failed_copy_is_logged_and_does_not_stop_later_copies(tmp_path):
     from xllm.ft.replica import Replica
 
     replica = Replica.__new__(Replica)
-    replica.busy = True
-
-    def full(*args):
-        raise OSError(28, "No space left on device")
-
-    replica._write_slots = full
-    replica._write(0, pickle.dumps({"step": 7}), [], None, None, 0.0)
-    assert replica.busy is False
+    replica.busy, replica.peer_of, replica.rank, replica.slot_dir, replica.own_newest = True, None, 0, str(tmp_path), 1
+    replica._send(0, pickle.dumps({"step": 7}), Failing(), 0.0, {"step": 7})
+    assert replica.busy is False and replica.own_newest == 1  # the slot it wrote last is unchanged
 
 
 def run_ranks(candidates):
     """agree_step on every rank at once, with an all-reduce MIN over threads."""
-    import threading
-
     from xllm.ft.replica import agree_step
 
     n, values, results = len(candidates), [None] * len(candidates), [None] * len(candidates)
@@ -94,19 +110,136 @@ def test_ranks_agree_on_the_newest_step_they_all_hold():
     assert run_ranks([{30}, {20}]) == [-1, -1]  # nothing in common: the agent restarts from disk
 
 
-def test_a_full_slot_dir_fails_the_copy_with_an_error_and_leaves_the_slot_invalid(tmp_path, monkeypatch):
+def test_a_full_slot_dir_fails_the_setup_with_an_error_and_leaves_the_slot_invalid(tmp_path, monkeypatch):
     import errno
 
-    import pytest
-
     path = slot_path(str(tmp_path), "own", 3, 0)
-    data = torch.arange(16, dtype=torch.uint8)
-    write_slot(path, data, pickle.dumps({"step": 10, "rank": 3, "nbytes": 16}))
+    reserve_slot(path, 16)
+    publish(path, pickle.dumps({"step": 10, "rank": 3, "nbytes": 16}))
 
     def full(fd, offset, length):
         raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr("xllm.ft.replica.os.posix_fallocate", full)
-    with pytest.raises(OSError):  # an error the copy thread catches, not a SIGBUS inside the copy
-        write_slot(path, torch.arange(32, dtype=torch.uint8), pickle.dumps({"step": 20, "rank": 3, "nbytes": 32}))
+    with pytest.raises(OSError):  # an error the setup thread catches, not a SIGBUS inside a later copy
+        reserve_slot(path, 32)
     assert not meta_path(path).exists()  # the old copy is invalid: never read half-written
+
+
+# ---------------------------------------------------------------- the neighbour copy over gloo, two CPU processes
+
+
+def exchange_rank(rank, port, slot_dir, out):
+    import os
+
+    import torch.distributed as dist
+
+    from xllm.ft.replica import Replica
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), SLURM_JOB_ID="5", GLOO_SOCKET_IFNAME="lo")
+    dist.init_process_group("gloo", rank=rank, world_size=2)
+    try:
+        r = Replica.__new__(Replica)
+        r.rank, r.slot_dir, r.peer_of, r.peer_src, r.host_group = rank, slot_dir, 1 - rank, 1 - rank, None
+        r.own = [reserve_slot(slot_path(slot_dir, "own", rank, s), 4 + rank) for s in (0, 1)]
+        r.peer = [reserve_slot(slot_path(slot_dir, "peer", 1 - rank, s), 5 - rank) for s in (0, 1)]
+        r.peer_newest = None
+        r.own[1].fill_(10 + rank)
+        r._exchange(1, pickle.dumps({"step": 3, "rank": rank}))  # into peer slot 0
+        r._exchange(1, None if rank == 1 else pickle.dumps({"step": 4, "rank": rank}))  # rank 1's copy failed
+        out.put((rank, r.peer_newest))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_the_neighbour_copy_lands_in_the_peer_slot_and_a_failed_one_keeps_the_previous(tmp_path, monkeypatch):
+    import socket
+
+    monkeypatch.setenv("SLURM_JOB_ID", "5")
+
+    import torch.multiprocessing as mp
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    ctx = mp.get_context("spawn")
+    out = ctx.Queue()
+    procs = [ctx.Process(target=exchange_rank, args=(r, port, str(tmp_path), out)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(60)
+        assert p.exitcode == 0
+    newest = dict(out.get() for _ in procs)
+    peer = lambda owner, s: slot_path(str(tmp_path), "peer", owner, s)  # noqa: E731
+    # rank 1 holds rank 0's copies: step 3 in slot 0, then step 4 in slot 1
+    assert read_meta(peer(0, 0))["step"] == 3 and read_meta(peer(0, 1))["step"] == 4 and newest[1] == 1
+    assert peer(0, 1).read_bytes() == bytes([10] * 4)
+    # rank 0 holds rank 1's: step 3 in slot 0; rank 1's second copy failed, so nothing was overwritten
+    assert read_meta(peer(1, 0)) == {"step": 3, "rank": 1} and read_meta(peer(1, 1)) is None and newest[0] == 0
+    assert peer(1, 0).read_bytes() == bytes([11] * 5)
+
+
+# ---------------------------------------------------------------- the own copy, on a GPU
+
+
+class Recorder(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(64, 32)
+        self.extra = torch.nn.Parameter(torch.randn(16, 8).t())  # non-contiguous
+        self.register_buffer("bias", torch.zeros(32))  # changes in backward, as the MoE router bias
+        self.register_buffer("scratch", torch.ones(3), persistent=False)
+
+
+def bare_replica(tmp_path, model, optimizer):
+    from xllm.ft.replica import Replica, register, state_tensors
+
+    r = Replica.__new__(Replica)
+    r.model, r.optimizer, r.rank, r.slot_dir, r.peer_of = model, optimizer, 0, str(tmp_path), None
+    r.nbytes = sum(t.numel() * t.element_size() for t in state_tensors(model, optimizer))
+    r.own = [reserve_slot(slot_path(str(tmp_path), "own", 0, s), r.nbytes) for s in (0, 1)]
+    for t in r.own:
+        register(t)
+    r.registered, r.own_newest, r.stream, r.timings, r.probe = list(r.own), None, torch.cuda.Stream(), [], None
+    r.pending, r.busy, r.setup, r.thread = None, False, None, None
+    return r
+
+
+@cuda
+def test_the_copy_holds_the_state_of_the_copy_step_and_publishes_its_metadata_last(tmp_path, monkeypatch):
+    import xllm.ft.replica as replica_mod
+    from xllm.ft.replica import state_tensors
+
+    torch.manual_seed(0)
+    model = Recorder().cuda()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+    model.lin(torch.randn(4, 64, device="cuda")).sum().backward()
+    model.extra.grad = torch.ones_like(model.extra)
+    optimizer.step()  # creates the state; the step counters stay on the CPU
+    assert optimizer.state[model.lin.weight]["step"].device.type == "cpu"
+    r = bare_replica(tmp_path, model, optimizer)
+    events = []
+    monkeypatch.setattr(replica_mod, "invalidate", lambda p: events.append(("invalidate", p.name)))
+    monkeypatch.setattr(replica_mod, "publish",
+                        lambda p, meta: events.append(("publish", p.name, raw(r.own[0]))))
+    expected = b"".join(raw(t) for t in state_tensors(model, optimizer))
+    big = torch.randn(4096, 4096, device="cuda")
+    for _ in range(20):  # keep the GPU busy, so the copy is still in flight below
+        big = big @ big / 4096
+    r._start_copy(5, {"step": 5})
+    model.bias.add_(1.0)  # the next backward
+    r.wait_copy()
+    with torch.no_grad():
+        for p in model.parameters():  # the next optimizer step: queued after the wait
+            p.add_(1.0)
+    r.thread.join()
+    name = slot_path(str(tmp_path), "own", 0, 0).name
+    assert events == [("invalidate", name), ("publish", name, expected)]
+    assert r.own_newest == 0 and r.timings[0]["d2h_s"] is not None
+    r._start_copy(6, {"step": 6})  # the next copy goes to the other slot
+    r.wait_copy()
+    r.thread.join()
+    assert events[-1][1] == slot_path(str(tmp_path), "own", 0, 1).name and r.own_newest == 1
+    assert r._hold(r.timings[0]) >= r.timings[0]["host_s"]
+    r.close()

@@ -49,7 +49,8 @@ def test_ft_trainer_ignores_sigusr1(monkeypatch):
     saved = signal.getsignal(signal.SIGUSR1)
     try:
         signal.signal(signal.SIGUSR1, lambda *a: None)  # as xLLM's init_signal_handler() leaves it
-        cfg = types.SimpleNamespace(ft=types.SimpleNamespace(slot_dir="/x", k=0, mtbf_sys=1.0), dcp_for_optimizer=False)
+        cfg = types.SimpleNamespace(ft=types.SimpleNamespace(slot_dir="/x", k=0, mtbf_sys=1.0, copy_transport="ucc",
+                                                         ucx_net_devices=""), dcp_for_optimizer=False)
         trainer.FtTrainer(cfg, None, None)
         assert signal.getsignal(signal.SIGUSR1) is signal.SIG_IGN
     finally:

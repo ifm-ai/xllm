@@ -545,6 +545,8 @@ def main(cfg: TrainerConf):
         timings.grad_clip += s_optimize - s_clip
 
         rescale_grads(model, scale=state.scale)
+        if ft is not None:  # the in-memory copy of the last copy step may still be reading the parameters
+            ft.before_optimizer_step()
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad()
