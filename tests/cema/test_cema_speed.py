@@ -70,26 +70,36 @@ def test_mega_cema(
 def test_scan_cema(
     x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, backend
 ):
-    cema_scan_fwd = xllm_ops.cema_cub_scan_fwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_fwd
-    cema_scan_bwd = xllm_ops.cema_cub_scan_bwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_bwd
+    if backend == 'sequential':
+        # With the residual and no gradient of h (zero), as in the module; the
+        # backward takes h0. x, y and their gradients are B x L x D.
+        x = x.transpose(1, 2).contiguous()
+        y_grad = y_grad.transpose(1, 2).contiguous()
+        cema_scan_fwd = lambda x, p, q, gamma, bos_mask, hx: xllm_ops.cema_sequential_scan_fwd(
+            x, p, q, gamma, bos_mask, hx, True
+        )
+        cema_scan_bwd = lambda y_grad, h_grad, x, p, q, gamma, bos_mask: xllm_ops.cema_sequential_scan_bwd(
+            y_grad, None, x, p, q, gamma, bos_mask, hx, True
+        )
+    else:
+        cema_scan_fwd = getattr(xllm_ops, f'cema_{backend}_scan_fwd')
+        cema_scan_bwd = getattr(xllm_ops, f'cema_{backend}_scan_bwd')
     with torch.no_grad():
-        # B x D x L
-        bsz, _, length = x.size()
         # warm up
         for _ in range(100):
-            y, h, chunk_decay, chunk_gain = cema_scan_fwd(x, p, q, gamma, bos_mask, hx)
+            y, h, *states = cema_scan_fwd(x, p, q, gamma, bos_mask, hx)
             if backend == 'cub':
-                y, h = xllm_ops.cema_cub_scan_fwd_recalc(x, p, q, gamma, bos_mask, chunk_decay, chunk_gain)
+                y, h = xllm_ops.cema_cub_scan_fwd_recalc(x, p, q, gamma, bos_mask, *states)
 
             x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_scan_bwd(
-                y_grad, h_grad, chunk_decay, chunk_gain, x, p, q, gamma, bos_mask
+                y_grad, h_grad, *states, x, p, q, gamma, bos_mask
             )
 
         torch.cuda.synchronize()
 
         start = timer()
         for _ in range(epochs):
-            y, h, chunk_decay, chunk_gain = cema_scan_fwd(x, p, q, gamma, bos_mask, hx)
+            y, h, *states = cema_scan_fwd(x, p, q, gamma, bos_mask, hx)
 
         torch.cuda.synchronize()
 
@@ -99,7 +109,7 @@ def test_scan_cema(
         # if backend =='cub':
         #     start = timer()
         #     for _ in range(epochs):
-        #         y, h = xllm_ops.cema_cub_scan_fwd_recalc(x, p, q, gamma, bos_mask, chunk_decay, chunk_gain)
+        #         y, h = xllm_ops.cema_cub_scan_fwd_recalc(x, p, q, gamma, bos_mask, *states)
         #
         #     torch.cuda.synchronize()
         #
@@ -109,7 +119,7 @@ def test_scan_cema(
         start = timer()
         for _ in range(epochs):
             x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_scan_bwd(
-                y_grad, h_grad, chunk_decay, chunk_gain, x, p, q, gamma, bos_mask
+                y_grad, h_grad, *states, x, p, q, gamma, bos_mask
             )
 
         torch.cuda.synchronize()
@@ -153,6 +163,7 @@ def test(B: int, L: int, D: int, N: int, dtype: str):
     test_mega_cema(x, hx, p, q, gamma, y_grad, h_grad, epochs)
     test_scan_cema(x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, 'blelloch')
     test_scan_cema(x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, 'cub')
+    test_scan_cema(x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, 'sequential')
     print("*" * 70)
 
 
