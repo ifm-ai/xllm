@@ -291,8 +291,7 @@ class Agent:
                     staging = dumper.staging_dir(self.dump_root, gen, step)
                     done.add((current, logical))
                     try:
-                        ok = all(dumper.write_rank(self.conf.slot_dir, staging, r, gen, step, self.dump_abort)
-                                 for r in ranks)
+                        ok = dumper.write_ranks(self.conf.slot_dir, staging, ranks, gen, step, self.dump_abort)
                     except OSError as e:
                         logger.warning(f"ft agent {self.phys}: dump of step {step} failed ({e})")
                         ok = False

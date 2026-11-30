@@ -126,6 +126,27 @@ def write_rank(slot_dir: str, staging: Path, rank: int, gen: int, step: int, abo
         lease.unlink(missing_ok=True)
 
 
+def write_ranks(slot_dir: str, staging: Path, ranks: List[int], gen: int, step: int, abort=None) -> bool:
+    """
+    write_rank for all of a node's ranks, with the slots of all of them leased before the first is written: they
+    are written one after the other, for seconds, and a slot leased only when its turn comes may have been
+    overwritten by then (the trainer overwrites the slot of `step` two copies later), which dropped whole rounds.
+    """
+    leases = []
+    try:
+        for rank in ranks:
+            src = own_slot_of_step(slot_dir, rank, step)
+            if src is None:
+                return False
+            leases.append(lease_path(src))
+            leases[-1].touch()
+        # a slot the trainer started to overwrite before its lease landed fails _write_rank's checks
+        return all(_write_rank(slot_dir, staging, rank, gen, step, abort) for rank in ranks)
+    finally:
+        for lease in leases:
+            lease.unlink(missing_ok=True)
+
+
 def _write_rank(slot_dir: str, staging: Path, rank: int, gen: int, step: int, abort=None) -> bool:
     src = own_slot_of_step(slot_dir, rank, step)
     if src is None:

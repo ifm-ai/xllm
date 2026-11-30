@@ -159,3 +159,18 @@ def test_torn_write_and_bitflip_injections(tmp_path, monkeypatch):
     agent.bitflip(0)
     after = payload.read_bytes()
     assert len(before) == len(after) and sum(a != b for a, b in zip(before, after)) == 1
+
+
+def test_a_node_dump_leases_every_ranks_slot_before_writing_the_first(tmp_path, monkeypatch):
+    from xllm.ft.replica import leased
+
+    monkeypatch.setenv("FT_EPOCH", "11:0")
+    slots, root = tmp_path / "shm", tmp_path / "ft_checkpoints"
+    make_slots(slots, [0, 1], step=20)
+    paths = [slot_path(str(slots), "own", r, 0) for r in (0, 1)]
+    seen = []
+    real = dumper._write_rank
+    monkeypatch.setattr(dumper, "_write_rank", lambda *a: seen.append([leased(p) for p in paths]) or real(*a))
+    assert dumper.write_ranks(str(slots), dumper.staging_dir(root, 0, 20), [0, 1], 0, 20)
+    assert seen == [[True, True], [True, True]] and not any(leased(p) for p in paths)  # held from the start
+    assert not dumper.write_ranks(str(slots), dumper.staging_dir(root, 0, 30), [0, 1], 0, 30)  # no slot of step 30
