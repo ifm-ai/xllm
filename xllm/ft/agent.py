@@ -46,7 +46,7 @@ from torch.distributed import TCPStore
 from xllm.ft.gpu_faults import GpuFaultLane
 from xllm.ft.inject import InjectionReader
 from xllm.ft.progress import PROGRESS_ENV, Progress, progress_path
-from xllm.ft.replica import NO_COMMON_STEP_EXIT, job_slot_dir, slot_path, valid_steps
+from xllm.ft.replica import NO_COMMON_STEP_EXIT, NODE_FAULT_EXIT, PEER_FAULT_EXIT, job_slot_dir, slot_path, valid_steps
 from xllm.ft.scheduler import SlurmMailbox, mailbox_dir
 from xllm.ft.spare_check import run_spare_check
 
@@ -152,6 +152,7 @@ class Agent:
         self.failed_at = 0  # highest step reached by the last failed generation
         self.logical: Optional[int] = None  # the training node this agent runs, or None while it is a spare
         self.injections = InjectionReader(node=-1, ranks=[])
+        self.inject_env: Dict[str, str] = {}  # added to the trainers' environment by a test injection
         self.faults: List = []  # (gpu, xid) reported by the GPU-fault lane's thread
         self.faults_lock = threading.Lock()
         self.xids_to_replace = {int(x) for x in self.conf.xid_replace.split(",") if x}
@@ -365,6 +366,7 @@ class Agent:
                 LOCAL_RANK=str(local), LOCAL_WORLD_SIZE=str(self.gpus), MASTER_ADDR=master,
                 MASTER_PORT=str(self.store_port + 1 + gen), FT_AGENT_PID=str(os.getpid()), FT_GEN=str(gen),
                 FT_RESTORE=self.restore_mode(gen), FT_REPLACED=replaced, **{PROGRESS_ENV: str(path)},
+                **self.inject_env,
             )
             self.procs.append(subprocess.Popen([sys.executable, "-m", "xllm.ft.child"] + self.train_args, env=env))
         self.state("running", gen)
@@ -524,7 +526,9 @@ class Agent:
                 return "finished"
             self.check_gpu_faults(gen)
             failed = [(i, c) for i, c in enumerate(codes) if c not in (None, 0)]
-            if failed:
+            if any(c == NODE_FAULT_EXIT for _, c in failed):  # the in-memory copies cannot work on this node
+                self.store.set(f"bad/{self.phys}", "UCC does not work for the in-memory copies on this node")
+            if failed and not all(c == PEER_FAULT_EXIT for _, c in failed):  # else: the faulty node's agent requests
                 if any(c == NO_COMMON_STEP_EXIT for _, c in failed):
                     self.store.set(f"nocommon/{gen}", "1")  # memory cannot restore: next generation from disk
                 self.request(gen, f"trainer exit codes {failed}")
@@ -581,6 +585,10 @@ class Agent:
                 self.gpu_faults.inject(inj.gpu, None)
             elif inj.kind == "fail_spare_health":
                 self.store.set(f"fail_health/{self.phys}", "1")
+            elif inj.kind == "ucc_fault":  # a transport UCX does not have: UCC fails to start on this node
+                self.inject_env["UCX_TLS"] = "ft_inject_no_such_transport"
+                for p in self.procs:
+                    p.send_signal(signal.SIGKILL)
             else:
                 logger.warning(f"ft agent {self.phys}: injection {inj.kind} not handled yet")
 

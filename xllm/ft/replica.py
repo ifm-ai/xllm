@@ -674,6 +674,8 @@ def read_meta(path: Path) -> Optional[Dict[str, Any]]:
 
 
 NO_COMMON_STEP_EXIT = 76  # a memory restore found no step that every rank holds: the agent restarts from disk
+NODE_FAULT_EXIT = 79  # UCC does not work for the copies on this rank's node: its agent has the node replaced
+PEER_FAULT_EXIT = 80  # ... on another node: this rank's agent leaves the restart to that node's agent
 
 
 def replaced_nodes() -> List[int]:
