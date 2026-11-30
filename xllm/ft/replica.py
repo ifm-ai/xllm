@@ -14,6 +14,7 @@ so a copy cut off halfway never hides the previous one. When any rank is still s
 ranks skip this one.
 """
 
+import collections
 import logging
 import math
 import os
@@ -33,6 +34,8 @@ from xllm.ft.sizing import GpuPeakRecorder
 logger = logging.getLogger()
 
 COPY_PIECE_BYTES = 128 * 2**20  # the D2H of a copy is queued one piece of this size at a time (about 3.5 ms each)
+COPY_SEND_CHUNK_BYTES = 256 * 2**20  # the neighbour copy is sent in chunks of this size (both sides cut it alike)
+COPY_SEND_MIN_RATE = 0.25e9  # B/s: a paced send never goes slower than this
 HOST_GROUP_WARMUP_S = 120.0  # a transport that does not move 8 bytes in this time is broken: fall back to gloo
 
 
@@ -100,6 +103,21 @@ def copy_to_host(tensors: List[torch.Tensor], out: torch.Tensor, off: int = 0) -
         out[off:off + n].copy_(t.reshape(-1).view(torch.uint8), non_blocking=t.is_cuda)
         off += n
     return off
+
+
+def send_rate(nbytes: int, interval_s: Optional[float], fraction: float,
+              floor: float = COPY_SEND_MIN_RATE) -> Optional[float]:
+    """
+    Bytes per second that spread the neighbour copy of nbytes over `fraction` of the measured interval between
+    two copies, at least `floor`. None: unpaced, as fast as the network goes (fraction 0, or no interval yet).
+    """
+    if fraction <= 0 or interval_s is None or interval_s <= 0:
+        return None
+    return max(nbytes / (fraction * interval_s), floor)
+
+
+def chunks(t: torch.Tensor, size: int) -> List[torch.Tensor]:
+    return [t[i:i + size] for i in range(0, t.numel(), size)]
 
 
 def invalidate(path: Path):
@@ -194,8 +212,12 @@ class Replica:
         gpu_peak: GpuPeakRecorder,
         transport: str = "ucc",
         gloo_ifname: Optional[str] = None,
+        send_fraction: float = 0.0,
     ):
         self.model, self.optimizer = model, optimizer
+        self.send_fraction = send_fraction  # pace of the neighbour copy, see send_rate()
+        self.last_copy: Optional[Tuple[float, int]] = None  # time and step of the last copy taken
+        self.step_s: collections.deque = collections.deque(maxlen=3)  # seconds per step between the last copies
         self.slot_dir = slot_dir
         self.k, self.mtbf_sys, self.gpu_peak = k, mtbf_sys, gpu_peak
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
@@ -263,10 +285,22 @@ class Replica:
             self.setup_failed = True
             logger.error(f"ft: the copy slots could not be set up, in-memory copies stay off: {e!r}")
 
-    def _pair(self, sends: List[torch.Tensor], recvs: List[torch.Tensor]):
-        """Sends to peer_of and receives from peer_src at once, over the host group; tag i pairs the i-th tensors."""
-        works = [dist.isend(t, self.peer_of, group=self.host_group, tag=i) for i, t in enumerate(sends)]
-        works += [dist.irecv(t, self.peer_src, group=self.host_group, tag=i) for i, t in enumerate(recvs)]
+    def _pair(self, sends: List[torch.Tensor], recvs: List[torch.Tensor], rate: Optional[float] = None):
+        """
+        Sends to peer_of and receives from peer_src at once, over the host group; tag i pairs the i-th tensors.
+        With a rate (bytes/s) each send is posted no earlier than that pace allows. A posted send is never waited
+        on before the next is posted: UCC completes the requests of a group in the order they were posted, so a wait
+        on send i sits behind this rank's receives, which need the neighbour's send i+1, which waits likewise.
+        """
+        works = [dist.irecv(t, self.peer_src, group=self.host_group, tag=i) for i, t in enumerate(recvs)]
+        t0, sent = timer(), 0
+        for i, t in enumerate(sends):
+            if rate is not None:
+                ahead = t0 + sent / rate - timer()
+                if ahead > 0:
+                    time.sleep(ahead)
+            works.append(dist.isend(t, self.peer_of, group=self.host_group, tag=i))
+            sent += nbytes(t)
         for w in works:
             w.wait()
 
@@ -353,6 +387,15 @@ class Replica:
         self.timings.append(record)
         if self.probe is not None and self.probe["copy"] is None:
             self.probe["copy"] = record
+        # the neighbour copy is paced over a share of the time to the next copy, so it does not compete in a burst
+        # with the training traffic on the rail (measured on the previous copies)
+        interval = None
+        if self.last_copy is not None and step > self.last_copy[1]:
+            self.step_s.append((t0 - self.last_copy[0]) / (step - self.last_copy[1]))
+            # the fastest of the last intervals: one stretched by an eval or a save must not slow the send down
+            interval = min(self.step_s) * (self.k if self.k > 0 else step - self.last_copy[1])
+        self.last_copy = (t0, step)
+        record["send_rate"] = send_rate(self.nbytes, interval, self.send_fraction)
         queued = threading.Event()
         self.pending = (queued, record)
         self.busy = True
@@ -438,30 +481,32 @@ class Replica:
         try:
             if self.peer_of is not None:
                 t1 = timer()
-                self._exchange(slot, copied)
+                self._exchange(slot, copied, record["send_rate"])
                 record["send_s"] = timer() - t1
             if self.rank == 0 and copied is not None:
+                pace = "" if record["send_rate"] is None else f" (paced to {record['send_rate'] / 1e9:.1f} GB/s)"
                 logger.info(f"ft: copy of step {record['step']}: device to host in {record['d2h_s']:.2f} s, "
-                            f"sent in {record['send_s'] or 0:.2f} s")
+                            f"sent in {record['send_s'] or 0:.2f} s{pace}")
         except Exception as e:
             logger.error(f"ft: neighbour copy of step {record['step']} failed: {e!r}")
         finally:
             self.busy = False
 
-    def _exchange(self, slot: int, meta: Optional[bytes]):
-        """Sends this rank's copy to peer_of (meta None: its device-to-host copy failed, send nothing) and receives
-        peer_src's into the peer slot it holds for that rank."""
+    def _exchange(self, slot: int, meta: Optional[bytes], rate: Optional[float] = None):
+        """Sends this rank's copy to peer_of (meta None: its device-to-host copy failed, send nothing), at `rate`
+        bytes/s if given, and receives peer_src's into the peer slot it holds for that rank."""
         head = torch.tensor([-1 if meta is None else len(meta), 0], dtype=torch.int64)
         self._pair([head[:1]], [head[1:]])
-        sends = [] if meta is None else [self.own[slot], torch.frombuffer(bytearray(meta), dtype=torch.uint8)]
+        sends = [] if meta is None else (chunks(self.own[slot], COPY_SEND_CHUNK_BYTES)
+                                         + [torch.frombuffer(bytearray(meta), dtype=torch.uint8)])
         recvs, path = [], None
         if int(head[1]) >= 0:
             pslot = 0 if self.peer_newest is None else 1 - self.peer_newest
             path = slot_path(self.slot_dir, "peer", self.peer_src, pslot)
             invalidate(path)
             meta_in = torch.empty(int(head[1]), dtype=torch.uint8)
-            recvs = [self.peer[pslot], meta_in]
-        self._pair(sends, recvs)
+            recvs = chunks(self.peer[pslot], COPY_SEND_CHUNK_BYTES) + [meta_in]
+        self._pair(sends, recvs, rate)
         if path is not None:
             publish(path, bytes(meta_in.numpy()))
             self.peer_newest = pslot

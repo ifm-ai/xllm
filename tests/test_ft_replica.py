@@ -90,6 +90,17 @@ def test_a_failed_copy_is_logged_and_does_not_stop_later_copies(tmp_path):
     assert replica.busy is False and replica.own_newest == 1  # the slot it wrote last is unchanged
 
 
+def test_the_send_rate_spreads_a_copy_over_a_share_of_the_copy_interval():
+    from xllm.ft.replica import send_rate
+
+    gib = 2**30
+    assert send_rate(10 * gib, 10.0, 0.5) == 10 * gib / 5.0  # 10 GiB over half of a 10 s interval
+    assert send_rate(10 * gib, None, 0.5) is None  # the first copy: no interval measured yet, unpaced
+    assert send_rate(10 * gib, 60.0, 0.0) is None  # pacing off
+    assert send_rate(10 * gib, 3600.0, 0.5, floor=2e9) == 2e9  # never slower than the floor
+    assert send_rate(gib, 0.0, 0.5) is None
+
+
 def run_ranks(candidates):
     """agree_step on every rank at once, with an all-reduce MIN over threads."""
     from xllm.ft.replica import agree_step
@@ -141,31 +152,44 @@ def test_a_full_slot_dir_fails_the_setup_with_an_error_and_leaves_the_slot_inval
 # ---------------------------------------------------------------- the neighbour copy over gloo, two CPU processes
 
 
-def exchange_rank(rank, port, slot_dir, out):
+def exchange_rank(rank, port, slot_dir, out, backend="gloo"):
     import os
+
+    import time
 
     import torch.distributed as dist
 
     from xllm.ft.replica import Replica
 
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), SLURM_JOB_ID="5", GLOO_SOCKET_IFNAME="lo")
-    dist.init_process_group("gloo", rank=rank, world_size=2)
+    dist.init_process_group(backend, rank=rank, world_size=2)
     try:
         r = Replica.__new__(Replica)
         r.rank, r.slot_dir, r.peer_of, r.peer_src, r.host_group = rank, slot_dir, 1 - rank, 1 - rank, None
         r.own = [reserve_slot(slot_path(slot_dir, "own", rank, s), 4 + rank) for s in (0, 1)]
         r.peer = [reserve_slot(slot_path(slot_dir, "peer", 1 - rank, s), 5 - rank) for s in (0, 1)]
         r.peer_newest = None
-        r.own[1].fill_(10 + rank)
-        r._exchange(1, pickle.dumps({"step": 3, "rank": rank}))  # into peer slot 0
+        r.own[1].copy_(torch.arange(4 + rank, dtype=torch.uint8) + 10 * (rank + 1))
+        import xllm.ft.replica as rep
+
+        rep.COPY_SEND_CHUNK_BYTES = 3  # the payloads go in two chunks; the receiver cuts its slot alike
+        t0 = time.monotonic()
+        r._exchange(1, pickle.dumps({"step": 3, "rank": rank}), rate=100.0)  # into peer slot 0, paced
+        assert time.monotonic() - t0 >= 0.03  # at least 3 bytes paced at 100 B/s (a 4-5 byte payload + metadata)
         r._exchange(1, None if rank == 1 else pickle.dumps({"step": 4, "rank": rank}))  # rank 1's copy failed
         out.put((rank, r.peer_newest))
     finally:
         dist.destroy_process_group()
 
 
-def test_the_neighbour_copy_lands_in_the_peer_slot_and_a_failed_one_keeps_the_previous(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend", ["gloo", "ucc"])
+def test_the_neighbour_copy_lands_in_the_peer_slot_and_a_failed_one_keeps_the_previous(tmp_path, monkeypatch, backend):
     import socket
+
+    import torch.distributed as dist
+
+    if backend == "ucc" and not dist.is_ucc_available():
+        pytest.skip("torch built without UCC")
 
     monkeypatch.setenv("SLURM_JOB_ID", "5")
 
@@ -176,7 +200,7 @@ def test_the_neighbour_copy_lands_in_the_peer_slot_and_a_failed_one_keeps_the_pr
         port = s.getsockname()[1]
     ctx = mp.get_context("spawn")
     out = ctx.Queue()
-    procs = [ctx.Process(target=exchange_rank, args=(r, port, str(tmp_path), out)) for r in (0, 1)]
+    procs = [ctx.Process(target=exchange_rank, args=(r, port, str(tmp_path), out, backend)) for r in (0, 1)]
     for p in procs:
         p.start()
     for p in procs:
@@ -186,10 +210,10 @@ def test_the_neighbour_copy_lands_in_the_peer_slot_and_a_failed_one_keeps_the_pr
     peer = lambda owner, s: slot_path(str(tmp_path), "peer", owner, s)  # noqa: E731
     # rank 1 holds rank 0's copies: step 3 in slot 0, then step 4 in slot 1
     assert read_meta(peer(0, 0))["step"] == 3 and read_meta(peer(0, 1))["step"] == 4 and newest[1] == 1
-    assert peer(0, 1).read_bytes() == bytes([10] * 4)
+    assert peer(0, 1).read_bytes() == bytes(range(10, 14))
     # rank 0 holds rank 1's: step 3 in slot 0; rank 1's second copy failed, so nothing was overwritten
     assert read_meta(peer(1, 0)) == {"step": 3, "rank": 1} and read_meta(peer(1, 1)) is None and newest[0] == 0
-    assert peer(1, 0).read_bytes() == bytes([11] * 5)
+    assert peer(1, 0).read_bytes() == bytes(range(20, 25))
 
 
 # ---------------------------------------------------------------- the own copy, on a GPU
@@ -215,6 +239,7 @@ def bare_replica(tmp_path, model, optimizer):
         register(t)
     r.registered, r.own_newest, r.stream, r.timings, r.probe = list(r.own), None, torch.cuda.Stream(), [], None
     r.pending, r.busy, r.setup, r.thread = None, False, None, None
+    r.last_copy, r.step_s, r.send_fraction, r.k = None, __import__("collections").deque(maxlen=3), 0.0, 5
     return r
 
 

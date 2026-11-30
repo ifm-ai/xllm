@@ -67,7 +67,8 @@ class FtTrainer:
         self.gpu_peak = startup_gate(model, optimizer, str(job_slot_dir(cfg.ft.slot_dir)), cfg.dcp_for_optimizer)
         gloo_ifname = rail_netdev(rail_nic(get_local_rank(), cfg.ft.ucx_net_devices))  # gloo fallback only
         self.replica = Replica(model, optimizer, cfg.ft.slot_dir, cfg.ft.k, cfg.ft.mtbf_sys, gpus_per_node(),
-                               self.gpu_peak, cfg.ft.copy_transport, gloo_ifname)
+                               self.gpu_peak, cfg.ft.copy_transport, gloo_ifname,
+                               cfg.ft.copy_send_fraction)
         self.progress = Progress.for_trainer()  # None when ft runs without the agent
 
     def restore(self, cfg) -> Dict[str, Any]:
