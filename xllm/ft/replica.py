@@ -7,7 +7,7 @@ optimizer state straight from the live tensors on a side CUDA stream, queued in 
 Those only change in the optimizer step, so
 the copy overlaps the next forward and backward, and the next optimizer step waits for it. The slot files are
 mapped and registered with CUDA once, so no staging buffer exists on the GPU or the host. A background thread then
-sends the slot host to host (UCC, or gloo) to the rank G places ahead (the same GPU on the next node), which
+sends the slot host to host (UCC, RDMA) to the rank G places ahead (the same GPU on the next node), which
 receives it straight into the slot it holds for this rank. Each kind of copy alternates between two slots, A and
 B, overwriting the older one. A slot's metadata file is removed before the slot is overwritten and written last,
 so a copy cut off halfway never hides the previous one. When any rank is still sending the previous copy, all
@@ -36,7 +36,7 @@ logger = logging.getLogger()
 COPY_PIECE_BYTES = 128 * 2**20  # the D2H of a copy is queued one piece of this size at a time (about 3.5 ms each)
 COPY_SEND_CHUNK_BYTES = 256 * 2**20  # the neighbour copy is sent in chunks of this size (both sides cut it alike)
 COPY_SEND_MIN_RATE = 0.25e9  # B/s: a paced send never goes slower than this
-HOST_GROUP_WARMUP_S = 120.0  # a transport that does not move 8 bytes in this time is broken: fall back to gloo
+HOST_GROUP_WARMUP_S = 120.0  # UCC that does not move 8 bytes in this time is broken
 
 
 def run_epoch() -> Tuple[str, str]:
@@ -207,14 +207,18 @@ def new_rings(rings: List[List[int]], backend: str):
     return mine
 
 
-def host_group(transport: str, rings: List[List[int]], peer_of: int, peer_src: int, gloo_ifname: Optional[str]):
+class CopyTransportError(RuntimeError):
+    """UCC did not start on every rank: no in-memory copies."""
+
+
+def host_group(rings: List[List[int]], peer_of: int, peer_src: int):
     """
-    The process group of the neighbour copies, over host memory: UCC (RDMA through the rank's rail, see
-    xllm/ft/rail.py) or, when UCC is unavailable or does not start on every rank, gloo (TCP, over the rail's IPoIB
-    interface when it has an address). One ring per GPU index. Collective over all ranks.
+    The process group of the neighbour copies, over host memory: UCC, RDMA through the rank's NIC (see
+    xllm/ft/rail.py), without the GPU. One ring per GPU index. Collective over all ranks: when UCC is unavailable or
+    does not start on some rank, every rank raises (no slower transport is substituted).
     """
-    ok, group = 0, None
-    if transport == "ucc" and dist.is_ucc_available():
+    ok, group, why = 0, None, "this torch has no UCC"
+    if dist.is_ucc_available():
         try:
             group = new_rings(rings, "ucc")
             # UCC connects lazily: move 8 bytes around the ring now, so a broken transport shows here
@@ -224,24 +228,17 @@ def host_group(transport: str, rings: List[List[int]], peer_of: int, peer_src: i
             while not all(w.is_completed() for w in works) and timer() < deadline:
                 time.sleep(0.01)
             ok = int(all(w.is_completed() for w in works))
+            why = "" if ok else f"8 bytes did not reach the neighbour in {HOST_GROUP_WARMUP_S:.0f} s"
         except Exception as e:
-            logger.warning(f"ft: UCC did not start for the copies ({e!r})")
-    elif transport == "ucc":
-        logger.warning("ft: this torch has no UCC")
+            why = repr(e)
+    if why:
+        logger.error(f"ft: UCC did not start for the in-memory copies: {why}")
     agreed = torch.tensor([ok], device="cuda")
     dist.all_reduce(agreed, op=dist.ReduceOp.MIN)
-    if agreed.item():
-        logger.info("ft: neighbour copies over UCC")
-        return group
-    saved = os.environ.get("GLOO_SOCKET_IFNAME")
-    if gloo_ifname is not None:
-        os.environ["GLOO_SOCKET_IFNAME"] = gloo_ifname  # read when the group is built
-    try:
-        group = new_rings(rings, "gloo")
-    finally:
-        if gloo_ifname is not None:
-            os.environ.pop("GLOO_SOCKET_IFNAME") if saved is None else os.environ.update(GLOO_SOCKET_IFNAME=saved)
-    logger.info(f"ft: neighbour copies over gloo ({gloo_ifname or 'default interface'})")
+    if not agreed.item():
+        raise CopyTransportError("ft: UCC did not start on every rank; the in-memory copies need it (see the trainers' "
+                                 "log)")
+    logger.info("ft: neighbour copies over UCC")
     return group
 
 
@@ -255,8 +252,6 @@ class Replica:
         mtbf_sys: float,
         gpus_per_node: int,
         gpu_peak: GpuPeakRecorder,
-        transport: str = "ucc",
-        gloo_ifname: Optional[str] = None,
         send_fraction: float = 0.0,
     ):
         self.model, self.optimizer = model, optimizer
@@ -276,7 +271,7 @@ class Replica:
         self.host_group = None  # the neighbour copies, over host memory
         if multi_node:
             rings = [list(range(i, self.world, gpus_per_node)) for i in range(gpus_per_node)]
-            self.host_group = host_group(transport, rings, self.peer_of, self.peer_src, gloo_ifname)
+            self.host_group = host_group(rings, self.peer_of, self.peer_src)
         self.device = torch.cuda.current_device()
         self.stream = torch.cuda.Stream()
         # the slot each kind of copy wrote last (the next copy overwrites the other one)

@@ -15,7 +15,7 @@ from typing import Any, Dict
 from xllm.distributed.slurm import get_local_rank
 from xllm.ft.node import gpus_per_node
 from xllm.ft.progress import Progress
-from xllm.ft.rail import is_rail, pin_ucx_rail, rail_netdev, rail_nic
+from xllm.ft.rail import is_rail, pin_ucx_rail, rail_nic
 from xllm.ft.replica import NO_COMMON_STEP_EXIT, Replica, job_slot_dir, restore
 from xllm.ft.sizing import startup_gate
 
@@ -70,12 +70,11 @@ class FtTrainer:
             # with this model on these GPUs: copy from the first step (the check of the first steps still runs)
             self.gpu_peak.allowed = True
         nic = rail_nic(get_local_rank(), cfg.ft.ucx_net_devices)
-        gloo_ifname = rail_netdev(nic)  # gloo fallback only
         # a send through the GPU's NCCL rail competes with NCCL: pace it; through a NIC NCCL does not use, it goes
         # as fast as it can (measured: no cost to the training)
         send_fraction = cfg.ft.copy_send_fraction if is_rail(get_local_rank(), nic) else 0.0
         self.replica = Replica(model, optimizer, cfg.ft.slot_dir, cfg.ft.k, cfg.ft.mtbf_sys, gpus_per_node(),
-                               self.gpu_peak, cfg.ft.copy_transport, gloo_ifname, send_fraction)
+                               self.gpu_peak, send_fraction)
         self.progress = Progress.for_trainer()  # None when ft runs without the agent
 
     def restore(self, cfg) -> Dict[str, Any]:

@@ -162,6 +162,16 @@ def test_auto_k_is_youngs_interval_in_steps():
     assert auto_k(0.0, 11.0, 3600) == 1
 
 
+@cuda
+def test_ft_stops_on_every_rank_without_ucc(monkeypatch):
+    import xllm.ft.replica as rep
+
+    monkeypatch.setattr(rep.dist, "is_ucc_available", lambda: False)
+    monkeypatch.setattr(rep.dist, "all_reduce", lambda t, op=None, group=None: None)
+    with pytest.raises(rep.CopyTransportError, match="UCC did not start"):
+        rep.host_group([[0, 1]], 1, 1)  # no slower transport is substituted
+
+
 def test_ranks_agree_on_the_newest_step_they_all_hold():
     assert run_ranks([{10, 20}, {10, 20}]) == [20, 20]
     assert run_ranks([{10, 30}, {10, 15, 20}]) == [10, 10]  # a failed copy write: the min offer (20) is not held by all
@@ -185,7 +195,7 @@ def test_a_full_slot_dir_fails_the_setup_with_an_error_and_leaves_the_slot_inval
     assert not meta_path(path).exists()  # the old copy is invalid: never read half-written
 
 
-# ---------------------------------------------------------------- the neighbour copy over gloo, two CPU processes
+# ---------------------------------------------------------------- the neighbour copy, two CPU processes
 
 
 def exchange_rank(rank, port, slot_dir, out, backend="gloo"):
