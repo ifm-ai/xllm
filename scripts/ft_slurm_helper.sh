@@ -17,6 +17,11 @@ SPARE_SCRIPT=$2
 POLL=${FT_HELPER_POLL:-1}
 mkdir -p "$MBOX"
 SUBMITTED=()
+# a refill spare runs where the main job runs: its partition, account and QOS (from the batch job's environment)
+SAME=()
+[ -n "${SLURM_JOB_PARTITION:-}" ] && SAME+=(--partition="$SLURM_JOB_PARTITION")
+[ -n "${SLURM_JOB_ACCOUNT:-}" ] && SAME+=(--account="$SLURM_JOB_ACCOUNT")
+[ -n "${SLURM_JOB_QOS:-}" ] && SAME+=(--qos="$SLURM_JOB_QOS")
 
 cleanup() {
   for j in "${SUBMITTED[@]}"; do scancel "$j" 2>/dev/null; done
@@ -33,7 +38,7 @@ while [ ! -e "$MBOX/stop" ]; do
       request_node)
         excl=()
         [ "$arg" != "-" ] && excl=(--exclude="$arg")
-        if out=$(sbatch --parsable "${excl[@]}" "$SPARE_SCRIPT" 2>&1); then
+        if out=$(sbatch --parsable "${SAME[@]}" "${excl[@]}" "$SPARE_SCRIPT" 2>&1); then
           jobid=${out%%;*}
           SUBMITTED+=("$jobid")
           reply="ok $jobid"

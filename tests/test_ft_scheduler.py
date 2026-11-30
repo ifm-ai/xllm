@@ -21,7 +21,9 @@ def helper(tmp_path):
     for f in bin_dir.iterdir():
         f.chmod(0o755)
     mbox = tmp_path / "mbox"
-    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", FT_HELPER_POLL="0.1")
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", FT_HELPER_POLL="0.1", SLURM_JOB_PARTITION="main",
+               SLURM_JOB_ACCOUNT="moe")
+    env.pop("SLURM_JOB_QOS", None)
     proc = subprocess.Popen(["bash", str(HELPER), str(mbox), "/path/spare.sbatch"], env=env)
     time.sleep(0.3)
     yield SlurmMailbox(mbox, timeout=10), log, mbox, proc
@@ -35,7 +37,8 @@ def test_request_and_release_round_trip(helper):
     assert job.startswith("5000")
     client.release_node(job)
     calls = log.read_text().splitlines()
-    assert calls[0] == "sbatch --parsable --exclude=dgx-1,dgx-2 /path/spare.sbatch"
+    # the refill goes to the main job's partition and account
+    assert calls[0] == "sbatch --parsable --partition=main --account=moe --exclude=dgx-1,dgx-2 /path/spare.sbatch"
     assert calls[1] == f"scancel {job}"
 
 
