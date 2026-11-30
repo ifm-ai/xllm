@@ -100,7 +100,7 @@ if [ -e "$MARKER" ] || [ "$rc" -eq 0 ]; then
   exit 0
 fi
 if [ "$rc" -eq 78 ]; then                                   # SIZING_EXIT: a configuration error, never requeued
-  echo "ft: the sizing gate refused hot swap at startup (see the trainers' log); not requeued" >&2
+  echo "ft: refused at startup, by the sizing gate or because UCC works on no node (see the trainers' log); not requeued" >&2
   cleanup
   exit 1
 fi

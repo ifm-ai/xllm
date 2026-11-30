@@ -180,7 +180,7 @@ class GpuPeakRecorder:
             log(f"{self.verdict}{note}")
 
 
-SIZING_EXIT = 78  # the gate refused ft at startup: a configuration error, never retried or requeued
+SIZING_EXIT = 78  # ft refused at startup (sizing gate, or UCC on no node): never retried or requeued
 
 
 class SizingRefused(RuntimeError):

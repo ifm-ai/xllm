@@ -1274,7 +1274,7 @@ class Agent:
                         return self.finish()
                     if outcome == "refused":  # a configuration error: the job ends and is not requeued
                         self.kill()
-                        self.store.set("end", "the ft sizing gate refused ft (see the trainers' log)")
+                        self.store.set("end", "ft was refused at startup: sizing gate or UCC (see the trainers' log)")
                         return SIZING_EXIT
                     self.state("exiting", gen)
                     if not self.kill():

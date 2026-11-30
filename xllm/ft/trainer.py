@@ -104,7 +104,7 @@ class FtTrainer:
             if e.faulty_nodes:
                 mine = int(os.environ["RANK"]) // gpus_per_node() in e.faulty_nodes
                 exit_now(NODE_FAULT_EXIT if mine else PEER_FAULT_EXIT)
-            raise
+            exit_now(SIZING_EXIT)  # no node to blame (no UCC in this torch, every node): no retry or swap fixes it
         self.progress = Progress.for_trainer()  # None when ft runs without the agent
 
     def restore(self, cfg) -> Dict[str, Any]:
