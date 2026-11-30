@@ -349,7 +349,7 @@ def main(cfg: TrainerConf):
     # reload: from the in-memory copies on an ft memory restart, else from disk if available
     if ft_memory_restart(cfg):
         restored = ft.restore(cfg)
-        for group, saved in zip(optimizer.param_groups, restored["param_groups"]):
+        for group, saved in zip(optimizer.param_groups, restored["param_groups"], strict=True):
             group.update(saved)
         set_optim_state(scheduler, restored, state, data_iterator, timings, cfg.optim)
     elif model_path is not None:
