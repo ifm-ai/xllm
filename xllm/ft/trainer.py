@@ -14,6 +14,7 @@ from typing import Any, Dict
 
 from xllm.ft.node import gpus_per_node
 from xllm.ft.progress import Progress
+from xllm.ft.rail import pin_ucx_rail
 from xllm.ft.replica import NO_COMMON_STEP_EXIT, Replica, restore
 from xllm.ft.sizing import startup_gate
 
@@ -46,6 +47,13 @@ def training_state(optimizer, scheduler, state, data_iterator) -> Dict[str, Any]
         "clip_cumulative": state.clip_cumulative,
         "data_state": data_iterator.get_state(),
     }
+
+
+def pin_copy_rail(cfg):
+    """Before torch.distributed starts: the copies of this rank go through the NIC closest to its GPU."""
+    from xllm.distributed.slurm import get_local_rank
+
+    pin_ucx_rail(get_local_rank(), cfg.ft.ucx_net_devices)
 
 
 def ignore_requeue_signal():

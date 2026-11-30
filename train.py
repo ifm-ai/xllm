@@ -63,6 +63,7 @@ from xllm.metrics import MetricLogger, build_mlogger
 from xllm.ft.trainer import FtTrainer, prepare_log_dir as ft_prepare_log_dir
 from xllm.ft.trainer import ignore_requeue_signal as ft_ignore_requeue_signal
 from xllm.ft.trainer import memory_restart as ft_memory_restart
+from xllm.ft.trainer import pin_copy_rail as ft_pin_copy_rail
 from xllm.health_metrics import HealthMetricCollector
 from xllm.modules.moe.moe import moe_layer_ids
 from xllm.modules.moe.mova import mova_layer_ids
@@ -118,6 +119,8 @@ def initialize_run(cfg: TrainerConf):
         init_signal_handler()
 
     # initialize distributed mode / model parallel
+    if cfg.ft.enabled:  # the in-memory copies use the NIC closest to the rank's GPU: set before UCX starts
+        ft_pin_copy_rail(cfg)
     logger.info("Starting init of torch.distributed...")
     slurm_cfg = init_torch_distributed(cfg.nccl_timeout)
     cfg.slurm.set_values(*slurm_cfg)

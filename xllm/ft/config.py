@@ -29,6 +29,7 @@ class FtConf(Config):
     retries: int = 2  # Failed recoveries from memory before falling back to disk.
     slot_dir: str = "/dev/shm/xllm_ft"  # Directory holding the in-memory copies (must be RAM-backed).
     local_log_dir: str = "/tmp/xllm_ft_logs"  # Per-host local directory for logs and metrics when enabled (a job subfolder is used).
+    ucx_net_devices: str = ""  # Comma separated NIC per local rank for the copies (e.g. mlx5_0,mlx5_2,...). Empty = the NIC closest to each GPU, from sysfs.
 
     def __post_init__(self):
         if self.enabled:
@@ -38,3 +39,4 @@ class FtConf(Config):
             assert self.hb_deadline >= 0 and self.hb_margin >= 0 and self.hb_interval > 0
             assert self.node_deadline > 0 and self.release_timeout >= 0 and self.refill_wait_s >= 0
             assert all(x.isdigit() for x in self.xid_replace.split(",") if x), "ft.xid_replace: comma separated Xids"
+            assert not self.ucx_net_devices or all(self.ucx_net_devices.split(",")), "ft.ucx_net_devices: comma separated NICs"
