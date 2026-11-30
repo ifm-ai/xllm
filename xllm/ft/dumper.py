@@ -110,18 +110,20 @@ def _fsync_dir(path: Path):
 
 def write_rank(slot_dir: str, staging: Path, rank: int, gen: int, step: int, abort=None) -> bool:
     """
-    Copies one rank's own slot of this step into the staging dir, under a lease taken before the slot is
-    checked, so the trainer does not overwrite it meanwhile; False if the slot already moved on. `abort` (a
-    threading.Event, set by the dump_kill test injection) stops the copy halfway with an OSError.
+    Copies one rank's own slot of this step into the staging dir, under a lease on that slot only, so the
+    trainer does not overwrite it meanwhile and keeps copying into the other one; the slot is checked again
+    once leased, and False is returned if it already moved on. `abort` (a threading.Event, set by the dump_kill
+    test injection) stops the copy halfway with an OSError.
     """
-    leases = [lease_path(slot_path(slot_dir, "own", rank, slot)) for slot in (0, 1)]
-    for lease in leases:
-        lease.touch()
+    src = own_slot_of_step(slot_dir, rank, step)
+    if src is None:
+        return False
+    lease = lease_path(src)
+    lease.touch()
     try:
         return _write_rank(slot_dir, staging, rank, gen, step, abort)
     finally:
-        for lease in leases:
-            lease.unlink(missing_ok=True)
+        lease.unlink(missing_ok=True)
 
 
 def _write_rank(slot_dir: str, staging: Path, rank: int, gen: int, step: int, abort=None) -> bool:

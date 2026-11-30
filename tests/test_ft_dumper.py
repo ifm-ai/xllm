@@ -68,12 +68,13 @@ def test_dump_leases_the_slot_while_reading_it(tmp_path, monkeypatch):
     monkeypatch.setenv("FT_EPOCH", "11:0")
     slots, root = tmp_path / "shm", tmp_path / "ft_checkpoints"
     make_slots(slots, [0], step=20)
-    path = slot_path(str(slots), "own", 0, 0)
+    make_slots(slots, [0], step=30, slot=1)
+    path, other = slot_path(str(slots), "own", 0, 0), slot_path(str(slots), "own", 0, 1)
     seen = []
     real = dumper._write_rank
-    monkeypatch.setattr(dumper, "_write_rank", lambda *a: seen.append(leased(path)) or real(*a))
+    monkeypatch.setattr(dumper, "_write_rank", lambda *a: seen.append((leased(path), leased(other))) or real(*a))
     assert dumper.write_rank(str(slots), dumper.staging_dir(root, 0, 20), 0, 0, 20)
-    assert seen == [True] and not leased(path)  # held while reading, released after
+    assert seen == [(True, False)] and not leased(path)  # only the slot read is held, released after
     lease_path(path).touch()
     old = time.time() - 3600
     os.utime(lease_path(path), (old, old))
