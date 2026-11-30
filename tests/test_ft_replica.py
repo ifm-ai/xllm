@@ -135,13 +135,19 @@ def test_a_forced_copy_stays_pending_while_the_slot_is_busy(monkeypatch, tmp_pat
     replica.maybe_copy(3, dict)
     assert started == [] and replica.force_copy  # busy: deferred, not dropped
     replica.busy = False
-    rep.lease_path(rep.slot_path(str(tmp_path), "own", 0, 1)).parent.mkdir(parents=True)
-    rep.lease_path(rep.slot_path(str(tmp_path), "own", 0, 1)).touch()
+    lease = [rep.lease_path(rep.slot_path(str(tmp_path), "own", 0, s)) for s in (0, 1)]
+    lease[0].parent.mkdir(parents=True)
+    lease[0].touch()
+    lease[1].touch()
     replica.maybe_copy(4, dict)
-    assert started == [] and replica.force_copy  # its target slot is being dumped: deferred
-    rep.lease_path(rep.slot_path(str(tmp_path), "own", 0, 1)).unlink()
+    assert started == [] and replica.force_copy  # both slots leased (a stale lease): deferred
+    lease[0].unlink()
     replica.maybe_copy(5, dict)
-    assert started == [(5, 1)] and not replica.force_copy  # copied at the next step, into the other slot
+    assert started == [(5, 0)] and not replica.force_copy  # the older slot is being dumped: into the newer one
+    lease[1].unlink()
+    replica.force_copy = True
+    replica.maybe_copy(6, dict)
+    assert started[-1] == (6, 1)  # no dump: into the slot not written last, as usual
 
 
 def run_ranks(candidates):

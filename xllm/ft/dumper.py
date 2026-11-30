@@ -111,8 +111,8 @@ def _fsync_dir(path: Path):
 def write_rank(slot_dir: str, staging: Path, rank: int, gen: int, step: int, abort=None) -> bool:
     """
     Copies one rank's own slot of this step into the staging dir, under a lease on that slot only, so the
-    trainer does not overwrite it meanwhile and keeps copying into the other one; the slot is checked again
-    once leased, and False is returned if it already moved on. `abort` (a threading.Event, set by the dump_kill
+    trainer does not overwrite it meanwhile and keeps copying into the other one (its newer copy, when the dump
+    reads the older); the slot is checked again once leased, and False is returned if it already moved on. `abort` (a threading.Event, set by the dump_kill
     test injection) stops the copy halfway with an OSError.
     """
     src = own_slot_of_step(slot_dir, rank, step)

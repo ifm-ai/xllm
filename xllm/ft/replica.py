@@ -479,7 +479,11 @@ class Replica:
             elif not self.auto and step % self.k != 0:
                 return
         slot = 0 if self.own_newest is None else 1 - self.own_newest
-        dumping = leased(slot_path(self.slot_dir, "own", self.rank, slot))
+        if leased(slot_path(self.slot_dir, "own", self.rank, slot)):
+            # the agent is dumping the older copy (a dump can take longer than k steps): overwrite the newer one
+            # meanwhile, so the copies, and the step a memory restore reaches, do not stall for the whole dump
+            slot = 1 - slot
+        dumping = leased(slot_path(self.slot_dir, "own", self.rank, slot))  # both: a stale lease of a dead dumper
         # every rank must take the same branch: the copy, and the auto k from the measured cost, are agreed here
         cost, t = self.cost.cost(), self.cost.step_time()
         blocked = torch.tensor([float(self.busy), float(not self.ready), float(dumping), -1.0 if cost is None else cost,
@@ -490,7 +494,7 @@ class Replica:
             self._update_k(cost, t)
         if busy or unready or dumping:
             why = ("the previous copy is still being sent" if busy else "the slots are not set up" if unready
-                   else "the agent is dumping a slot it would overwrite")
+                   else "both own slots are leased by the agent's dumps")
             # with a copy after every step, one that takes longer than a step skips the next: expected, not a warning
             (logger.info if busy and self.k == 1 else logger.warning)(f"ft: copy at step {step} skipped, {why}")
             return
