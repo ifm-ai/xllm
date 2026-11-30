@@ -73,17 +73,20 @@ def test_unpack_into_non_contiguous_tensors():
     assert torch.equal(dst, src[0])
 
 
-class Failing:
-    def synchronize(self):
-        raise RuntimeError("device-to-host copy failed")
-
-
 def test_a_failed_copy_is_logged_and_does_not_stop_later_copies(tmp_path):
     from xllm.ft.replica import Replica
 
     replica = Replica.__new__(Replica)
     replica.busy, replica.peer_of, replica.rank, replica.slot_dir, replica.own_newest = True, None, 0, str(tmp_path), 1
-    replica._send(0, pickle.dumps({"step": 7}), Failing(), 0.0, {"step": 7})
+    replica.device = 0
+
+    def failing(*args):
+        raise RuntimeError("device-to-host copy failed")
+
+    replica._queue_d2h = failing
+    queued = threading.Event()
+    replica._copy(0, pickle.dumps({"step": 7}), [], None, queued, 0.0, {"step": 7, "done": None})
+    assert queued.is_set()  # the optimizer step does not wait forever
     assert replica.busy is False and replica.own_newest == 1  # the slot it wrote last is unchanged
 
 
@@ -205,7 +208,7 @@ def bare_replica(tmp_path, model, optimizer):
     from xllm.ft.replica import Replica, register, state_tensors
 
     r = Replica.__new__(Replica)
-    r.model, r.optimizer, r.rank, r.slot_dir, r.peer_of = model, optimizer, 0, str(tmp_path), None
+    r.model, r.optimizer, r.rank, r.slot_dir, r.peer_of, r.device = model, optimizer, 0, str(tmp_path), None, 0
     r.nbytes = sum(t.numel() * t.element_size() for t in state_tensors(model, optimizer))
     r.own = [reserve_slot(slot_path(str(tmp_path), "own", 0, s), r.nbytes) for s in (0, 1)]
     for t in r.own:
@@ -228,6 +231,7 @@ def test_the_copy_holds_the_state_of_the_copy_step_and_publishes_its_metadata_la
     optimizer.step()  # creates the state; the step counters stay on the CPU
     assert optimizer.state[model.lin.weight]["step"].device.type == "cpu"
     r = bare_replica(tmp_path, model, optimizer)
+    monkeypatch.setattr(replica_mod, "COPY_PIECE_BYTES", 1024)  # the 8 KiB weight goes in pieces
     events = []
     monkeypatch.setattr(replica_mod, "invalidate", lambda p: events.append(("invalidate", p.name)))
     monkeypatch.setattr(replica_mod, "publish",

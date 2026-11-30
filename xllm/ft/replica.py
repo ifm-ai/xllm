@@ -3,7 +3,8 @@ In-memory copies of the training state for in-allocation recovery (ft).
 
 Every k steps each rank copies its local training state byte for byte into a RAM-backed slot on its own node: the
 persistent buffers at once (some change during the next backward, e.g. the MoE router bias), the parameters and
-optimizer state straight from the live tensors on a side CUDA stream. Those only change in the optimizer step, so
+optimizer state straight from the live tensors on a side CUDA stream, queued in pieces by a background thread.
+Those only change in the optimizer step, so
 the copy overlaps the next forward and backward, and the next optimizer step waits for it. The slot files are
 mapped and registered with CUDA once, so no staging buffer exists on the GPU or the host. A background thread then
 sends the slot host to host (UCC, or gloo) to the rank G places ahead (the same GPU on the next node), which
@@ -31,6 +32,7 @@ from xllm.ft.sizing import GpuPeakRecorder
 
 logger = logging.getLogger()
 
+COPY_PIECE_BYTES = 128 * 2**20  # the D2H of a copy is queued one piece of this size at a time (about 3.5 ms each)
 HOST_GROUP_WARMUP_S = 120.0  # a transport that does not move 8 bytes in this time is broken: fall back to gloo
 
 
@@ -62,7 +64,8 @@ def nbytes(t: torch.Tensor) -> int:
     return t.numel() * t.element_size()
 
 
-def state_parts(model: torch.nn.Module, optimizer: torch.optim.Optimizer) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+def state_parts(model: torch.nn.Module,
+                optimizer: torch.optim.Optimizer) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
     """The local tensors that make up a rank's training state, in a fixed order: the parameters, each followed by
     its optimizer state (both change only in the optimizer step), then the persistent buffers."""
     params = []
@@ -222,11 +225,10 @@ class Replica:
         self.setup: Optional[threading.Thread] = None
         self.ready = self.setup_failed = False
         self.busy = False
-        self.pending: Optional[torch.cuda.Event] = None  # device-to-host copy that the next optimizer step waits for
-        self.stall: Optional[Tuple[torch.cuda.Event, torch.cuda.Event]] = None  # that wait, timed on the GPU
+        self.pending: Optional[Tuple[threading.Event, Dict[str, Any]]] = None  # the next optimizer step waits for it
         self.force_copy = False  # set by a memory restore: copy at the first allowed step
         self.thread: Optional[threading.Thread] = None
-        self.timings: List[Dict[str, Any]] = []  # one per copy: step, host_s, stall_s, d2h_s, send_s
+        self.timings: List[Dict[str, Any]] = []  # one per copy: step, host_s, queue_wait_s, stall_s, d2h_s, send_s
         self.probe: Optional[Dict[str, Any]] = None  # auto k: the first copy and the step time around it
 
     # ------------------------------------------------------------------ slots
@@ -318,20 +320,20 @@ class Replica:
         return False
 
     def _hold(self, copy: Dict[str, Any]) -> Optional[float]:
-        """Seconds the copy held the training loop: issuing it, plus the wait at the next optimizer step (known once
-        that step ran on the GPU: call where the stream is drained)."""
+        """Seconds the copy held the training loop: issuing it, plus the wait at the next optimizer step, on the host
+        and on the GPU (known once that step ran on the GPU: call where the stream is drained)."""
         if copy["stall_s"] is None and copy.get("stall") is not None:
             start, end = copy.pop("stall")
             end.synchronize()
             copy["stall_s"] = start.elapsed_time(end) / 1e3
-        return None if copy["stall_s"] is None else copy["host_s"] + copy["stall_s"]
+        return None if copy["stall_s"] is None else copy["host_s"] + copy["queue_wait_s"] + copy["stall_s"]
 
     def _start_copy(self, step: int, training_state: Dict[str, Any]):
         t0 = timer()
         if self.timings and self.rank == 0 and self._hold(self.timings[-1]) is not None:
             last = self.timings[-1]
             logger.info(f"ft: copy of step {last['step']} held the training loop {self._hold(last):.3f} s "
-                        f"({last['stall_s']:.3f} s at the optimizer step)")
+                        f"({last['queue_wait_s'] + last['stall_s']:.3f} s at the optimizer step)")
         slot = 0 if self.own_newest is None else 1 - self.own_newest
         params, buffers = state_parts(self.model, self.optimizer)
         assert sum(nbytes(t) for t in params + buffers) == self.nbytes, "the training state changed size"
@@ -345,43 +347,94 @@ class Replica:
         # parameters and optimizer state change only in the optimizer step: copy them while the next step runs
         ready = torch.cuda.Event()
         ready.record()
-        with torch.cuda.stream(self.stream):
-            self.stream.wait_event(ready)
-            copy_to_host(params, out)
-            done = torch.cuda.Event()
-            done.record(self.stream)
-        self.pending = done
-        record = {"step": step, "host_s": timer() - t0, "stall_s": None, "d2h_s": None, "send_s": None}
+        self.stream.wait_event(ready)
+        record = {"step": step, "host_s": timer() - t0, "queue_wait_s": 0.0, "stall_s": None, "d2h_s": None,
+                  "send_s": None, "done": None}
         self.timings.append(record)
         if self.probe is not None and self.probe["copy"] is None:
             self.probe["copy"] = record
+        queued = threading.Event()
+        self.pending = (queued, record)
         self.busy = True
-        self.thread = threading.Thread(target=self._send, args=(slot, meta, done, t0, record), daemon=True)
+        self.thread = threading.Thread(target=self._copy, args=(slot, meta, params, out, queued, t0, record),
+                                       daemon=True)
         self.thread.start()
 
+    def _queue_d2h(self, tensors: List[torch.Tensor], out: torch.Tensor) -> torch.cuda.Event:
+        """
+        Queues the device-to-host copy of the tensors into out on the side stream, one piece of about
+        COPY_PIECE_BYTES at a time. While the side stream has device-to-host copies queued, a small one of the
+        training loop on another stream (loss.item(), the MoE split sizes) does not get through (measured: item()
+        waited for all of a 4 GiB copy queued in 32 pieces, 68 ms, even with one piece always queued ahead); with
+        a gap between pieces it waits 0.2 ms at most, for about 5 % of the copy's bandwidth. Returns the event of the
+        last piece. CPU tensors (e.g. AdamW's step) are copied on the host.
+        """
+        off, since_event = 0, 0
+        with torch.cuda.stream(self.stream):
+            for t in tensors:
+                t, n = t.detach(), nbytes(t)
+                if not t.is_cuda:
+                    out[off:off + n].copy_(t.reshape(-1).view(torch.uint8))
+                    off += n
+                    continue
+                flat = (t if t.is_contiguous() else t.contiguous()).reshape(-1).view(torch.uint8)
+                for a in range(0, n, COPY_PIECE_BYTES):
+                    b = min(n, a + COPY_PIECE_BYTES)
+                    out[off + a:off + b].copy_(flat[a:b], non_blocking=True)
+                    since_event += b - a
+                    if since_event >= COPY_PIECE_BYTES:
+                        piece = torch.cuda.Event()
+                        piece.record()
+                        while not piece.query():  # not synchronize(): it would hold the GIL
+                            time.sleep(0.0002)
+                        since_event = 0
+                off += n
+            done = torch.cuda.Event()
+            done.record()
+        return done
+
     def wait_copy(self):
-        """Call right before the optimizer step: it must not change the tensors while they are being copied. The
-        stream waits on the GPU, the host does not block; the wait is timed for the auto k."""
+        """Call right before the optimizer step: it must not change the tensors while they are being copied. The host
+        only waits if the copy is not fully queued yet (it is slower than forward and backward); the stream then
+        waits on the GPU for the rest. Both waits are timed for the auto k."""
         if self.pending is None:
             return
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        start.record()
-        torch.cuda.current_stream().wait_event(self.pending)
-        end.record()
-        self.timings[-1]["stall"] = (start, end)
+        queued, record = self.pending
+        t0 = timer()
+        queued.wait()
+        record["queue_wait_s"] = timer() - t0
+        if record["done"] is not None:
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            torch.cuda.current_stream().wait_event(record["done"])
+            end.record()
+            record["stall"] = (start, end)
+        else:
+            record["stall_s"] = 0.0
         self.pending = None
 
-    def _send(self, slot: int, meta: bytes, done: torch.cuda.Event, t0: float, record: Dict[str, Any]):
+    def _copy(self, slot: int, meta: bytes, params: List[torch.Tensor], out: torch.Tensor, queued: threading.Event,
+              t0: float, record: Dict[str, Any]):
         copied = None
         try:
-            while not done.query():  # not done.synchronize(): it holds the GIL until the copy is done
-                time.sleep(0.002)
-            record["d2h_s"] = timer() - t0
-            copied = meta
-            publish(slot_path(self.slot_dir, "own", self.rank, slot), meta)
-            self.own_newest = slot
+            torch.cuda.set_device(self.device)
+            record["done"] = self._queue_d2h(params, out)
+            record["queue_s"] = timer() - t0
+        except Exception as e:
+            logger.error(f"ft: own copy of step {record['step']} could not be queued: {e!r}")
+        finally:
+            queued.set()
+        try:
+            done = record["done"]
+            if done is not None:
+                while not done.query():  # not done.synchronize(): it holds the GIL until the copy is done
+                    time.sleep(0.002)
+                record["d2h_s"] = timer() - t0
+                copied = meta
+                publish(slot_path(self.slot_dir, "own", self.rank, slot), meta)
+                self.own_newest = slot
         except Exception as e:  # e.g. /dev/shm full: this copy is lost (its meta was removed first), the next one retries
-            logger.error(f"ft: own copy of step {pickle.loads(meta)['step']} failed: {e!r}")
+            logger.error(f"ft: own copy of step {record['step']} failed: {e!r}")
         try:
             if self.peer_of is not None:
                 t1 = timer()
@@ -391,7 +444,7 @@ class Replica:
                 logger.info(f"ft: copy of step {record['step']}: device to host in {record['d2h_s']:.2f} s, "
                             f"sent in {record['send_s'] or 0:.2f} s")
         except Exception as e:
-            logger.error(f"ft: neighbour copy of step {pickle.loads(meta)['step']} failed: {e!r}")
+            logger.error(f"ft: neighbour copy of step {record['step']} failed: {e!r}")
         finally:
             self.busy = False
 
