@@ -23,6 +23,7 @@ from xllm.data.buffer_assembler.buffer_assembler import BufferAssembler
 from xllm.data.buffer_assembler.packer.packer import (
     SimpleConcatPacker,
     BestFitPacker,
+    HybridPacker,
     IGNORE_INDEX
 )
 from xllm.data.data_types import PackedSeq, Batch
@@ -50,7 +51,9 @@ class MultiSourceDataLoader:
       pending chunks across refills.
     - world_rank: Rank of current GPU process.
     - world_size: Total number of ranks.
-    - packing_type: "simple" concatenation or "bestfit" bin packing.
+    - packing_type: "simple" concatenation, "bestfit" bin packing, or "hybrid"
+      (bestfit that spreads chunks into the emptiest bin, but best-fit into
+      nearly-full bins).
     - num_workers: Number of tokenizer worker threads used during buffer refill.
     - max_consecutive_skips: Fail a source after this many consecutive records
       fail to produce tokenized features.
@@ -96,8 +99,9 @@ class MultiSourceDataLoader:
         self.pad_id = bos_id
 
         _packing_type = packing_type.lower()
-        if _packing_type == "bestfit":
-            self.packer = BestFitPacker(
+        bin_packers = {"bestfit": BestFitPacker, "hybrid": HybridPacker}
+        if _packing_type in bin_packers:
+            self.packer = bin_packers[_packing_type](
                 seq_len=seq_len,
                 max_active_bins=max(1, int(num_buffered_seq * 1.02)),
                 pad_id=self.pad_id,
@@ -107,7 +111,7 @@ class MultiSourceDataLoader:
         elif _packing_type == "simple":
             self.packer = SimpleConcatPacker(seq_len=seq_len, pad_id=self.pad_id)
         else:
-            raise ValueError(f"Unknown packing_type: {packing_type!r}. Supported: 'simple', 'bestfit'")
+            raise ValueError(f"Unknown packing_type: {packing_type!r}. Supported: 'simple', 'bestfit', 'hybrid'")
 
         # build streamers
         self.streamers: Dict[str, DatasetStreamer] = {}  # keyed by dataset_dir
