@@ -119,7 +119,7 @@ def initialize_run(cfg: TrainerConf):
         init_signal_handler()
 
     # initialize distributed mode / model parallel
-    if cfg.ft.enabled:  # the in-memory copies use the NIC closest to the rank's GPU: set before UCX starts
+    if cfg.ft.enabled:  # the in-memory copies use a NIC NCCL does not use (else the GPU's rail): set before UCX starts
         ft_pin_copy_rail(cfg)
     logger.info("Starting init of torch.distributed...")
     slurm_cfg = init_torch_distributed(cfg.nccl_timeout)

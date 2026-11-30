@@ -29,7 +29,7 @@ class FtConf(Config):
     retries: int = 2  # Failed recoveries from memory before falling back to disk.
     slot_dir: str = "/dev/shm/xllm_ft"  # Directory holding the in-memory copies (must be RAM-backed).
     local_log_dir: str = "/tmp/xllm_ft_logs"  # Per-host local directory for logs and metrics when enabled (a job subfolder is used).
-    copy_send_fraction: float = 0.5  # The neighbour copy is paced to last this fraction of the measured interval between copies (0 = as fast as the network goes), not to burst on the rail NCCL uses.
+    copy_send_fraction: float = 0.5  # When the neighbour copy goes through the GPU's NCCL rail (no other NIC on the node), it is paced to last this fraction of the interval between copies, not to burst on NCCL's NIC (0 = as fast as the network goes).
     copy_transport: str = "ucc"  # Host-to-host transport of the neighbour copies: "ucc" (RDMA) or "gloo" (TCP); ucc falls back to gloo when it does not start.
     ucx_net_devices: str = ""  # Comma separated NIC per local rank for the copies (e.g. mlx5_0,mlx5_2,...). Empty = the NIC closest to each GPU, from sysfs.
 
