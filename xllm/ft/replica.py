@@ -204,8 +204,6 @@ class Replica:
         self.gpus_per_node = gpus_per_node
         self.peer_of = (self.rank + gpus_per_node) % self.world if multi_node else None
         self.peer_src = (self.rank - gpus_per_node) % self.world if multi_node else None
-        # NCCL: the copy decisions
-        self.group = dist.new_group(list(range(self.world)), use_local_synchronization=get_local_synchronization())
         self.host_group = None  # the neighbour copies, over host memory
         if multi_node:
             rings = [list(range(i, self.world, gpus_per_node)) for i in range(gpus_per_node)]
@@ -285,7 +283,7 @@ class Replica:
         elif self.k > 0 and step % self.k != 0:
             return
         blocked = torch.tensor([int(self.busy), int(not self.ready)], device="cuda")
-        dist.all_reduce(blocked, op=dist.ReduceOp.MAX, group=self.group)
+        dist.all_reduce(blocked, op=dist.ReduceOp.MAX)
         busy, unready = blocked.tolist()
         if busy or unready:
             why = "the previous copy is still being sent" if busy else "the slots are not set up"
@@ -302,14 +300,14 @@ class Replica:
             self.probe = {"step": step, "t0": timer(), "copy": None}
             return True
         busy = torch.tensor([int(self.busy)], device="cuda")  # every rank must take the same branch
-        dist.all_reduce(busy, op=dist.ReduceOp.MAX, group=self.group)
+        dist.all_reduce(busy, op=dist.ReduceOp.MAX)
         if busy.item():
             return False
         t = (timer() - self.probe["t0"]) / max(1, step - self.probe["step"])
         copy = self.probe["copy"]
         hold = self._hold(copy) if copy is not None else None
         cost = torch.tensor([-1.0 if hold is None else hold, t], device="cuda", dtype=torch.float64)
-        dist.all_reduce(cost, op=dist.ReduceOp.MAX, group=self.group)
+        dist.all_reduce(cost, op=dist.ReduceOp.MAX)
         c, t = cost.tolist()
         if c < 0:  # the probe copy was skipped: probe again
             self.probe = None
