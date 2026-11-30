@@ -16,7 +16,7 @@ from xllm.distributed.slurm import get_local_rank
 from xllm.ft.node import gpus_per_node
 from xllm.ft.progress import Progress
 from xllm.ft.rail import pin_ucx_rail, rail_netdev, rail_nic
-from xllm.ft.replica import NO_COMMON_STEP_EXIT, Replica, restore
+from xllm.ft.replica import NO_COMMON_STEP_EXIT, Replica, job_slot_dir, restore
 from xllm.ft.sizing import startup_gate
 
 logger = logging.getLogger()
@@ -64,7 +64,7 @@ class FtTrainer:
     def __init__(self, cfg, model, optimizer):
         ignore_requeue_signal()  # already done at startup by train.py; also for a trainer built another way
         # sizing gate: host memory now, GPU memory after the first steps
-        self.gpu_peak = startup_gate(model, optimizer, cfg.ft.slot_dir, cfg.dcp_for_optimizer)
+        self.gpu_peak = startup_gate(model, optimizer, str(job_slot_dir(cfg.ft.slot_dir)), cfg.dcp_for_optimizer)
         gloo_ifname = rail_netdev(rail_nic(get_local_rank(), cfg.ft.ucx_net_devices))  # gloo fallback only
         self.replica = Replica(model, optimizer, cfg.ft.slot_dir, cfg.ft.k, cfg.ft.mtbf_sys, gpus_per_node(),
                                self.gpu_peak, cfg.ft.copy_transport, gloo_ifname)

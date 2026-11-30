@@ -263,3 +263,8 @@ def test_a_restore_drops_the_copies_newer_than_the_agreed_step(tmp_path):
         publish(path(slot), pickle.dumps({"step": step, "epoch": run_epoch(), "rank": 2}))
     drop_newer(path, 2, 30)  # another rank lacked step 40
     assert valid_steps(path, 2) == {30: 0}
+
+
+def test_slots_live_in_a_per_job_subdirectory(monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    assert str(slot_path("/dev/shm/xllm_ft", "peer", 7, 1)) == "/dev/shm/xllm_ft/job_123/ft_peer_r000007_s1"

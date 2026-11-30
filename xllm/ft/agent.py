@@ -23,6 +23,7 @@ import datetime
 import glob
 import logging
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -35,7 +36,7 @@ from torch.distributed import TCPStore
 
 from xllm.ft.inject import InjectionReader
 from xllm.ft.progress import PROGRESS_ENV, Progress, progress_path
-from xllm.ft.replica import NO_COMMON_STEP_EXIT
+from xllm.ft.replica import NO_COMMON_STEP_EXIT, job_slot_dir
 
 logger = logging.getLogger()
 
@@ -234,6 +235,7 @@ class Agent:
                 os.unlink(f)
             except FileNotFoundError:
                 pass
+        shutil.rmtree(job_slot_dir(self.conf.slot_dir), ignore_errors=True)
 
     def _on_sigterm(self, signum, frame):
         logger.warning(f"ft agent {self.node}: SIGTERM, stopping trainers")

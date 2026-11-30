@@ -39,10 +39,15 @@ def run_epoch() -> Tuple[str, str]:
     return os.environ.get("SLURM_JOB_ID", "local"), os.environ.get("SLURM_RESTART_COUNT", "0")
 
 
+def job_slot_dir(slot_dir: str) -> Path:
+    """This job's slots, in their own subdirectory: other jobs' files in slot_dir are never taken for ours."""
+    job, _ = run_epoch()
+    return Path(slot_dir) / f"job_{job}"
+
+
 def slot_path(slot_dir: str, kind: str, rank: int, slot: int) -> Path:
     """kind is "own" (this rank's state) or "peer" (the state held for another rank); rank is the state's owner."""
-    job, _ = run_epoch()
-    return Path(slot_dir) / f"ft_{job}_{kind}_r{rank:06d}_s{slot}"
+    return job_slot_dir(slot_dir) / f"ft_{kind}_r{rank:06d}_s{slot}"
 
 
 def meta_path(path: Path) -> Path:
@@ -108,6 +113,7 @@ def publish(path: Path, meta: bytes):
 
 def reserve_slot(path: Path, size: int) -> torch.Tensor:
     """The slot file mapped in memory (writes go to the file), created with its space reserved if needed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists() or path.stat().st_size != size:
         invalidate(path)
         with open(path, "wb") as f:
@@ -206,7 +212,6 @@ class Replica:
             self.host_group = host_group(transport, rings, self.peer_of, self.peer_src, gloo_ifname)
         self.device = torch.cuda.current_device()
         self.stream = torch.cuda.Stream()
-        Path(slot_dir).mkdir(parents=True, exist_ok=True)
         # the slot each kind of copy wrote last (the next copy overwrites the other one)
         self.own_newest = newest_slot(lambda s: slot_path(slot_dir, "own", self.rank, s), self.rank)
         self.peer_newest = None
