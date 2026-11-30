@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from xllm.config import DataLoaderConfig, ModelConf, OptimConf, SlurmConf, TokenizerConf, TrainerConf, ValidConf
@@ -45,7 +47,18 @@ def test_discover_node(tmp_path):
     node = discover_node(str(missing))
     assert node.gpus >= 0
     assert 0 < node.shm_free_bytes <= node.shm_bytes
-    assert node.ram_bytes > 0
+    assert 0 < node.ram_available_bytes <= node.ram_bytes
+    assert node.slot_dir_bytes == 0  # no slot dir yet
+
+
+def test_slot_dir_bytes_counts_our_files(tmp_path):
+    slots = tmp_path / "slots"
+    (slots / "sub").mkdir(parents=True)
+    (slots / "own_a").write_bytes(b"x" * 100_000)
+    (slots / "sub" / "peer_a").write_bytes(b"x" * 50_000)
+    (slots / "sparse").touch()
+    os.truncate(slots / "sparse", 10**9)  # apparent size only: takes no space
+    assert 150_000 <= discover_node(str(slots)).slot_dir_bytes < 150_000 + 3 * 65536
 
 
 def test_log_dir_is_dump_dir_when_off_and_local_when_on(monkeypatch):

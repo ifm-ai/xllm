@@ -11,8 +11,12 @@ from xllm.ft.sizing import (
 GB = 10**9
 
 
-def node(shm_gb, ram_gb, gpus=8):
-    return NodeResources(gpus=gpus, shm_bytes=shm_gb * GB, shm_free_bytes=shm_gb * GB, ram_bytes=ram_gb * GB)
+def node(shm_gb, ram_gb, gpus=8, shm_free_gb=None, ram_available_gb=None, ours_gb=0):
+    return NodeResources(
+        gpus=gpus, shm_bytes=shm_gb * GB, ram_bytes=ram_gb * GB, slot_dir_bytes=ours_gb * GB,
+        shm_free_bytes=(shm_gb if shm_free_gb is None else shm_free_gb) * GB,
+        ram_available_bytes=(ram_gb if ram_available_gb is None else ram_available_gb) * GB,
+    )
 
 
 class Net(nn.Module):
@@ -78,19 +82,35 @@ def test_shortfall_is_reported():
     assert "SHORT by" in str(shm_check)
 
 
+def test_free_space_not_total():
+    # 192 GB of slots fit in a 504 GB /dev/shm, but not when other jobs' files left only 200 GB of it free
+    assert check_host(6 * GB, 0, node(504, 2000))[0].ok
+    shm_check, ram_check = check_host(6 * GB, 0, node(504, 2000, shm_free_gb=200))
+    assert not shm_check.ok and shm_check.available == int(USABLE_FRACTION * 200 * GB)
+    assert ram_check.ok
+    # our own slots from before a restart are reused: they count as free
+    assert check_host(6 * GB, 0, node(504, 2000, shm_free_gb=200, ours_gb=192))[0].ok
+
+
+def test_available_ram_not_total():
+    _, ram_check = check_host(6 * GB, 2 * GB, node(504, 2000, ram_available_gb=250))
+    assert not ram_check.ok and ram_check.available == int(USABLE_FRACTION * 250 * GB)
+    _, ram_check = check_host(6 * GB, 2 * GB, node(504, 2000, ram_available_gb=250, ours_gb=192))
+    assert ram_check.ok  # our tmpfs slots are out of MemAvailable, and are reused
+
+
 def test_gpu_check_adds_small_copy_buffers():
     assert check_gpu(50 * GB, 80 * GB).needed == 50 * GB + GPU_COPY_BYTES
     assert not check_gpu(80 * GB - GPU_COPY_BYTES // 2, 80 * GB).ok
 
 
 class FakeCuda:
-    def __init__(self, monkeypatch, peaks, total):
+    def __init__(self, monkeypatch, peaks, total, outside=0, reserved=0):
+        """outside: memory outside the caching allocator (context, NCCL); reserved: what the allocator holds now."""
         self.peaks = iter(peaks)
         monkeypatch.setattr("torch.cuda.max_memory_reserved", lambda: next(self.peaks))
-        monkeypatch.setattr("torch.cuda.current_device", lambda: 0)
-        monkeypatch.setattr(
-            "torch.cuda.get_device_properties", lambda d: type("P", (), {"total_memory": total})()
-        )
+        monkeypatch.setattr("torch.cuda.memory_reserved", lambda: reserved)
+        monkeypatch.setattr("torch.cuda.mem_get_info", lambda: (total - outside - reserved, total))
 
 
 def test_gpu_peak_counts_steps_not_iterations(monkeypatch):
@@ -118,3 +138,14 @@ def test_gpu_shortfall_keeps_copies_off(monkeypatch):
     for step in range(4):
         rec.record(step)
     assert rec.verdict is not None and not rec.verdict.ok and not rec.copies_allowed
+
+
+def test_gpu_memory_outside_the_allocator_is_not_available(monkeypatch):
+    from xllm.ft.sizing import GpuPeakRecorder
+
+    # the peak fits in the GPU with the copy buffers, but not once the context and NCCL take 2 GB of it
+    FakeCuda(monkeypatch, peaks=[78 * GB] * 5, total=80 * GB, outside=2 * GB, reserved=70 * GB)
+    rec = GpuPeakRecorder(steps=2)
+    for step in range(4):
+        rec.record(step)
+    assert rec.verdict.available == 78 * GB and not rec.verdict.ok

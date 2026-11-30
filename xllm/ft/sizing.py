@@ -121,17 +121,19 @@ def check_host(slot_bytes: int, staging_bytes: int, node: NodeResources) -> List
     """
     Per-node checks at startup. slot_bytes / staging_bytes are the largest over all ranks: the peer slots hold
     the state of another node's ranks. The slots are RAM (tmpfs) and registered in place, so RAM only adds the
-    checkpoint staging.
+    checkpoint staging. Both checks are against what is free now, not the totals: other jobs' files may hold
+    much of /dev/shm. The files already in slot_dir are our slots from before a restart, which the copies reuse.
     """
-    g = node.gpus
+    g, ours = node.gpus, node.slot_dir_bytes
     shm = SLOTS_PER_RANK * slot_bytes * g
     return [
-        SizingCheck("/dev/shm", shm, int(USABLE_FRACTION * node.shm_bytes)),
-        SizingCheck("RAM", shm + staging_bytes * g, int(USABLE_FRACTION * node.ram_bytes)),
+        SizingCheck("/dev/shm", shm, int(USABLE_FRACTION * (node.shm_free_bytes + ours))),
+        SizingCheck("RAM", shm + staging_bytes * g, int(USABLE_FRACTION * (node.ram_available_bytes + ours))),
     ]
 
 
 def check_gpu(peak_reserved: int, gpu_bytes: int) -> SizingCheck:
+    """gpu_bytes: what the caching allocator can have, i.e. the GPU less the memory outside it (context, NCCL)."""
     return SizingCheck("GPU", peak_reserved + GPU_COPY_BYTES, gpu_bytes)
 
 
@@ -163,8 +165,10 @@ class GpuPeakRecorder:
             return
         self.peaks.append(torch.cuda.max_memory_reserved())
         if len(self.peaks) == self.steps:
-            gpu_bytes = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-            self.verdict = check_gpu(max(self.peaks), gpu_bytes)
+            # the memory outside the caching allocator (CUDA context, NCCL buffers) is not available to it
+            free, total = torch.cuda.mem_get_info()
+            outside = total - free - torch.cuda.memory_reserved()
+            self.verdict = check_gpu(max(self.peaks), total - outside)
             # copies are collective: they go on only if every rank fits
             nccl = torch.distributed.is_initialized() and torch.distributed.get_backend() == "nccl"
             ok = torch.tensor([int(self.verdict.ok)], device="cuda" if nccl else "cpu")  # the backend's, on every rank
@@ -185,7 +189,9 @@ def startup_gate(model: torch.nn.Module, optimizer: torch.optim.Optimizer, slot_
     slot_bytes, staging_bytes = sizes.tolist()
     node = discover_node(slot_dir)
     logger.info(f"ft sizing: this rank's state {state}; largest slot {slot_bytes / 1e9:.2f} GB, "
-                f"{SLOTS_PER_RANK} slots x {node.gpus} GPUs")
+                f"{SLOTS_PER_RANK} slots x {node.gpus} GPUs; {slot_dir}: {node.shm_free_bytes / 1e9:.1f} GB free of "
+                f"{node.shm_bytes / 1e9:.1f} GB, {node.slot_dir_bytes / 1e9:.1f} GB already ours; RAM "
+                f"{node.ram_available_bytes / 1e9:.1f} GB available of {node.ram_bytes / 1e9:.1f} GB")
     checks = check_host(slot_bytes, staging_bytes, node)
     for check in checks:
         logger.info(str(check))

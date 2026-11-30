@@ -1,7 +1,8 @@
 """
 Resources of the local node, discovered at run time so that no cluster constant
-is needed: GPU count, size of the RAM-backed filesystem holding the in-memory
-copies, and physical RAM.
+is needed: GPU count, size and free space of the RAM-backed filesystem holding
+the in-memory copies, the space our own slot files already take there, and
+physical and available RAM.
 """
 
 import os
@@ -15,8 +16,10 @@ import torch
 class NodeResources:
     gpus: int
     shm_bytes: int  # size of the filesystem holding the slot directory
-    shm_free_bytes: int
+    shm_free_bytes: int  # space free in it: other jobs' files may already take a large part
     ram_bytes: int
+    ram_available_bytes: int  # MemAvailable: tmpfs files, ours or not, are not available
+    slot_dir_bytes: int  # space the files already in the slot directory take (the slots of a run before a restart)
 
 
 def existing_ancestor(path: Path) -> Path:
@@ -26,6 +29,26 @@ def existing_ancestor(path: Path) -> Path:
     return path
 
 
+def used_bytes(path: Path) -> int:
+    """Space the files under path take (allocated blocks, not their apparent size); 0 if it does not exist."""
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_blocks * 512
+            except FileNotFoundError:  # removed while we walk
+                pass
+    return total
+
+
+def available_ram() -> int:
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES")
+
+
 def discover_node(slot_dir: str) -> NodeResources:
     st = os.statvfs(existing_ancestor(Path(slot_dir)))
     return NodeResources(
@@ -33,4 +56,6 @@ def discover_node(slot_dir: str) -> NodeResources:
         shm_bytes=st.f_frsize * st.f_blocks,
         shm_free_bytes=st.f_frsize * st.f_bavail,
         ram_bytes=os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"),
+        ram_available_bytes=available_ram(),
+        slot_dir_bytes=used_bytes(Path(slot_dir)),
     )
