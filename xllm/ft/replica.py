@@ -467,8 +467,10 @@ def unpack(tensors: List[torch.Tensor], buf: torch.Tensor):
         src = buf[off:off + n].to(t.device)
         if t.is_contiguous():
             t.view(-1).view(torch.uint8).copy_(src)
-        else:  # through a contiguous buffer, in the order copy_to_host() wrote it
-            t.copy_(src.view(t.dtype).view(t.shape))
+        else:  # through a contiguous buffer, in the order copy_to_host() wrote it (src may be misaligned for t's dtype)
+            tmp = torch.empty(t.shape, dtype=t.dtype, device=t.device)
+            tmp.view(-1).view(torch.uint8).copy_(src)
+            t.copy_(tmp)
         off += n
     assert off == buf.numel(), "the copy does not match the training state"
 

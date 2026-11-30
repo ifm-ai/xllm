@@ -55,6 +55,15 @@ def test_a_slot_is_mapped_shared_and_kept_while_its_size_holds(tmp_path):
     assert read_meta(path) is None and path.stat().st_size == 32
 
 
+def test_unpack_into_a_non_contiguous_tensor_after_an_odd_sized_one():
+    src = [torch.randn(7).to(torch.bfloat16), torch.randn(6, 4).t()]  # the second starts at byte 14
+    buf = torch.empty(14 + 96, dtype=torch.uint8)
+    copy_to_host(src, buf)
+    dst = [torch.zeros(7, dtype=torch.bfloat16), torch.zeros(6, 4).t()]
+    unpack(dst, buf)
+    assert torch.equal(dst[0], src[0]) and torch.equal(dst[1], src[1])
+
+
 def test_unpack_into_non_contiguous_tensors():
     src = [torch.randn(4, 6)]
     buf = torch.empty(4 * 6 * 4, dtype=torch.uint8)
