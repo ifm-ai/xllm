@@ -60,10 +60,12 @@ _GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS = (
 )
 
 # Residual-stream points each decoder layer records, in packing order, and the metric name each
-# gets. Only "ffn", the layer output, is required; any other point is presence-driven, like kq:
-# every layer records it or no layer does. On MoE and MoVA layers "ffn" is after the MoE.
-_ACTIVATION_POINTS = ("attention", "ffn")
-_REQUIRED_ACTIVATION_POINT = "ffn"
+# gets. A point is the stream after that sublayer has been added back into it, x + attn(x), not
+# the sublayer's own output. Only "post_ffn", the layer output, is required; any other point is
+# presence-driven, like kq: every layer records it or no layer does. On MoE and MoVA layers
+# "post_ffn" is after the MoE.
+_ACTIVATION_POINTS = ("post_attention", "post_ffn")
+_REQUIRED_ACTIVATION_POINT = "post_ffn"
 _MatrixParameterPaths = Tuple[Tuple[str, str], ...]
 _MatrixNormBlock = Tuple[Tuple[str, ...], torch.Tensor, Optional[str]]
 
@@ -184,7 +186,7 @@ def active_collector() -> Optional["HealthMetricCollector"]:
     return _ACTIVE_COLLECTOR
 
 
-def record_activation(layer_idx: int, x: torch.Tensor, point: str = "ffn") -> None:
+def record_activation(layer_idx: int, x: torch.Tensor, point: str = "post_ffn") -> None:
     if _ACTIVE_COLLECTOR is not None:
         _ACTIVE_COLLECTOR.record_activation(layer_idx, x, point)
 
@@ -318,8 +320,8 @@ class HealthMetricCollector:
         return x.sum(dtype=torch.float32), min_, max_, x.numel()
 
     @torch.no_grad()
-    def record_activation(self, layer_idx: int, x: torch.Tensor, point: str = "ffn") -> None:
-        """Record the residual stream after one sublayer: "attention", or "ffn" for the layer output."""
+    def record_activation(self, layer_idx: int, x: torch.Tensor, point: str = "post_ffn") -> None:
+        """Record the residual stream after one sublayer: "post_attention", or "post_ffn" for the layer."""
         if not self.recording:
             return
         if point not in _ACTIVATION_POINTS:

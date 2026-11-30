@@ -153,7 +153,7 @@ class TransformerBlock(nn.Module):
         y, cache = self.attention(
             x, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache
         )
-        health.record_activation(self.layer_id, y, "attention")
+        health.record_activation(self.layer_id, y, "post_attention")
         # FFN
         out = self.nffn(y)
 

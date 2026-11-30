@@ -10,7 +10,7 @@ MOE = dict(num_experts=4, num_activated_experts=2, expert_inter_dim=8, num_dense
 MOVA = dict(num_values=4, num_activated_values=2)  # MoVA layers carry an MoE too
 
 
-def _activations(metrics, layer_idx, point="ffn"):
+def _activations(metrics, layer_idx, point="post_ffn"):
     return stats(metrics, f"activation_stats/layer_{layer_idx:03d}/{point}")
 
 
@@ -107,7 +107,7 @@ def test_identity_layers_log_hand_computed_stats_at_both_points(rows, tokens, ex
     metrics = logged_metrics(model, torch.tensor(tokens))
 
     for layer_idx in range(2):
-        assert _activations(metrics, layer_idx, "attention") == pytest.approx(expected)
+        assert _activations(metrics, layer_idx, "post_attention") == pytest.approx(expected)
         assert _activations(metrics, layer_idx) == pytest.approx(expected)
 
 
@@ -118,7 +118,7 @@ def test_each_layer_logs_its_own_attention_output(num_layers, overrides):
 
     metrics = logged_metrics(model, loss_scale=1.0)  # a backward recomputes checkpointed blocks
 
-    assert [_activations(metrics, i, "attention") for i in range(num_layers)] == [
+    assert [_activations(metrics, i, "post_attention") for i in range(num_layers)] == [
         pytest.approx(attention, rel=1e-5, abs=1e-6) for attention in _attention_outputs(model)
     ]
 
@@ -129,11 +129,11 @@ def test_moe_and_mova_layers_log_both_points(overrides):
 
     metrics = logged_metrics(model, router_stats_layers={"moe": moe_layer_ids(model)})
 
-    assert [_activations(metrics, i, "attention") for i in range(3)] == [
+    assert [_activations(metrics, i, "post_attention") for i in range(3)] == [
         pytest.approx(attention, rel=1e-5, abs=1e-6) for attention in _attention_outputs(model)
     ]
     assert [_activations(metrics, i) for i in range(3)] == [
         pytest.approx(layer, rel=1e-5, abs=1e-6) for layer in _layer_outputs(model)
     ]
     # The routed sublayer of layers 1 and 2 moved the residual stream; layer 0 is dense.
-    assert all(_activations(metrics, i) != _activations(metrics, i, "attention") for i in range(3))
+    assert all(_activations(metrics, i) != _activations(metrics, i, "post_attention") for i in range(3))

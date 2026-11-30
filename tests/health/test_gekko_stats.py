@@ -234,8 +234,8 @@ def test_gekko_block_records_its_attention_output(monkeypatch):
     logged = {}
     collector.flush(SimpleNamespace(log=lambda metrics, step: logged.update(metrics)), 1)
 
-    assert logged["activation_stats/layer_000/attention/mean"] == 2.0
-    assert logged["activation_stats/layer_000/ffn/mean"] == 6.0
+    assert logged["activation_stats/layer_000/post_attention/mean"] == 2.0
+    assert logged["activation_stats/layer_000/post_ffn/mean"] == 6.0
 
 
 @pytest.mark.usefixtures("single_process_group")
