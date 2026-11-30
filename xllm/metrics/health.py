@@ -183,6 +183,29 @@ def _norm_gain_path(module_name: str) -> str:
     return "/".join(parts[1:] if parts[0] == "output" else parts)
 
 
+def norm_gain_modules(model: Any) -> Dict[str, Any]:
+    """Metric path -> module for every norm in the model that has a gain.
+
+    Resolved once, when the collector is built, so a model with nothing to log fails at launch.
+    """
+    # Imported here: xllm.modules imports this module, so a module-level import would be circular.
+    from xllm.modules.layer_norm import GroupLayerNorm
+    from xllm.modules.rms_norm import GroupRMSNorm
+    from xllm.modules.timestep_decay_norm import TimestepDecayNorm
+
+    norms: Dict[str, Any] = {}
+    for name, module in model.named_modules():
+        # Every norm class stores its gain as an offset from 1 and applies weight + 1.0.
+        if isinstance(module, (GroupRMSNorm, GroupLayerNorm, TimestepDecayNorm)) and module.weight is not None:
+            path = _norm_gain_path(name)
+            if path in norms:
+                raise ValueError(f"Two norms would log their gain as {path}")
+            norms[path] = module
+    if not norms:
+        raise ValueError("health.norm_gains is on but the model has no norm with a gain")
+    return norms
+
+
 def active_collector() -> Optional["HealthMetricCollector"]:
     return _ACTIVE_COLLECTOR
 
@@ -266,7 +289,7 @@ class HealthMetricCollector:
         enable_gradient_norms: bool = False,
         enable_logits_stats: bool = False,
         enable_gekko_stats: bool = False,
-        enable_norm_gains: bool = False,
+        norm_gains: Optional[Dict[str, Any]] = None,
         router_stats_layers: Optional[Dict[str, list[int]]] = None,
     ):
         self.enabled = enabled
@@ -277,7 +300,7 @@ class HealthMetricCollector:
         self.enable_gradient_norms = enable_gradient_norms
         self.enable_logits_stats = enable_logits_stats
         self.enable_gekko_stats = enable_gekko_stats
-        self.enable_norm_gains = enable_norm_gains
+        self.norm_gains = norm_gains or {}  # from norm_gain_modules(model); empty when the family is off
         self.router_stats_layers = {
             family: sorted(layers) for family, layers in (router_stats_layers or {}).items()
         }
@@ -750,30 +773,20 @@ class HealthMetricCollector:
         self._check_matrix_norm_records(num_matrices)
 
     @torch.no_grad()
-    def record_norm_gains(self, model: Any) -> None:
-        """Record every RMSNorm gain: one value per channel, so summarise each as RMS and extrema."""
-        if not self.recording or not self.enable_norm_gains:
+    def record_norm_gains(self) -> None:
+        """Record every norm gain: one value per channel, so summarise each as RMS and extrema."""
+        if not self.recording or not self.norm_gains:
             return
         if self.norm_gain_records:
             raise RuntimeError("Duplicate norm gain records")
-        # Imported here: xllm.modules imports this module, so a module-level import would be circular.
-        from xllm.modules.rms_norm import GroupRMSNorm
-
-        for name, module in model.named_modules():
-            if not isinstance(module, GroupRMSNorm) or module.weight is None:
-                continue
+        for path, module in self.norm_gains.items():
             weight = module.weight
             # Each rank holds a shard; its sum of squares and count inflate together under
             # replication, so their ratio, and the extrema, survive the packed reductions exactly.
             gains = (weight.to_local() if isinstance(weight, DTensor) else weight).detach().float() + 1.0
             empty = gains.new_tensor(float("inf"))  # a rank with no elements of this gain
             minimum, maximum = torch.aminmax(gains) if gains.numel() else (empty, -empty)
-            path = _norm_gain_path(name)
-            if path in self.norm_gain_records:
-                raise RuntimeError(f"Duplicate norm gain records for {path}")
             self.norm_gain_records[path] = (gains.square().sum(), minimum, maximum, gains.numel())
-        if not self.norm_gain_records:
-            raise RuntimeError("Norm gains are enabled but the model has no RMSNorm gains")
 
     def _clear_records(self) -> None:
         self.decoder_layer_activation_records = {}
@@ -832,7 +845,7 @@ class HealthMetricCollector:
                 )
         if self.enable_logits_stats and self.logits_stats_record is None:
             problems.append(f"Missing logit statistics at step {step}")
-        if self.enable_norm_gains and not self.norm_gain_records:
+        if self.norm_gains and not self.norm_gain_records:
             problems.append(f"Missing norm gain records at step {step}")
         if (self.enable_weight_norms or self.enable_gradient_norms) and (
             self.expected_matrix_norm_records is None
