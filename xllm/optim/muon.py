@@ -30,6 +30,7 @@ from torch.optim import Optimizer
 from torch.optim.adamw import adamw
 
 from xllm.config import OptimConf
+from xllm.distributed import get_local_synchronization
 
 from .muon_spec import Block, MuonSpec, box_index, name_pattern, split_muon_params
 
@@ -169,8 +170,9 @@ class Muon(Optimizer):
             def plane(g):  # the dp x TP plane of global rank g: the tp groups of its dp group
                 return sorted(h for d in dp_ranks[g] for h in tp_ranks[d])
 
+            local = get_local_synchronization()  # under ft: only the members synchronize
             for ranks in sorted({tuple(plane(g)) for g in range(len(groups))}):  # every rank creates every group
-                group = dist.new_group(list(ranks))
+                group = dist.new_group(list(ranks), use_local_synchronization=local)
                 if dist.get_rank() in ranks:
                     self.group = group
             mine = plane(dist.get_rank())

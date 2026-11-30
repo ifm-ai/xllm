@@ -26,6 +26,8 @@ _PREV_CHUNK_RANK: Optional[int] = None
 # HSDP group for checkpoint saving and loading.
 _HYBRID_SHARD_DATA_PARALLEL_WORLD_SIZE: Optional[int] = None
 _HYBRID_SHARD_DATA_PARALLEL_GROUP: Optional[torch.distributed.ProcessGroup] = None
+# Whether process groups synchronize only their members when created (ft); also read by the groups built elsewhere.
+_LOCAL_SYNCHRONIZATION: bool = False
 
 
 def initialize_model_parallel(
@@ -48,7 +50,8 @@ def initialize_model_parallel(
         context_parallel_backend: context parallel backend,
         ddp_backend: data parallel backend
         local_sync: only the members of each group synchronize when it is created (used by ft, where
-            groups are rebuilt on every restart and a global barrier per group grows with the world size)
+            groups are rebuilt on every restart and a global barrier per group grows with the world size);
+            the groups created later (Muon's) follow it through get_local_synchronization()
 
     """
     # Get world size and rank. Ensure some consistencies.
@@ -57,6 +60,9 @@ def initialize_model_parallel(
     ensure_divisibility(world_size, model_parallel_size)
     ensure_divisibility(world_size, model_parallel_size * context_parallel_size)
     rank = torch.distributed.get_rank()
+
+    global _LOCAL_SYNCHRONIZATION
+    _LOCAL_SYNCHRONIZATION = local_sync
 
     data_parallel_size = int(world_size / (model_parallel_size * context_parallel_size))
     device = torch.device(torch.cuda.current_device())
@@ -128,6 +134,11 @@ def initialize_model_parallel(
         )
         if k == found[2]:
             _HYBRID_SHARD_DATA_PARALLEL_GROUP = group
+
+
+def get_local_synchronization() -> bool:
+    """Whether new process groups must be created with use_local_synchronization (set by initialize_model_parallel)."""
+    return _LOCAL_SYNCHRONIZATION
 
 
 def model_parallel_is_initialized() -> bool:
@@ -281,3 +292,6 @@ def destroy_model_parallel() -> None:
 
     global _HYBRID_SHARD_DATA_PARALLEL_GROUP
     _HYBRID_SHARD_DATA_PARALLEL_GROUP = None
+
+    global _LOCAL_SYNCHRONIZATION
+    _LOCAL_SYNCHRONIZATION = False

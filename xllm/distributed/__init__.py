@@ -15,6 +15,7 @@ from .initialize import (
     get_model_parallel_world_size,
     get_hybrid_shard_data_parallel_group,
     get_hybrid_shard_data_parallel_world_size,
+    get_local_synchronization,
     model_parallel_is_initialized,
 )
 
