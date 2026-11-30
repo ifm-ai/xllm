@@ -110,6 +110,7 @@ class MovingAverageGatedAttention(nn.Module):
 
         self.chunk_size = chunk_size
         self.timenorm_backend = timenorm_backend
+        self.cema_backend = cema_backend
         self.sca_backend = sca_backend
         self.attn_gate_fn = attn_gate_func
         self.awm_forget_gate = awm_forget_gate
@@ -489,7 +490,7 @@ class MovingAverageGatedAttention(nn.Module):
         return out, cache
 
     def extra_repr(self) -> str:
-        return 'dim={}, heads={}, head_dim={} ({}), v_head_dim={}, chunk={}, eff_attn={}, gate={}, init={} ({})'.format(
-            self.mdim, self.num_heads, self.head_dim, self.rope_head_dim, self.v_head_dim,
-            self.chunk_size, self.efficient_attn, self.attn_gate_fn, self.init_mode, self.init_std
+        return 'dim={}, heads={} ({}), head_dim={} ({}), v_head_dim={}, chunk={}, backends=({}, {}, {}), gate={}, init={} ({})'.format(
+            self.mdim, self.num_heads, self.num_kv_heads, self.head_dim, self.rope_head_dim, self.v_head_dim, self.chunk_size,
+            self.timenorm_backend, self.cema_backend, self.sca_backend, self.attn_gate_fn, self.init_mode, self.init_std
         )
