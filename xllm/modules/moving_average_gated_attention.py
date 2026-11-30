@@ -409,7 +409,7 @@ class MovingAverageGatedAttention(nn.Module):
         v = F.silu(self.wv(x))
 
         # B x D x L -> B x L x D
-        mx = self.rmsnorm(cema.transpose(1, 2))
+        mx = self.cema_norm(cema.transpose(1, 2))
         mx = memory_efficient_dropout(mx, self.hidden_dropout, self.training)
 
         # awm gate
