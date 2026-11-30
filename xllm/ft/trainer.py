@@ -89,6 +89,7 @@ class FtTrainer:
         self.gpu_peak.record(step)
         if self.progress is not None:
             self.progress.pause(False)  # the save or eval of the previous step is over
+        self.replica.hold_send(False)
 
     def before_optimizer_step(self):
         """The optimizer step waits for the in-memory copy still reading the parameters and optimizer state."""
@@ -101,9 +102,11 @@ class FtTrainer:
             self.progress.step(state.step)
 
     def pause(self, paused: bool):
-        """A long save, eval or the shutdown is not a hang."""
+        """A long save, eval or the shutdown is not a hang. The neighbour send waits meanwhile: a save writes through
+        the NIC it uses."""
         if self.progress is not None:
             self.progress.pause(paused)
+        self.replica.hold_send(paused)
 
     def close(self, cfg):
         self.replica.close()

@@ -191,6 +191,7 @@ def test_a_full_slot_dir_fails_the_setup_with_an_error_and_leaves_the_slot_inval
 def exchange_rank(rank, port, slot_dir, out, backend="gloo"):
     import os
 
+    import threading
     import time
 
     import torch.distributed as dist
@@ -204,7 +205,8 @@ def exchange_rank(rank, port, slot_dir, out, backend="gloo"):
         r.rank, r.slot_dir, r.peer_of, r.peer_src, r.host_group = rank, slot_dir, 1 - rank, 1 - rank, None
         r.own = [reserve_slot(slot_path(slot_dir, "own", rank, s), 4 + rank) for s in (0, 1)]
         r.peer = [reserve_slot(slot_path(slot_dir, "peer", 1 - rank, s), 5 - rank) for s in (0, 1)]
-        r.peer_newest = None
+        r.peer_newest, r.may_send = None, __import__("threading").Event()
+        r.may_send.set()
         r.own[1].copy_(torch.arange(4 + rank, dtype=torch.uint8) + 10 * (rank + 1))
         import xllm.ft.replica as rep
 
@@ -212,7 +214,11 @@ def exchange_rank(rank, port, slot_dir, out, backend="gloo"):
         t0 = time.monotonic()
         r._exchange(1, pickle.dumps({"step": 3, "rank": rank}), rate=100.0)  # into peer slot 0, paced
         assert time.monotonic() - t0 >= 0.03  # at least 3 bytes paced at 100 B/s (a 4-5 byte payload + metadata)
+        r.hold_send(True)  # a checkpoint save: the send waits for it
+        threading.Timer(0.3, r.hold_send, (False,)).start()
+        t0 = time.monotonic()
         r._exchange(1, None if rank == 1 else pickle.dumps({"step": 4, "rank": rank}))  # rank 1's copy failed
+        assert time.monotonic() - t0 >= 0.3
         out.put((rank, r.peer_newest))
     finally:
         dist.destroy_process_group()
@@ -274,7 +280,8 @@ def bare_replica(tmp_path, model, optimizer):
     for t in r.own:
         register(t)
     r.registered, r.own_newest, r.stream, r.timings, r.probe = list(r.own), None, torch.cuda.Stream(), [], None
-    r.pending, r.busy, r.setup, r.thread = None, False, None, None
+    r.pending, r.busy, r.setup, r.thread, r.may_send = None, False, None, None, __import__("threading").Event()
+    r.may_send.set()
     r.last_copy, r.send_fraction, r.k, r.auto, r.cost = None, 0.0, 5, False, CopyCost()
     return r
 

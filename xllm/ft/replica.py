@@ -291,6 +291,8 @@ class Replica:
         self.setup: Optional[threading.Thread] = None
         self.ready = self.setup_failed = False
         self.busy = False
+        self.may_send = threading.Event()  # cleared while the training loop saves or evaluates: the send waits
+        self.may_send.set()
         self.pending: Optional[Tuple[threading.Event, Dict[str, Any]]] = None  # the next optimizer step waits for it
         self.force_copy = False  # set by a memory restore: copy at the first allowed step
         self.thread: Optional[threading.Thread] = None
@@ -342,6 +344,10 @@ class Replica:
         works = [dist.irecv(t, self.peer_src, group=self.host_group, tag=i) for i, t in enumerate(recvs)]
         t0, sent = timer(), 0
         for i, t in enumerate(sends):
+            if not self.may_send.is_set():  # a checkpoint save or an eval: the NIC is theirs (Lustre goes there too)
+                held = timer()
+                self.may_send.wait()
+                t0 += timer() - held  # the pace resumes where it stopped, without a burst to catch up
             if rate is not None:
                 ahead = t0 + sent / rate - timer()
                 if ahead > 0:
@@ -569,7 +575,12 @@ class Replica:
             publish(path, bytes(meta_in.numpy()))
             self.peer_newest = pslot
 
+    def hold_send(self, hold: bool):
+        """Holds the neighbour send between chunks (a checkpoint save or an eval runs), or lets it go on."""
+        self.may_send.clear() if hold else self.may_send.set()
+
     def close(self):
+        self.may_send.set()
         for thread in (self.setup, self.thread):
             if thread is not None:
                 thread.join()
