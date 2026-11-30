@@ -4,7 +4,7 @@ import threading
 import pytest
 import torch
 
-from xllm.ft.replica import (copy_to_host, invalidate, meta_path, publish, read_meta, reserve_slot, run_epoch,
+from xllm.ft.replica import (CopyCost, copy_to_host, invalidate, meta_path, publish, read_meta, reserve_slot, run_epoch,
                              slot_path, unpack, valid_steps)
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -126,6 +126,42 @@ def run_ranks(candidates):
     return results
 
 
+def test_a_copy_costs_the_step_time_it_adds_to_the_steps_it_overlaps():
+    from xllm.ft.replica import CopyCost
+
+    c, now = CopyCost(), 0.0
+    for dt, in_flight, finished in [(None, False, True)] + [(10.0, False, True)] * 3 + [(10.75, True, False),
+                                                                                        (10.25, True, True)]:
+        now += dt or 0.0
+        c.step(now, in_flight, finished)
+    assert c.step_time() == 10.0 and c.cost() == pytest.approx(1.0)  # 0.75 + 0.25 over two steps
+    for dt in (10.0, 30.0):  # a copy overlapping an eval: the median over the copies ignores it
+        now += 10.0
+        c.step(now, False, True)
+        now += dt
+        c.step(now, True, True)
+    assert c.cost() == pytest.approx(1.0)
+
+
+def test_no_cost_before_enough_steps_without_a_copy():
+    from xllm.ft.replica import CopyCost
+
+    c = CopyCost()
+    c.step(0.0, False, True)
+    c.step(11.0, True, True)  # a copy from the first step (after a restore): no step to compare with yet
+    assert c.cost() is None
+    for i in range(3):
+        c.step(21.0 + 10 * i, False, True)
+    assert c.step_time() == 10.0 and c.cost() == pytest.approx(1.0)  # computed once the steps without a copy exist
+
+
+def test_auto_k_is_youngs_interval_in_steps():
+    from xllm.ft.replica import auto_k
+
+    assert auto_k(0.75, 11.0, 6 * 3600) == int((2 * 0.75 * 6 * 3600) ** 0.5 / 11.0)  # 16
+    assert auto_k(0.0, 11.0, 3600) == 1
+
+
 def test_ranks_agree_on_the_newest_step_they_all_hold():
     assert run_ranks([{10, 20}, {10, 20}]) == [20, 20]
     assert run_ranks([{10, 30}, {10, 15, 20}]) == [10, 10]  # a failed copy write: the min offer (20) is not held by all
@@ -239,7 +275,7 @@ def bare_replica(tmp_path, model, optimizer):
         register(t)
     r.registered, r.own_newest, r.stream, r.timings, r.probe = list(r.own), None, torch.cuda.Stream(), [], None
     r.pending, r.busy, r.setup, r.thread = None, False, None, None
-    r.last_copy, r.step_s, r.send_fraction, r.k = None, __import__("collections").deque(maxlen=3), 0.0, 5
+    r.last_copy, r.send_fraction, r.k, r.auto, r.cost = None, 0.0, 5, False, CopyCost()
     return r
 
 

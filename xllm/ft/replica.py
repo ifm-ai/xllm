@@ -105,6 +105,51 @@ def copy_to_host(tensors: List[torch.Tensor], out: torch.Tensor, off: int = 0) -
     return off
 
 
+class CopyCost:
+    """
+    Training time a copy costs, for the auto k: not only the time it holds the loop, but also what the device-to-host
+    copy and the neighbour send take from the steps they overlap (PCIe, the NIC NCCL uses). A copy's cost is the sum,
+    over the steps from its start to the end of its send, of the step time minus the median step time without a copy
+    in flight; the cost used is the median over the last copies (one stretched by an eval or a save does not count).
+    """
+
+    MIN_BASE = 3  # step times without a copy needed for a cost
+
+    def __init__(self, keep: int = 5, base_keep: int = 20):
+        self.copies: collections.deque = collections.deque(maxlen=keep)  # step times of each finished copy
+        self.base: collections.deque = collections.deque(maxlen=base_keep)  # step times without a copy in flight
+        self.overlap: List[float] = []  # step times of the copy in flight
+        self.last: Optional[float] = None
+
+    def step(self, now: float, in_flight: bool, finished: bool):
+        """Call once per step. in_flight: a copy was in flight during the step that just ended; finished: it is
+        over now."""
+        if self.last is not None:
+            dt = now - self.last
+            (self.overlap if in_flight else self.base).append(dt)
+            if in_flight and finished:
+                self.copies.append(self.overlap)
+                self.overlap = []
+        self.last = now
+
+    def cost(self) -> Optional[float]:
+        t = self.step_time()
+        if t is None or not self.copies:
+            return None
+        costs = sorted(max(0.0, sum(d - t for d in steps)) for steps in self.copies)
+        return costs[len(costs) // 2]
+
+    def step_time(self) -> Optional[float]:
+        if len(self.base) < self.MIN_BASE:
+            return None
+        return sorted(self.base)[len(self.base) // 2]
+
+
+def auto_k(cost_s: float, step_s: float, mtbf_s: float) -> int:
+    """Young's interval in steps: sqrt(2 C MTBF) / t."""
+    return max(1, int(math.sqrt(2 * cost_s * mtbf_s) / step_s))
+
+
 def send_rate(nbytes: int, interval_s: Optional[float], fraction: float,
               floor: float = COPY_SEND_MIN_RATE) -> Optional[float]:
     """
@@ -217,7 +262,6 @@ class Replica:
         self.model, self.optimizer = model, optimizer
         self.send_fraction = send_fraction  # pace of the neighbour copy, see send_rate()
         self.last_copy: Optional[Tuple[float, int]] = None  # time and step of the last copy taken
-        self.step_s: collections.deque = collections.deque(maxlen=3)  # seconds per step between the last copies
         self.slot_dir = slot_dir
         self.k, self.mtbf_sys, self.gpu_peak = k, mtbf_sys, gpu_peak
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
@@ -251,7 +295,10 @@ class Replica:
         self.force_copy = False  # set by a memory restore: copy at the first allowed step
         self.thread: Optional[threading.Thread] = None
         self.timings: List[Dict[str, Any]] = []  # one per copy: step, host_s, queue_wait_s, stall_s, d2h_s, send_s
-        self.probe: Optional[Dict[str, Any]] = None  # auto k: the first copy and the step time around it
+        self.auto = k == 0  # auto k: self.k is 0 until the first copy's cost is known, then follows the measured cost
+        self.cost = CopyCost()
+        self.in_flight = False  # a copy was in flight at the end of the last call of maybe_copy
+        self.probe: Optional[int] = None  # auto k: the step of the first copy, until its cost is known
 
     # ------------------------------------------------------------------ slots
     def _start_setup(self):
@@ -307,6 +354,14 @@ class Replica:
     # ------------------------------------------------------------------ copies
     def maybe_copy(self, step: int, training_state: Callable[[], Dict[str, Any]]):
         """Call after the optimizer and scheduler steps. Collective over all ranks."""
+        busy = self.busy  # read once: the send thread clears it
+        self.cost.step(timer(), self.in_flight, not busy)
+        try:
+            self._maybe_copy(step, training_state)
+        finally:
+            self.in_flight = self.busy or self.pending is not None
+
+    def _maybe_copy(self, step: int, training_state: Callable[[], Dict[str, Any]]):
         if self.setup is None:
             self._start_setup()
         if not self.gpu_peak.copies_allowed:
@@ -314,44 +369,52 @@ class Replica:
         forced = self.force_copy
         if forced:
             self.force_copy = False
-        elif self.k == 0 and not self._set_auto_k(step):
+        elif self.auto and self.k == 0:
+            if self.probe is not None:  # the first copy was taken: wait for its cost, then copy every k steps
+                self._set_auto_k()
+                return
+        elif self.auto and step - self.last_copy[1] < self.k:
             return
-        elif self.k > 0 and step % self.k != 0:
+        elif not self.auto and step % self.k != 0:
             return
-        blocked = torch.tensor([int(self.busy), int(not self.ready)], device="cuda")
+        # every rank must take the same branch: the copy, and the auto k from the measured cost, are agreed here
+        cost, t = self.cost.cost(), self.cost.step_time()
+        blocked = torch.tensor([float(self.busy), float(not self.ready), -1.0 if cost is None else cost,
+                                -1.0 if t is None else t], device="cuda", dtype=torch.float64)
         dist.all_reduce(blocked, op=dist.ReduceOp.MAX)
-        busy, unready = blocked.tolist()
+        busy, unready, cost, t = blocked.tolist()
+        if self.auto and self.k > 0 and cost >= 0 and t > 0:
+            self._update_k(cost, t)
         if busy or unready:
             why = "the previous copy is still being sent" if busy else "the slots are not set up"
             logger.warning(f"ft: copy at step {step} skipped, {why}")
             if forced:
                 self.force_copy = True
             return
+        if self.auto and self.k == 0:
+            self.probe = step  # this copy (also a forced one) gives the first cost
         self._start_copy(step, training_state())
 
-    def _set_auto_k(self, step: int) -> bool:
-        """Auto k: copy once at the first allowed step, then k* = sqrt(2 C MTBF) / t, with C the time that copy held
-        the training loop (not the background send)."""
-        if self.probe is None:
-            self.probe = {"step": step, "t0": timer(), "copy": None}
-            return True
-        busy = torch.tensor([int(self.busy)], device="cuda")  # every rank must take the same branch
-        dist.all_reduce(busy, op=dist.ReduceOp.MAX)
-        if busy.item():
+    def _set_auto_k(self) -> bool:
+        """Auto k, after the first copy: once every rank knows its cost, k* = sqrt(2 C MTBF) / t. False while some
+        rank does not (one all-reduce per step until then)."""
+        cost, t = self.cost.cost(), self.cost.step_time()
+        known = torch.tensor([float(cost is None or t is None), cost or 0.0, t or 0.0], device="cuda",
+                             dtype=torch.float64)
+        dist.all_reduce(known, op=dist.ReduceOp.MAX)
+        missing, cost, t = known.tolist()
+        if missing:
             return False
-        t = (timer() - self.probe["t0"]) / max(1, step - self.probe["step"])
-        copy = self.probe["copy"]
-        hold = self._hold(copy) if copy is not None else None
-        cost = torch.tensor([-1.0 if hold is None else hold, t], device="cuda", dtype=torch.float64)
-        dist.all_reduce(cost, op=dist.ReduceOp.MAX)
-        c, t = cost.tolist()
-        if c < 0:  # the probe copy was skipped: probe again
-            self.probe = None
-            return False
-        self.k = max(1, int(math.sqrt(2 * c * self.mtbf_sys) / t))
-        logger.info(f"ft: copy holds the loop {c:.3f} s, step {t:.3f} s, MTBF {self.mtbf_sys:.0f} s -> "
-                    f"copy every {self.k} steps")
-        return False
+        self._update_k(cost, t)
+        self.probe = None
+        return True
+
+    def _update_k(self, cost: float, t: float):
+        k = auto_k(cost, t, self.mtbf_sys)
+        if k != self.k:
+            logger.info(f"ft: a copy costs the training {cost:.3f} s, step {t:.3f} s, MTBF {self.mtbf_sys:.0f} s -> "
+                        f"copy every {k} steps")
+        self.k = k
 
     def _hold(self, copy: Dict[str, Any]) -> Optional[float]:
         """Seconds the copy held the training loop: issuing it, plus the wait at the next optimizer step, on the host
@@ -385,15 +448,10 @@ class Replica:
         record = {"step": step, "host_s": timer() - t0, "queue_wait_s": 0.0, "stall_s": None, "d2h_s": None,
                   "send_s": None, "done": None}
         self.timings.append(record)
-        if self.probe is not None and self.probe["copy"] is None:
-            self.probe["copy"] = record
         # the neighbour copy is paced over a share of the time to the next copy, so it does not compete in a burst
-        # with the training traffic on the rail (measured on the previous copies)
-        interval = None
-        if self.last_copy is not None and step > self.last_copy[1]:
-            self.step_s.append((t0 - self.last_copy[0]) / (step - self.last_copy[1]))
-            # the fastest of the last intervals: one stretched by an eval or a save must not slow the send down
-            interval = min(self.step_s) * (self.k if self.k > 0 else step - self.last_copy[1])
+        # with the training traffic (the median step time without a copy: an eval or a save does not slow it down)
+        t = self.cost.step_time()
+        interval = t * self.k if t is not None and self.k > 0 else None
         self.last_copy = (t0, step)
         record["send_rate"] = send_rate(self.nbytes, interval, self.send_fraction)
         queued = threading.Event()
