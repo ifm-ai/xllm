@@ -374,7 +374,8 @@ class Replica:
     def _send(self, slot: int, meta: bytes, done: torch.cuda.Event, t0: float, record: Dict[str, Any]):
         copied = None
         try:
-            done.synchronize()
+            while not done.query():  # not done.synchronize(): it holds the GIL until the copy is done
+                time.sleep(0.002)
             record["d2h_s"] = timer() - t0
             copied = meta
             publish(slot_path(self.slot_dir, "own", self.rank, slot), meta)
