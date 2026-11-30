@@ -65,11 +65,11 @@ class GatedChunkAttention(nn.Module):
         causal_conv_width: int = 4,
         causal_conv_backend: str = 'triton',
         causal_conv_weight_normalization: bool = True,
-        sca_backend: str = 'swift',
+        sca_backend: str = 'xattn',
         timenorm_num_groups: Optional[int] = None,
         timenorm_beta1: float = 0.999,
         timenorm_beta2: float = 0.9999,
-        timenorm_backend: str = 'cub',
+        timenorm_backend: str = 'lookback',
         timenorm_eps: float = 1e-5,
         rmsnorm_eps: float = 1e-6,
         stream_eps_scale: float = 1.0,
@@ -492,8 +492,10 @@ class GatedChunkAttention(nn.Module):
         awk, memory, log_norm_term, prev_aqk, prev_akk, _, prev_ag = self.adaptive_working_memory(
             xq, xk, v, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
         )
+
         if health_collector is not None:
             health_collector.record_gekko_branches(self.layer_id, sca, awk, r)
+
         # B x L x E/TP
         attn = self.attn_norm(sca + awk) * r
         attn = memory_efficient_dropout(attn, self.hidden_dropout, self.training)
