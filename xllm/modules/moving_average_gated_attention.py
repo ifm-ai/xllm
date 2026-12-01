@@ -409,7 +409,8 @@ class MovingAverageGatedAttention(nn.Module):
         v = F.silu(self.wv(x))
 
         # B x D x L -> B x L x D
-        mx = self.cema_norm(cema.transpose(1, 2))
+        cema = cema.transpose(1, 2)
+        mx = self.cema_norm(cema)
         mx = memory_efficient_dropout(mx, self.hidden_dropout, self.training)
 
         # awm gate
@@ -479,7 +480,7 @@ class MovingAverageGatedAttention(nn.Module):
             attn = attn + prev_tensor.to(attn).mean() * 0
 
         # B x L x D/TP
-        h = self.wo(attn)
+        h = self.wo(attn) + cema
         h = memory_efficient_dropout(h, self.dropout, self.training)
         # residual
         out = self.residual(h, residual, c=attn)
