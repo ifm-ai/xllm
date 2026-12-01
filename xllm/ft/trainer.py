@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict
 
+from xllm.data.buffer_assembler.refill_cache import RefillCache
 from xllm.distributed.slurm import get_local_rank
 from xllm.ft.node import gpus_per_node
 from xllm.ft.progress import Progress
@@ -130,6 +131,12 @@ class FtTrainer:
         if self.progress is not None:
             self.progress.pause(False)  # the save or eval of the previous step is over
         self.replica.hold_send(False)
+
+    def cache_data_refills(self, data_iterator, data_parallel_rank: int):
+        """The data loader's refills are kept in this node's memory: a restart reuses them instead of recomputing
+        them (minutes at a large buffer_size). One directory per data stream; the ranks reading it share its files."""
+        root = job_slot_dir(self.replica.slot_dir) / "data" / f"dp{data_parallel_rank}"
+        data_iterator.assembler.refill_cache = RefillCache(root)
 
     def before_optimizer_step(self):
         """The optimizer step waits for the in-memory copy still reading the parameters and optimizer state."""
