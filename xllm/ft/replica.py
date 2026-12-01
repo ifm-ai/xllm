@@ -32,13 +32,12 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import torch
 import torch.distributed as dist
 
-from xllm.distributed import get_local_synchronization
+from xllm.ft.sender import Sender
 from xllm.ft.sizing import GpuPeakRecorder
 
 logger = logging.getLogger()
 
 COPY_PIECE_BYTES = 128 * 2**20  # the D2H of a copy is queued one piece of this size at a time (about 3.5 ms each)
-COPY_SEND_CHUNK_BYTES = 256 * 2**20  # the neighbour copy is sent in chunks of this size (both sides cut it alike)
 COPY_SEND_MIN_RATE = 0.25e9  # B/s: a paced send never goes slower than this
 HOST_GROUP_WARMUP_S = 120.0  # UCC that does not move 8 bytes in this time is broken
 
@@ -165,10 +164,6 @@ def send_rate(nbytes: int, interval_s: Optional[float], fraction: float,
     return max(nbytes / (fraction * interval_s), floor)
 
 
-def chunks(t: torch.Tensor, size: int) -> List[torch.Tensor]:
-    return [t[i:i + size] for i in range(0, t.numel(), size)]
-
-
 def invalidate(path: Path):
     meta_path(path).unlink(missing_ok=True)  # the slot is invalid from here until publish()
 
@@ -198,17 +193,6 @@ def register(t: torch.Tensor):
     err = torch.cuda.cudart().cudaHostRegister(t.data_ptr(), t.numel(), 0)
     if int(err) != 0:
         raise RuntimeError(f"cudaHostRegister failed with {err}")
-
-
-def new_rings(rings: List[List[int]], backend: str):
-    """Every rank creates every ring, in the same order (torch names groups with local synchronization from a
-    per-rank count); returns this rank's ring."""
-    mine = None
-    for ring in rings:
-        group = dist.new_group(ring, backend=backend, use_local_synchronization=get_local_synchronization())
-        if dist.get_rank() in ring:
-            mine = group
-    return mine
 
 
 class CopyTransportError(RuntimeError):
@@ -293,26 +277,21 @@ def ucc_alone(timeout: float) -> str:
     return f"UCC on this node alone failed (exit codes {codes}): {lines[-1] if lines else ''}"
 
 
-def host_group(rings: List[List[int]], peer_of: int, peer_src: int, gpus_per_node: int, self_test: bool = True):
+def host_group(peer_of: int, peer_src: int, gpus_per_node: int, self_test: bool = True):
     """
-    The process group of the neighbour copies, over host memory: UCC, RDMA through the rank's NIC (see
-    xllm/ft/rail.py), without the GPU. One ring per GPU index. Collective over all ranks: when UCC does not work on
-    some rank, every rank raises CopyTransportError, with the nodes at fault (no slower transport is substituted).
+    The neighbour copies, over host memory: UCC, RDMA through the rank's NIC (see xllm/ft/rail.py), without the GPU,
+    from a helper process (xllm/ft/sender.py); returns this rank's Sender. Collective over all ranks: when UCC does
+    not work on some rank, every rank raises CopyTransportError, with the nodes at fault (no slower transport is
+    substituted).
     """
     found = {"error": 1, "from_prev": 0, "from_next": 0, "group": None, "why": "this torch has no UCC"}
 
     def check():  # in a thread: a UCC that blocks inside setup (a peer that never joins) must not hang this rank
-        found["group"] = group = new_rings(rings, "ucc")
-        # UCC connects lazily: exchange 8 bytes with both neighbours now, so a broken transport shows here, and
-        # where (both directions fail only on the node at fault)
-        got = [torch.zeros(1, dtype=torch.int64) for _ in range(2)]
-        recvs = [dist.irecv(got[0], peer_src, group=group, tag=0), dist.irecv(got[1], peer_of, group=group, tag=1)]
-        sends = [dist.isend(torch.zeros(1, dtype=torch.int64), peer_of, group=group, tag=0),
-                 dist.isend(torch.zeros(1, dtype=torch.int64), peer_src, group=group, tag=1)]
-        deadline = timer() + HOST_GROUP_WARMUP_S
-        while not all(w.is_completed() for w in recvs + sends) and timer() < deadline:
-            time.sleep(0.01)
-        found.update(error=0, from_prev=int(recvs[0].is_completed()), from_next=int(recvs[1].is_completed()))
+        found["group"] = sender = Sender(dist.get_rank(), dist.get_world_size(), peer_of, peer_src, "ft_sender")
+        # UCC connects lazily: the helper exchanges 8 bytes with both neighbours now, so a broken transport shows
+        # here, and where (both directions fail only on the node at fault)
+        got = sender.request({"cmd": "check", "timeout": HOST_GROUP_WARMUP_S})
+        found.update(error=0, from_prev=got["from_prev"], from_next=got["from_next"])
 
     def in_thread(fn, timeout: float) -> str:
         """Runs fn with a deadline: '' when it worked, else why not."""
@@ -355,8 +334,10 @@ def host_group(rings: List[List[int]], peer_of: int, peer_src: int, gpus_per_nod
     dist.all_gather_into_tensor(every, mine)
     bad = faulty_nodes(every.view(-1, 3).tolist(), gpus_per_node)
     if bad == set():
-        logger.info("ft: neighbour copies over UCC")
+        logger.info("ft: neighbour copies over UCC, from a helper process")
         return group
+    if group is not None:
+        group.close()
     if bad is None:
         raise CopyTransportError("ft: UCC does not work for the in-memory copies and no node can be blamed (see the "
                                  "trainers' log)")
@@ -390,10 +371,9 @@ class Replica:
         self.gpus_per_node = gpus_per_node
         self.peer_of = (self.rank + gpus_per_node) % self.world if multi_node else None
         self.peer_src = (self.rank - gpus_per_node) % self.world if multi_node else None
-        self.host_group = None  # the neighbour copies, over host memory
+        self.sender: Optional[Sender] = None  # the neighbour copies, over host memory, from a helper process
         if multi_node:
-            rings = [list(range(i, self.world, gpus_per_node)) for i in range(gpus_per_node)]
-            self.host_group = host_group(rings, self.peer_of, self.peer_src, gpus_per_node, ucc_self_test)
+            self.sender = host_group(self.peer_of, self.peer_src, gpus_per_node, ucc_self_test)
         self.device = torch.cuda.current_device()
         self.stream = torch.cuda.Stream()
         # the slot each kind of copy wrote last (the next copy overwrites the other one)
@@ -433,9 +413,7 @@ class Replica:
             recv_nbytes = 0
             if self.peer_of is not None:
                 # shards can differ in size between ranks: learn the size of the state this rank will hold
-                sizes = torch.tensor([self.nbytes, 0], dtype=torch.int64)
-                self._pair([sizes[:1]], [sizes[1:]])
-                recv_nbytes = int(sizes[1])
+                recv_nbytes = self.sender.request({"cmd": "sizes", "nbytes": self.nbytes})["recv_nbytes"]
             for s in (0, 1):
                 t = reserve_slot(slot_path(self.slot_dir, "own", self.rank, s), self.nbytes)
                 register(t)
@@ -450,29 +428,6 @@ class Replica:
         except Exception as e:  # e.g. /dev/shm full: the sizing gate should have refused ft
             self.setup_failed = True
             logger.error(f"ft: the copy slots could not be set up, in-memory copies stay off: {e!r}")
-
-    def _pair(self, sends: List[torch.Tensor], recvs: List[torch.Tensor], rate: Optional[float] = None):
-        """
-        Sends to peer_of and receives from peer_src at once, over the host group; tag i pairs the i-th tensors.
-        With a rate (bytes/s) each send is posted no earlier than that pace allows. A posted send is never waited
-        on before the next is posted: UCC completes the requests of a group in the order they were posted, so a wait
-        on send i sits behind this rank's receives, which need the neighbour's send i+1, which waits likewise.
-        """
-        works = [dist.irecv(t, self.peer_src, group=self.host_group, tag=i) for i, t in enumerate(recvs)]
-        t0, sent = timer(), 0
-        for i, t in enumerate(sends):
-            if not self.may_send.is_set():  # a checkpoint save or an eval: the NIC is theirs (Lustre goes there too)
-                held = timer()
-                self.may_send.wait()
-                t0 += timer() - held  # the pace resumes where it stopped, without a burst to catch up
-            if rate is not None:
-                ahead = t0 + sent / rate - timer()
-                if ahead > 0:
-                    time.sleep(ahead)
-            works.append(dist.isend(t, self.peer_of, group=self.host_group, tag=i))
-            sent += nbytes(t)
-        for w in works:
-            w.wait()
 
     # ------------------------------------------------------------------ copies
     def maybe_copy(self, step: int, training_state: Callable[[], Dict[str, Any]]):
@@ -675,33 +630,29 @@ class Replica:
             self.busy = False
 
     def _exchange(self, slot: int, meta: Optional[bytes], rate: Optional[float] = None):
-        """Sends this rank's copy to peer_of (meta None: its device-to-host copy failed, send nothing), at `rate`
-        bytes/s if given, and receives peer_src's into the peer slot it holds for that rank."""
-        head = torch.tensor([-1 if meta is None else len(meta), 0], dtype=torch.int64)
-        self._pair([head[:1]], [head[1:]])
-        sends = [] if meta is None else (chunks(self.own[slot], COPY_SEND_CHUNK_BYTES)
-                                         + [torch.frombuffer(bytearray(meta), dtype=torch.uint8)])
-        recvs, path = [], None
-        if int(head[1]) >= 0:
-            pslot = 0 if self.peer_newest is None else 1 - self.peer_newest
-            path = slot_path(self.slot_dir, "peer", self.peer_src, pslot)
-            invalidate(path)
-            meta_in = torch.empty(int(head[1]), dtype=torch.uint8)
-            recvs = chunks(self.peer[pslot], COPY_SEND_CHUNK_BYTES) + [meta_in]
-        self._pair(sends, recvs, rate)
-        if path is not None:
-            publish(path, bytes(meta_in.numpy()))
+        """The helper sends this rank's copy to peer_of (meta None: its device-to-host copy failed, send nothing), at
+        `rate` bytes/s if given, and receives peer_src's into the peer slot it holds for that rank."""
+        pslot = 0 if self.peer_newest is None else 1 - self.peer_newest
+        got = self.sender.request({
+            "cmd": "exchange", "nbytes": self.nbytes, "rate": rate,
+            "own": None if meta is None else str(slot_path(self.slot_dir, "own", self.rank, slot)),
+            "peer": str(slot_path(self.slot_dir, "peer", self.peer_src, pslot)), "peer_nbytes": self.peer[pslot].numel()})
+        if got["received"]:
             self.peer_newest = pslot
 
     def hold_send(self, hold: bool):
         """Holds the neighbour send between chunks (a checkpoint save or an eval runs), or lets it go on."""
         self.may_send.clear() if hold else self.may_send.set()
+        if self.sender is not None:
+            self.sender.hold(hold)
 
     def close(self):
         self.may_send.set()
         for thread in (self.setup, self.thread):
             if thread is not None:
                 thread.join()
+        if self.sender is not None:
+            self.sender.close()
         for t in self.registered:
             torch.cuda.cudart().cudaHostUnregister(t.data_ptr())
         self.registered, self.own, self.peer = [], [], []
@@ -823,27 +774,13 @@ def restore(replica: Replica) -> Optional[Dict[str, Any]]:
     init_optimizer_state(replica.model, replica.optimizer)
     tensors = state_tensors(replica.model, replica.optimizer)
     nbytes = sum(t.numel() * t.element_size() for t in tensors)
-    group = replica.host_group
-    if holder_of:  # send the held copy and its metadata, host to host, to the rank that now owns that state
+    if holder_of:  # the helper sends the held copy and its metadata, host to host, to the rank that now owns it
         path = slot_path(replica.slot_dir, "peer", replica.peer_src, held[step])
-        payload = torch.from_file(str(path), shared=False, size=path.stat().st_size, dtype=torch.uint8)
-        meta_t = torch.frombuffer(bytearray(meta_path(path).read_bytes()), dtype=torch.uint8)
-        dist.send(torch.tensor([payload.numel(), meta_t.numel()]), replica.peer_src, group=group, tag=0)
-        dist.send(payload, replica.peer_src, group=group, tag=1)
-        dist.send(meta_t, replica.peer_src, group=group, tag=2)
-    if node_replaced:  # receive it straight into an own slot: this rank has its own copy again
-        sizes = torch.empty(2, dtype=torch.int64)
-        dist.recv(sizes, replica.peer_of, group=group, tag=0)
-        assert int(sizes[0]) == nbytes, "the held copy does not match the training state"
-        path = slot_path(replica.slot_dir, "own", rank, 0)
-        buf = reserve_slot(path, nbytes)
-        invalidate(path)
-        meta_t = torch.empty(int(sizes[1]), dtype=torch.uint8)
-        dist.recv(buf, replica.peer_of, group=group, tag=1)
-        dist.recv(meta_t, replica.peer_of, group=group, tag=2)
-        publish(path, bytes(meta_t.numpy()))
+        replica.sender.request({"cmd": "restore_send", "path": str(path)})
+    if node_replaced:  # its helper receives it straight into an own slot: this rank has its own copy again
+        replica.sender.request({"cmd": "restore_recv", "path": str(slot_path(replica.slot_dir, "own", rank, 0)),
+                                "nbytes": nbytes})
         own = {step: 0}
-        del buf
     path = slot_path(replica.slot_dir, "own", rank, own[step])
     payload = torch.from_file(str(path), shared=False, size=path.stat().st_size, dtype=torch.uint8)
     meta = read_meta(path)

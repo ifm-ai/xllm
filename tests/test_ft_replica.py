@@ -170,7 +170,7 @@ def test_ft_stops_on_every_rank_without_ucc(monkeypatch):
     monkeypatch.setattr(rep.dist, "get_world_size", lambda: 1)
     monkeypatch.setattr(rep.dist, "all_gather_into_tensor", lambda out, t, group=None: out.copy_(t))
     with pytest.raises(rep.CopyTransportError, match="no node can be blamed") as e:
-        rep.host_group([[0]], 0, 0, 1)  # no slower transport is substituted
+        rep.host_group(0, 0, 1)  # no slower transport is substituted
     assert e.value.faulty_nodes == []  # no UCC anywhere: no node swap fixes it
 
 
@@ -243,7 +243,7 @@ def test_a_full_slot_dir_fails_the_setup_with_an_error_and_leaves_the_slot_inval
 # ---------------------------------------------------------------- the neighbour copy, two CPU processes
 
 
-def exchange_rank(rank, port, slot_dir, out, backend="gloo"):
+def exchange_rank(rank, port, slot_dir, out):
     import os
 
     import threading
@@ -251,41 +251,48 @@ def exchange_rank(rank, port, slot_dir, out, backend="gloo"):
 
     import torch.distributed as dist
 
-    from xllm.ft.replica import Replica
+    from xllm.ft.replica import Replica, publish
+    from xllm.ft.sender import Sender
 
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), SLURM_JOB_ID="5", GLOO_SOCKET_IFNAME="lo")
-    dist.init_process_group(backend, rank=rank, world_size=2)
+    dist.init_process_group("gloo", rank=rank, world_size=2)  # the trainers' group and store (NCCL's in training)
+    r = Replica.__new__(Replica)
     try:
-        r = Replica.__new__(Replica)
-        r.rank, r.slot_dir, r.peer_of, r.peer_src, r.host_group = rank, slot_dir, 1 - rank, 1 - rank, None
+        r.rank, r.slot_dir, r.peer_of, r.peer_src, r.nbytes = rank, slot_dir, 1 - rank, 1 - rank, 4 + rank
+        r.sender = Sender(rank, 2, 1 - rank, 1 - rank, "ft_sender")
+        assert r.sender.request({"cmd": "check", "timeout": 30.0}) == {"from_prev": 1, "from_next": 1}
+        assert r.sender.request({"cmd": "sizes", "nbytes": r.nbytes}) == {"recv_nbytes": 5 - rank}
         r.own = [reserve_slot(slot_path(slot_dir, "own", rank, s), 4 + rank) for s in (0, 1)]
         r.peer = [reserve_slot(slot_path(slot_dir, "peer", 1 - rank, s), 5 - rank) for s in (0, 1)]
         r.peer_newest, r.may_send = None, __import__("threading").Event()
         r.may_send.set()
         r.own[1].copy_(torch.arange(4 + rank, dtype=torch.uint8) + 10 * (rank + 1))
-        import xllm.ft.replica as rep
-
-        rep.COPY_SEND_CHUNK_BYTES = 3  # the payloads go in two chunks; the receiver cuts its slot alike
+        meta = pickle.dumps({"step": 3, "rank": rank})
+        publish(slot_path(slot_dir, "own", rank, 1), meta)  # the trainer publishes its copy, then the helper sends it
         t0 = time.monotonic()
-        r._exchange(1, pickle.dumps({"step": 3, "rank": rank}), rate=100.0)  # into peer slot 0, paced
-        assert time.monotonic() - t0 >= 0.03  # at least 3 bytes paced at 100 B/s (a 4-5 byte payload + metadata)
+        r._exchange(1, meta, rate=100.0)  # into peer slot 0, paced
+        assert time.monotonic() - t0 >= 0.03  # the metadata waits for the 4-5 byte payload paced at 100 B/s
         r.hold_send(True)  # a checkpoint save: the send waits for it
         threading.Timer(0.3, r.hold_send, (False,)).start()
+        meta = None if rank == 1 else pickle.dumps({"step": 4, "rank": rank})  # rank 1's copy failed
+        if meta is not None:
+            publish(slot_path(slot_dir, "own", rank, 1), meta)
         t0 = time.monotonic()
-        r._exchange(1, None if rank == 1 else pickle.dumps({"step": 4, "rank": rank}))  # rank 1's copy failed
+        r._exchange(1, meta)
         assert time.monotonic() - t0 >= 0.3
         out.put((rank, r.peer_newest))
     finally:
+        r.sender.close()
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("backend", ["gloo", "ucc"])
-def test_the_neighbour_copy_lands_in_the_peer_slot_and_a_failed_one_keeps_the_previous(tmp_path, monkeypatch, backend):
+@cuda
+def test_the_neighbour_copy_lands_in_the_peer_slot_and_a_failed_one_keeps_the_previous(tmp_path, monkeypatch):
     import socket
 
     import torch.distributed as dist
 
-    if backend == "ucc" and not dist.is_ucc_available():
+    if not dist.is_ucc_available():
         pytest.skip("torch built without UCC")
 
     monkeypatch.setenv("SLURM_JOB_ID", "5")
@@ -297,11 +304,11 @@ def test_the_neighbour_copy_lands_in_the_peer_slot_and_a_failed_one_keeps_the_pr
         port = s.getsockname()[1]
     ctx = mp.get_context("spawn")
     out = ctx.Queue()
-    procs = [ctx.Process(target=exchange_rank, args=(r, port, str(tmp_path), out, backend)) for r in (0, 1)]
+    procs = [ctx.Process(target=exchange_rank, args=(r, port, str(tmp_path), out)) for r in (0, 1)]
     for p in procs:
         p.start()
     for p in procs:
-        p.join(60)
+        p.join(90)
         assert p.exitcode == 0
     newest = dict(out.get() for _ in procs)
     peer = lambda owner, s: slot_path(str(tmp_path), "peer", owner, s)  # noqa: E731
@@ -338,6 +345,7 @@ def bare_replica(tmp_path, model, optimizer):
     r.pending, r.busy, r.setup, r.thread, r.may_send = None, False, None, None, __import__("threading").Event()
     r.may_send.set()
     r.last_copy, r.send_fraction, r.k, r.auto, r.cost = None, 0.0, 5, False, CopyCost()
+    r.sender = None
     return r
 
 
