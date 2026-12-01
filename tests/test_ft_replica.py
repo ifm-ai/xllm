@@ -186,6 +186,23 @@ def test_ucc_alone_tells_a_broken_ucx_apart(monkeypatch):
     assert "failed" in ucc_alone(120)
 
 
+def test_ucc_alone_serves_the_store_and_stops_at_the_first_failure(monkeypatch):
+    import time
+
+    import xllm.ft.replica as rep
+
+    # both children are clients of a store that already listens: no child has to bind a port found free earlier
+    client = ("import datetime, sys, torch.distributed as d; "
+              "d.TCPStore('127.0.0.1', int(sys.argv[2]), 2, False, timeout=datetime.timedelta(seconds=30)).set(sys.argv[1], 'x')")
+    monkeypatch.setattr(rep, "UCC_PAIR_CHILD", client)
+    assert rep.ucc_alone(60) == ""
+    # a child that fails ends the test at once, with its error, while the other one still runs
+    monkeypatch.setattr(rep, "UCC_PAIR_CHILD", "import sys, time\nif sys.argv[1] == '0': sys.exit('broken')\ntime.sleep(300)")
+    t0 = time.time()
+    why = rep.ucc_alone(120)
+    assert "failed (exit codes [1, None]): broken" in why and time.time() - t0 < 30
+
+
 def test_the_node_whose_ucc_fails_is_found():
     from xllm.ft.replica import faulty_nodes
 

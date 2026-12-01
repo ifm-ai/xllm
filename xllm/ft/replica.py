@@ -15,13 +15,14 @@ ranks skip this one.
 """
 
 import collections
+import datetime
 import logging
 import math
 import os
 import pickle
-import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -244,7 +245,7 @@ def faulty_nodes(checks: List[List[int]], gpus_per_node: int) -> Optional[Set[in
 
 UCC_PAIR_CHILD = (
     "import datetime, sys, torch, torch.distributed as d; r = int(sys.argv[1]); "
-    "s = d.TCPStore('127.0.0.1', int(sys.argv[2]), 2, r == 0, timeout=datetime.timedelta(seconds=60)); "
+    "s = d.TCPStore('127.0.0.1', int(sys.argv[2]), 2, False, timeout=datetime.timedelta(seconds=60)); "
     "d.init_process_group('ucc', rank=r, world_size=2, store=s); "
     "w = [d.isend(torch.zeros(1, dtype=torch.int64), 1 - r), d.irecv(torch.zeros(1, dtype=torch.int64), 1 - r)]; "
     "[x.wait() for x in w]; d.destroy_process_group()"
@@ -258,24 +259,38 @@ def ucc_alone(timeout: float) -> str:
     A node whose UCX cannot start fails here without its peers. In children, because torch shares one UCC context
     among a process's UCC groups, created with the first one, and a crash there (measured: SIGSEGV for a NIC that is
     missing) cannot take this rank down. A one-rank group does not do: UCC then needs no network and passes.
+    The store is served here, on a port it holds from the start: a port found free and bound again by a child could
+    be taken in between by another process's outgoing connection (measured at 16 nodes: the child serving it died,
+    the other one hung, and a healthy node was blamed). A child that fails ends the test at once.
     """
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    store = dist.TCPStore("127.0.0.1", 0, 2, True, timeout=datetime.timedelta(seconds=timeout), wait_for_workers=False)
     env = dict(os.environ)
     env.setdefault("UCX_TLS", "^sm")
-    procs = [subprocess.Popen([sys.executable, "-c", UCC_PAIR_CHILD, str(r), str(port)], env=env,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for r in (0, 1)]
+    errs = [tempfile.TemporaryFile("w+") for _ in (0, 1)]  # files, not pipes: a full pipe would block the child
+    procs = [subprocess.Popen([sys.executable, "-c", UCC_PAIR_CHILD, str(r), str(store.port)], env=env,
+                              stdout=subprocess.DEVNULL, stderr=errs[r], text=True) for r in (0, 1)]
     try:
-        errs = [p.communicate(timeout=timeout)[1] for p in procs]
-    except subprocess.TimeoutExpired:
+        deadline = timer() + timeout
+        codes = [p.poll() for p in procs]
+        while timer() < deadline and not any(codes) and None in codes:
+            time.sleep(0.1)
+            codes = [p.poll() for p in procs]
+    finally:
         for p in procs:
-            p.kill()
-        return f"UCC on this node alone did not finish in {timeout:.0f} s"
-    if all(p.returncode == 0 for p in procs):
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        del store
+    if codes == [0, 0]:
         return ""
-    lines = [line for err in errs for line in err.splitlines() if line.strip()]
-    return f"UCC on this node alone failed (exit codes {[p.returncode for p in procs]}): {lines[-1] if lines else ''}"
+    if not any(codes):
+        return f"UCC on this node alone did not finish in {timeout:.0f} s"
+    lines = []
+    for f in errs:
+        f.seek(0)
+        lines += [line for line in f.read().splitlines() if line.strip()]
+        f.close()
+    return f"UCC on this node alone failed (exit codes {codes}): {lines[-1] if lines else ''}"
 
 
 def host_group(rings: List[List[int]], peer_of: int, peer_src: int, gpus_per_node: int, self_test: bool = True):
