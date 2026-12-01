@@ -17,7 +17,7 @@ from xllm.ft.node import gpus_per_node
 from xllm.ft.progress import Progress
 from xllm.ft.rail import is_rail, pin_ucx_rail, rail_nic
 from xllm.ft.replica import (DUMP_LOAD_EXIT, NO_COMMON_STEP_EXIT, NODE_FAULT_EXIT, PEER_FAULT_EXIT, CopyTransportError,
-                              Replica, job_slot_dir, restore, restore_from_dump)
+                              Replica, job_slot_dir, restore, restore_from_dump, run_epoch)
 from xllm.ft.sizing import SIZING_EXIT, SizingRefused, startup_gate
 
 logger = logging.getLogger()
@@ -93,18 +93,23 @@ class FtTrainer:
         # a send through the GPU's NCCL rail competes with NCCL: pace it; through a NIC NCCL does not use, it goes
         # as fast as it can (measured: no cost to the training)
         send_fraction = cfg.ft.copy_send_fraction if is_rail(get_local_rank(), nic) else 0.0
-        # UCC on this node alone is tested by the first local rank of each NIC (the test starts two processes)
+        # UCC on this node alone is tested by the first local rank of each NIC (the test starts two processes), once
+        # per node and job: a restart on a node whose test passed skips it (about 10 s); a new node has no marker
         local = get_local_rank()
         first = local == min(i for i in range(gpus_per_node()) if rail_nic(i, cfg.ft.ucx_net_devices) == nic)
+        passed = job_slot_dir(cfg.ft.slot_dir) / f"ucc_ok_{nic}_{run_epoch()[1]}"  # [1]: this requeue of the job
         try:
             self.replica = Replica(model, optimizer, cfg.ft.slot_dir, cfg.ft.k, cfg.ft.mtbf_sys, gpus_per_node(),
-                                   self.gpu_peak, send_fraction, first)
+                                   self.gpu_peak, send_fraction, first and not passed.exists())
         except CopyTransportError as e:  # every rank raises it: the node at fault is replaced, like one with a bad GPU
             logger.error(str(e))
             if e.faulty_nodes:
                 mine = int(os.environ["RANK"]) // gpus_per_node() in e.faulty_nodes
                 exit_now(NODE_FAULT_EXIT if mine else PEER_FAULT_EXIT)
             exit_now(SIZING_EXIT)  # no node to blame (no UCC in this torch, every node): no retry or swap fixes it
+        if first:
+            passed.parent.mkdir(parents=True, exist_ok=True)
+            passed.touch()
         self.progress = Progress.for_trainer()  # None when ft runs without the agent
 
     def restore(self, cfg) -> Dict[str, Any]:
