@@ -510,7 +510,8 @@ class Replica:
             self._update_k(cost, t)
         if busy or unready:
             why = "the previous copy is still being sent" if busy else "the slots are not set up"
-            logger.warning(f"ft: copy at step {step} skipped, {why}")
+            # with a copy after every step, one that takes longer than a step skips the next: expected, not a warning
+            (logger.info if busy and self.k == 1 else logger.warning)(f"ft: copy at step {step} skipped, {why}")
             if forced:
                 self.force_copy = True
             return

@@ -12,8 +12,8 @@ from xllm.configuration import Config
 @dataclass
 class FtConf(Config):
     enabled: bool = False  # Whether trainers run under a per-node agent that restarts them inside the allocation from in-memory copies.
-    mtbf_sys: Optional[float] = None  # Expected seconds between failures of the whole job; required when enabled. Sets the auto copy interval.
-    k: int = 0  # Steps between in-memory copies. 0 = auto from the measured copy cost, step time and mtbf_sys.
+    mtbf_sys: Optional[float] = None  # Expected seconds between failures of the whole job; required with the auto copy interval (k = 0), which it sets.
+    k: int = 1  # Steps between in-memory copies. 1 = after every step: a failure loses at most the step in progress (a copy still being sent when the next is due is skipped, not waited for). 0 = auto from the measured copy cost, step time and mtbf_sys.
     hb_deadline: float = 0.0  # Seconds without trainer progress before a hang is declared. 0 = auto from measured step, eval and checkpoint times.
     hb_margin: float = 0.5  # Margin m applied to measured times in the auto deadlines: deadline = (1 + m) * measured.
     hb_interval: float = 0.2  # Seconds between agent heartbeats.
@@ -34,7 +34,7 @@ class FtConf(Config):
 
     def __post_init__(self):
         if self.enabled:
-            assert self.mtbf_sys is not None and self.mtbf_sys > 0, "ft.enabled requires ft.mtbf_sys > 0"
+            assert self.k != 0 or (self.mtbf_sys is not None and self.mtbf_sys > 0), "ft.k 0 (auto) requires ft.mtbf_sys > 0"
             assert self.k >= 0 and self.spares >= 0
             assert self.retries >= 0 and self.dump_keep >= 1
             assert self.hb_deadline >= 0 and self.hb_margin >= 0 and self.hb_interval > 0
