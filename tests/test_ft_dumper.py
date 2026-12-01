@@ -174,3 +174,20 @@ def test_a_node_dump_leases_every_ranks_slot_before_writing_the_first(tmp_path, 
     assert dumper.write_ranks(str(slots), dumper.staging_dir(root, 0, 20), [0, 1], 0, 20)
     assert seen == [[True, True], [True, True]] and not any(leased(p) for p in paths)  # held from the start
     assert not dumper.write_ranks(str(slots), dumper.staging_dir(root, 0, 30), [0, 1], 0, 30)  # no slot of step 30
+
+
+def test_a_pin_holds_both_slots_reports_the_common_steps_and_keeps_only_the_dumped_one(tmp_path, monkeypatch):
+    from xllm.ft.replica import leased
+
+    monkeypatch.setenv("FT_EPOCH", "11:0")
+    slots = tmp_path / "shm"
+    make_slots(slots, [0, 1], step=40, slot=0)
+    make_slots(slots, [0, 1], step=41, slot=1)
+    make_slots(slots, [1], step=42, slot=0)  # rank 1 is one copy ahead: 40 is gone there
+    paths = [slot_path(str(slots), "own", r, s) for r in (0, 1) for s in (0, 1)]
+    assert dumper.pin(str(slots), [0, 1]) == [41]
+    assert all(leased(p) for p in paths)  # the trainer skips its copies while both slots are leased
+    dumper.unpin(str(slots), [0, 1], keep_step=41)
+    assert [leased(p) for p in paths] == [False, True, False, True]  # only the slots of the dumped step stay held
+    dumper.unpin(str(slots), [0, 1])
+    assert not any(leased(p) for p in paths)  # a dropped round frees them all

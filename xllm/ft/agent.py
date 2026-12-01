@@ -273,7 +273,10 @@ class Agent:
 
     def _dumps(self):
         """Background agent dumps from the RAM slots, on their own store connection (see xllm/ft/dumper.py)."""
-        store, done = None, set()
+        # A round: the leader asks every agent to pin its node's own slots ("pin:<gen>:<round>"); each agent leases
+        # both slots of its ranks and reports the steps they hold; the leader picks the newest step every node holds
+        # ("<step>:<gen>:<round>"); each agent drops the lease on the other slots and writes that step's.
+        store, done, pinned = None, set(), None
         while not self.stopping.is_set():
             time.sleep(1.0)
             try:
@@ -286,10 +289,21 @@ class Agent:
                 if newest is not None:
                     store.set(f"newest/{logical}", str(newest))
                 current = store.get("dump/current").decode() if store.check(["dump/current"]) else ""
-                if current and (current, logical) not in done:
+                round_id = current.split(":", 1)[1] if current else ""
+                if pinned is not None and pinned != round_id:  # the round was dropped: let the trainer copy again
+                    dumper.unpin(self.conf.slot_dir, ranks)
+                    pinned = None
+                if current.startswith("pin:") and (current, logical) not in done:
+                    done.add((current, logical))
+                    held = dumper.pin(self.conf.slot_dir, ranks)
+                    pinned = round_id
+                    store.set(f"held/{current}/{logical}", ",".join(str(x) for x in held))
+                elif current and not current.startswith("pin:") and (current, logical) not in done:
                     step, gen, _ = (int(x) for x in current.split(":"))
                     staging = dumper.staging_dir(self.dump_root, gen, step)
                     done.add((current, logical))
+                    dumper.unpin(self.conf.slot_dir, ranks, keep_step=step)
+                    pinned = None
                     try:
                         ok = dumper.write_ranks(self.conf.slot_dir, staging, ranks, gen, step, self.dump_abort)
                     except OSError as e:
@@ -303,6 +317,25 @@ class Agent:
                 store = None
 
     def _lead_dumps(self, store, current: str):
+        last = int(store.get("dump/last")) if store.check(["dump/last"]) else -1
+        if current.startswith("pin:"):
+            gen, round_id = (int(x) for x in current.split(":")[1:])
+            now = int(store.get("gen"))
+            replaced = any(store.check([f"new/{g}/{lg}"]) for g in range(gen + 1, now + 1) for lg in range(self.ntrain))
+            if replaced:
+                store.set("dump/current", "")
+                return
+            keys = [f"held/{current}/{lg}" for lg in range(self.ntrain)]
+            if not all(store.check([k]) for k in keys):
+                return
+            held = [set(int(x) for x in store.get(k).decode().split(",") if x) for k in keys]
+            newer = [step for step in set.intersection(*held) if step > last]
+            if not newer:
+                logger.warning(f"ft leader: agent dump round dropped, no new step held by every node ({held})")
+                store.set("dump/current", "")
+                return
+            store.set("dump/current", f"{max(newer)}:{gen}:{round_id}")
+            return
         if current:
             step, gen, _ = (int(x) for x in current.split(":"))
             staging = dumper.staging_dir(self.dump_root, gen, step)
@@ -326,10 +359,8 @@ class Agent:
                   for lg in range(self.ntrain)]
         if None in newest:
             return
-        step = min(int(n) for n in newest)
-        last = int(store.get("dump/last")) if store.check(["dump/last"]) else -1
-        if step > last:  # each round has its own id, so a retried step is never mistaken for a finished one
-            store.set("dump/current", f"{step}:{int(store.get('gen'))}:{store.add('dump/round', 1)}")
+        if min(int(n) for n in newest) > last:  # each round has its own id: a retried step is never taken for a done one
+            store.set("dump/current", f"pin:{int(store.get('gen'))}:{store.add('dump/round', 1)}")
 
     def get_or(self, key: str, default: str) -> str:
         """A read that never waits: TCPStore.get on a missing key blocks for the whole store timeout."""

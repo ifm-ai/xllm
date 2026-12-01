@@ -100,6 +100,37 @@ def newest_common_own_step(slot_dir: str, ranks: List[int]) -> Optional[int]:
     return newest
 
 
+def pin(slot_dir: str, ranks: List[int]) -> List[int]:
+    """
+    Leases both own slots of these ranks, then returns the steps every one of them holds (newest first). While both
+    are leased the trainer skips its copies, so the steps stay; a copy that was being written when the leases landed
+    has no metadata yet and does not count. Without the pin, a step chosen first and leased after was often
+    overwritten by then: with a copy after every step, a slot keeps a step for one step only.
+    """
+    for rank in ranks:
+        for slot in (0, 1):
+            lease_path(slot_path(slot_dir, "own", rank, slot)).touch()
+    common = None
+    for rank in ranks:
+        steps = set()
+        for slot in (0, 1):
+            meta = read_meta(slot_path(slot_dir, "own", rank, slot))
+            if meta is not None and meta["epoch"] == run_epoch() and meta["rank"] == rank:
+                steps.add(meta["step"])
+        common = steps if common is None else common & steps
+    return sorted(common or (), reverse=True)
+
+
+def unpin(slot_dir: str, ranks: List[int], keep_step: Optional[int] = None):
+    """Drops the pin's leases, except on the slots holding keep_step (the dump reads them, and drops them after)."""
+    for rank in ranks:
+        keep = own_slot_of_step(slot_dir, rank, keep_step) if keep_step is not None else None
+        for slot in (0, 1):
+            path = slot_path(slot_dir, "own", rank, slot)
+            if path != keep:
+                lease_path(path).unlink(missing_ok=True)
+
+
 def _fsync_dir(path: Path):
     fd = os.open(path, os.O_RDONLY)
     try:
