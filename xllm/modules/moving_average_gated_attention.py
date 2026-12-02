@@ -428,7 +428,7 @@ class MovingAverageGatedAttention(nn.Module):
         cema, hx = self.cema(x.transpose(1, 2), hx, bos_mask_curr)
 
         # B x L x V/TP
-        output_final_state = conv_state_v is not None or should_send_to_next()
+        output_final_state = cache is not None or should_send_to_next()
         v, conv_state_v = self.v_conv(
             self.wv(x), conv_state_v, bos_mask_curr, output_final_state, deterministic
         )
