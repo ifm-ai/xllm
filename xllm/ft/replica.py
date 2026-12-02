@@ -647,7 +647,9 @@ class Replica:
             self.sender.hold(hold)
 
     def close(self):
-        self.may_send.set()
+        # release the hold of a save or of the shutdown in the helper too: a send held there never ends, and the join
+        # below would wait for it forever
+        self.hold_send(False)
         for thread in (self.setup, self.thread):
             if thread is not None:
                 thread.join()

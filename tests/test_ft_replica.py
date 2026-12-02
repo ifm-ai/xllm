@@ -73,6 +73,23 @@ def test_unpack_into_non_contiguous_tensors():
     assert torch.equal(dst, src[0])
 
 
+def test_close_releases_a_held_send_before_waiting_for_it():
+    import types
+
+    from xllm.ft.replica import Replica
+
+    replica = Replica.__new__(Replica)
+    replica.may_send, replica.registered, replica.setup = threading.Event(), [], None
+    calls = []
+    replica.sender = types.SimpleNamespace(hold=lambda hold: calls.append(("hold", hold)),
+                                           close=lambda: calls.append(("close",)))
+    replica.hold_send(True)  # the shutdown pauses the trainer, which holds the send
+    # the copy thread's send ends only once the helper may send again
+    replica.thread = types.SimpleNamespace(join=lambda: calls.append(("join", replica.may_send.is_set())))
+    replica.close()
+    assert calls == [("hold", True), ("hold", False), ("join", True), ("close",)]
+
+
 def test_a_failed_copy_is_logged_and_does_not_stop_later_copies(tmp_path):
     from xllm.ft.replica import Replica
 
