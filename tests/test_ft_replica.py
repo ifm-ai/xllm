@@ -292,6 +292,41 @@ def test_a_full_slot_dir_fails_the_setup_with_an_error_and_leaves_the_slot_inval
 # ---------------------------------------------------------------- the neighbour copy, two CPU processes
 
 
+def chunked_rank(rank, port, slot_dir, out):
+    """One exchange of many small chunks, more of them on rank 1, held for a while in the middle."""
+    import os
+    import threading
+
+    import torch.distributed as dist
+
+    from xllm.ft.replica import Replica, publish
+    from xllm.ft.sender import Sender
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), SLURM_JOB_ID="5", GLOO_SOCKET_IFNAME="lo",
+                      FT_SEND_CHUNK_BYTES="4096")
+    dist.init_process_group("gloo", rank=rank, world_size=2)
+    r = Replica.__new__(Replica)
+    try:
+        size = [40000, 47000]
+        r.rank, r.slot_dir, r.peer_of, r.peer_src, r.nbytes = rank, slot_dir, 1 - rank, 1 - rank, size[rank]
+        r.sender = Sender(rank, 2, 1 - rank, 1 - rank, "ft_sender")
+        assert r.sender.request({"cmd": "check", "timeout": 30.0}) == {"from_prev": 1, "from_next": 1}
+        r.own = [reserve_slot(slot_path(slot_dir, "own", rank, s), size[rank]) for s in (0, 1)]
+        r.peer = [reserve_slot(slot_path(slot_dir, "peer", 1 - rank, s), size[1 - rank]) for s in (0, 1)]
+        r.peer_newest, r.may_send, r.paused, r.window_closed = None, threading.Event(), False, False
+        r.may_send.set()
+        r.own[0].copy_(torch.arange(size[rank], dtype=torch.int64).remainder(251 - rank).to(torch.uint8))
+        meta = pickle.dumps({"step": 9, "rank": rank})
+        publish(slot_path(slot_dir, "own", rank, 0), meta)
+        r.hold_send(True)  # a save holds the send: chunks 0 and 1 may be in flight, the rest waits
+        threading.Timer(0.3, r.hold_send, (False,)).start()
+        r._exchange(0, meta)
+        out.put((rank, r.peer_newest))
+    finally:
+        r.sender.close()
+        dist.destroy_process_group()
+
+
 def exchange_rank(rank, port, slot_dir, out):
     import os
 
@@ -367,6 +402,34 @@ def test_the_neighbour_copy_lands_in_the_peer_slot_and_a_failed_one_keeps_the_pr
     # rank 0 holds rank 1's: step 3 in slot 0; rank 1's second copy failed, so nothing was overwritten
     assert read_meta(peer(1, 0)) == {"step": 3, "rank": 1} and read_meta(peer(1, 1)) is None and newest[0] == 0
     assert peer(1, 0).read_bytes() == bytes(range(20, 25))
+
+
+@cuda
+def test_an_exchange_of_many_chunks_of_different_counts_arrives_whole(tmp_path, monkeypatch):
+    import socket
+
+    import torch.distributed as dist
+
+    if not dist.is_ucc_available():
+        pytest.skip("torch built without UCC")
+    monkeypatch.setenv("SLURM_JOB_ID", "5")
+    import torch.multiprocessing as mp
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    ctx = mp.get_context("spawn")
+    out = ctx.Queue()
+    procs = [ctx.Process(target=chunked_rank, args=(r, port, str(tmp_path), out)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(90)
+        assert p.exitcode == 0  # a deadlock in the exchange ends in a UCC timeout: the helper aborts
+    assert dict(out.get() for _ in procs) == {0: 0, 1: 0}
+    for owner, size in ((0, 40000), (1, 47000)):  # 10 and 12 chunks of 4096 bytes
+        got = slot_path(str(tmp_path), "peer", owner, 0).read_bytes()
+        assert got == bytes(torch.arange(size, dtype=torch.int64).remainder(251 - owner).to(torch.uint8).tolist())
 
 
 # ---------------------------------------------------------------- the own copy, on a GPU
