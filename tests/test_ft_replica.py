@@ -80,6 +80,7 @@ def test_close_releases_a_held_send_before_waiting_for_it():
 
     replica = Replica.__new__(Replica)
     replica.may_send, replica.registered, replica.setup, replica.threads = threading.Event(), [], None, []
+    replica.paused = replica.window_closed = False
     calls = []
     replica.sender = types.SimpleNamespace(hold=lambda hold: calls.append(("hold", hold)),
                                            close=lambda: calls.append(("close",)))
@@ -412,7 +413,7 @@ def exchange_rank(rank, port, slot_dir, out):
         assert r.sender.request({"cmd": "sizes", "nbytes": r.nbytes}) == {"recv_nbytes": 5 - rank}
         r.own = [reserve_slot(slot_path(slot_dir, "own", rank, s), 4 + rank) for s in (0, 1)]
         r.peer = [reserve_slot(slot_path(slot_dir, "peer", 1 - rank, s), 5 - rank) for s in (0, 1)]
-        r.peer_newest, r.may_send = None, __import__("threading").Event()
+        r.peer_newest, r.may_send, r.paused, r.window_closed = None, __import__("threading").Event(), False, False
         r.may_send.set()
         r.own[1].copy_(torch.arange(4 + rank, dtype=torch.uint8) + 10 * (rank + 1))
         meta = pickle.dumps({"step": 3, "rank": rank})
@@ -522,7 +523,7 @@ def bare_replica(tmp_path, model, optimizer):
     r.may_send.set()
     r.last_copy, r.send_fraction, r.k, r.auto, r.cost = None, 0.0, 5, False, CopyCost()
     r.sender, r.gpu_peak, r.agreed = None, __import__("types").SimpleNamespace(copies_allowed=False), None
-    r.sending, r.sending_slot, r.threads = False, None, []
+    r.sending, r.sending_slot, r.threads, r.paused, r.window_closed = False, None, [], False, False
     return r
 
 

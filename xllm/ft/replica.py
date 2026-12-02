@@ -415,6 +415,8 @@ class Replica:
         # is sent only when no rank is still sending, agreed with the copy
         self.sending = False
         self.sending_slot: Optional[int] = None  # the own slot being sent: no copy overwrites it meanwhile
+        self.paused = False  # a save, an eval or the shutdown holds the send
+        self.window_closed = False  # forward and backward hold the send when ft.send_window is on
         self.threads: List[threading.Thread] = []
         self.agreed: Optional[List[float]] = None  # the copy flags all ranks agreed on before this step's optimizer step
         self.may_send = threading.Event()  # cleared while the training loop saves or evaluates: the send waits
@@ -724,14 +726,26 @@ class Replica:
 
     def hold_send(self, hold: bool):
         """Holds the neighbour send between chunks (a checkpoint save or an eval runs), or lets it go on."""
+        self.paused = hold
+        self._apply_hold()
+
+    def send_window(self, open_: bool):
+        """ft.send_window: the send runs only from the end of a backward to the next step's start (MoE all-to-alls and
+        FSDP traffic fill forward and backward; a send overlapping them slows them)."""
+        self.window_closed = not open_
+        self._apply_hold()
+
+    def _apply_hold(self):
+        hold = self.paused or self.window_closed
         self.may_send.clear() if hold else self.may_send.set()
         if self.sender is not None:
             self.sender.hold(hold)
 
     def close(self):
         # release the hold of a save or of the shutdown in the helper too: a send held there never ends, and the join
-        # below would wait for it forever
-        self.hold_send(False)
+        # below would wait for it forever (nor does the send window hold it any more)
+        self.paused = self.window_closed = False
+        self._apply_hold()
         for thread in [self.setup] + self.threads:
             if thread is not None:
                 thread.join()
