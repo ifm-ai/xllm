@@ -38,7 +38,7 @@ from xllm.ft.sizing import GpuPeakRecorder
 logger = logging.getLogger()
 
 PROBE_TRIES = 3  # failed probe copies (auto k) before copies are turned off
-COPY_PIECE_BYTES = 128 * 2**20  # the D2H of a copy is queued one piece of this size at a time (about 3.5 ms each)
+COPY_PIECE_BYTES = 16 * 2**20  # the D2H of a copy is queued one piece of this size at a time (see _queue_d2h)
 COPY_SEND_MIN_RATE = 0.25e9  # B/s: a paced send never goes slower than this
 HOST_GROUP_WARMUP_S = 120.0  # UCC that does not move 8 bytes in this time is broken
 
@@ -617,8 +617,10 @@ class Replica:
         COPY_PIECE_BYTES at a time. While the side stream has device-to-host copies queued, a small one of the
         training loop on another stream (loss.item(), the MoE split sizes) does not get through (measured: item()
         waited for all of a 4 GiB copy queued in 32 pieces, 68 ms, even with one piece always queued ahead); with
-        a gap between pieces it waits 0.2 ms at most, for about 5 % of the copy's bandwidth. Returns the event of the
-        last piece. CPU tensors (e.g. AdamW's step) are copied on the host.
+        a gap between pieces it waits for the piece in flight. At 16 nodes (10.9 GB per GPU, a copy after every step)
+        those waits added up to 0.2 s per step with 128 MiB pieces (the MoE split sizes, the logged losses), and
+        vanished with 16 MiB pieces; the copy then takes ~4.7 s instead of ~2.2 s, still well within a step.
+        Returns the event of the last piece. CPU tensors (e.g. AdamW's step) are copied on the host.
         """
         off, since_event = 0, 0
         with torch.cuda.stream(self.stream):
