@@ -61,6 +61,9 @@ from xllm.optim import build_optimizer, rescale_grads, restore_optimizer_config
 from xllm.monitor import GPUMonitor, Timings
 from xllm.metrics import MetricLogger, build_mlogger
 from xllm.ft.trainer import FtTrainer, prepare_log_dir as ft_prepare_log_dir
+from xllm.ft.trainer import ignore_requeue_signal as ft_ignore_requeue_signal
+from xllm.ft.trainer import memory_restart as ft_memory_restart
+from xllm.ft.trainer import pin_copy_rail as ft_pin_copy_rail
 from xllm.health_metrics import HealthMetricCollector
 from xllm.modules.moe.moe import moe_layer_ids
 from xllm.modules.moe.mova import mova_layer_ids
@@ -94,23 +97,30 @@ def initialize_run(cfg: TrainerConf):
     # init dump dir / dump parameters / logger file handler
     assert cfg.dump_dir != "", "Please specify dump dir."
     dump_dir = Path(cfg.dump_dir)
-    mkdir([dump_dir], global_rank == 0, exist_ok=True)
+    if not ft_memory_restart(cfg):  # a memory restart reuses the dump dir of the first start
+        mkdir([dump_dir], global_rank == 0, exist_ok=True)
 
     if cfg.ft.enabled:  # logs and metrics go to a per-host local dir (cfg.log_dir)
         ft_prepare_log_dir(cfg)
 
-    # log restart infos before doing anything
-    restart_infos = log_restart_infos(
-        dump_dir=cfg.log_dir,
-        global_rank=global_rank,
-        step=get_last_restart_step(cfg.dump_dir, global_rank),
-    )
-    logger.warning(f"restart infos: {restart_infos}")
+    # log restart infos before doing anything (a memory restart skips the checkpoint scan: logging only)
+    if not ft_memory_restart(cfg):
+        restart_infos = log_restart_infos(
+            dump_dir=cfg.log_dir,
+            global_rank=global_rank,
+            step=get_last_restart_step(cfg.dump_dir, global_rank),
+        )
+        logger.warning(f"restart infos: {restart_infos}")
 
-    # initialize signal handler
-    init_signal_handler()
+    # initialize signal handler (under ft from the start: the sbatch script owns the requeue)
+    if cfg.ft.enabled:
+        ft_ignore_requeue_signal()
+    else:
+        init_signal_handler()
 
     # initialize distributed mode / model parallel
+    if cfg.ft.enabled:  # the in-memory copies use a NIC NCCL does not use (else the GPU's rail): set before UCX starts
+        ft_pin_copy_rail(cfg)
     logger.info("Starting init of torch.distributed...")
     slurm_cfg = init_torch_distributed(cfg.nccl_timeout)
     cfg.slurm.set_values(*slurm_cfg)
@@ -130,8 +140,9 @@ def initialize_run(cfg: TrainerConf):
     )
 
     if cfg.slurm.is_master:
-        with open(Path(cfg.dump_dir) / "config.json", "w") as f:
-            json.dump(cfg.to_dict(), f, sort_keys=True, indent=4)
+        if not ft_memory_restart(cfg):  # written by the first start
+            with open(Path(cfg.dump_dir) / "config.json", "w") as f:
+                json.dump(cfg.to_dict(), f, sort_keys=True, indent=4)
         add_logger_file_handler(os.path.join(cfg.log_dir, "train.log"))
 
     # print env info
@@ -252,10 +263,13 @@ def main(cfg: TrainerConf):
         logger.info(f"No print for worker {cfg.slurm.global_rank}")
         logger.disabled = True
 
-    # model / optimizer paths
-    model_path, optim_path, training_state_path = get_latest_checkpoint_paths_for_sharded_states(
-        cfg.dump_dir, cfg.slurm.global_rank, cfg.fully_sharded_size, cfg.dcp_for_optimizer
-    )
+    # model / optimizer paths (a memory restart does not look at the disk checkpoints)
+    if ft_memory_restart(cfg):
+        model_path = optim_path = training_state_path = None
+    else:
+        model_path, optim_path, training_state_path = get_latest_checkpoint_paths_for_sharded_states(
+            cfg.dump_dir, cfg.slurm.global_rank, cfg.fully_sharded_size, cfg.dcp_for_optimizer
+        )
     assert (model_path is None) == (optim_path is None)
 
     logger.info("Start building of model...")
@@ -284,7 +298,7 @@ def main(cfg: TrainerConf):
     # build optimizer / scheduler
     optimizer, scheduler = build_optimizer(model, cfg.optim, cfg.steps, cfg.dtype)
 
-    ft = FtTrainer(cfg, model, optimizer) if cfg.ft.enabled else None  # sizing gate
+    ft = FtTrainer(cfg, model, optimizer) if cfg.ft.enabled else None  # in-memory copies, sizing gate, progress
 
     # setup loggers
     enable_loggers = cfg.slurm.is_master and not cfg.disable_logging
@@ -332,8 +346,13 @@ def main(cfg: TrainerConf):
         async_checkpointing=cfg.async_checkpointing,
     )
 
-    # reload model if available
-    if model_path is not None:
+    # reload: from the in-memory copies on an ft memory restart, else from disk if available
+    if ft_memory_restart(cfg):
+        restored = ft.restore(cfg)
+        for group, saved in zip(optimizer.param_groups, restored["param_groups"], strict=True):
+            group.update(saved)
+        set_optim_state(scheduler, restored, state, data_iterator, timings, cfg.optim)
+    elif model_path is not None:
         logger.info(f"Reloading model checkpoint from {model_path} ...")
         hsdp_group = get_hybrid_shard_data_parallel_group()
         # reload sharded model state
@@ -390,10 +409,11 @@ def main(cfg: TrainerConf):
         for group, lr in zip(optimizer.param_groups, scheduler.get_last_lr()):
             group["lr"] = lr
 
-    # check gpu nodes
-    check_cluster(
-        dump_dir=Path(cfg.log_dir), global_rank=cfg.slurm.global_rank, check_level=cfg.cluster_check_level, step=0
-    )
+    # check gpu nodes (a memory restart skips it: the nodes passed it at the first start or the spare check)
+    if not ft_memory_restart(cfg):
+        check_cluster(
+            dump_dir=Path(cfg.log_dir), global_rank=cfg.slurm.global_rank, check_level=cfg.cluster_check_level, step=0
+        )
 
     # build batch iterator
     logger.info("Building batch iterator ...")
@@ -525,9 +545,14 @@ def main(cfg: TrainerConf):
         timings.grad_clip += s_optimize - s_clip
 
         rescale_grads(model, scale=state.scale)
+        if ft is not None:  # the in-memory copy of the last copy step may still be reading the parameters
+            ft.before_optimizer_step()
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad()
+
+        if ft is not None:  # in-memory copy every k steps; progress for the agent's hang deadline
+            ft.step_end(optimizer, scheduler, state, data_iterator)
 
         # logging
         s_logging = timer()
@@ -681,6 +706,8 @@ def main(cfg: TrainerConf):
 
         should_checkpoint = state.step % cfg.dump_freq == 0 or state.step == cfg.steps
         should_eval = cfg.eval_freq > 0 and (state.step % cfg.eval_freq == 0 or state.step == cfg.steps)
+        if ft is not None and (should_checkpoint or should_eval):
+            ft.pause(True)
 
         if should_checkpoint:
             gc.collect()
@@ -722,6 +749,8 @@ def main(cfg: TrainerConf):
         timings.eval += timer() - s_eval
 
     # end of training
+    if ft is not None:
+        ft.pause(True)
     logger.info(f"Reached {cfg.steps} steps.")
     data_iterator.close()
     checkpointer.close()

@@ -29,10 +29,12 @@ def test_ft_is_off_by_default():
     assert cfg.ft.mtbf_sys is None
 
 
-def test_ft_on_requires_mtbf():
+def test_ft_copies_after_every_step_by_default_and_auto_k_requires_mtbf():
+    cfg = make_cfg(ft_enabled=True)
+    assert cfg.ft.k == 1 and cfg.ft.mtbf_sys is None  # no MTBF needed without the auto interval
     with pytest.raises(AssertionError):
-        make_cfg(ft_enabled=True)
-    assert make_cfg(ft_enabled=True, ft_mtbf_sys=3600.0).ft.enabled
+        make_cfg(ft_enabled=True, ft_k=0)
+    assert make_cfg(ft_enabled=True, ft_k=0, ft_mtbf_sys=3600.0).ft.k == 0
 
 
 def test_xid_list_must_parse():
