@@ -79,13 +79,13 @@ def test_close_releases_a_held_send_before_waiting_for_it():
     from xllm.ft.replica import Replica
 
     replica = Replica.__new__(Replica)
-    replica.may_send, replica.registered, replica.setup = threading.Event(), [], None
+    replica.may_send, replica.registered, replica.setup, replica.threads = threading.Event(), [], None, []
     calls = []
     replica.sender = types.SimpleNamespace(hold=lambda hold: calls.append(("hold", hold)),
                                            close=lambda: calls.append(("close",)))
     replica.hold_send(True)  # the shutdown pauses the trainer, which holds the send
     # the copy thread's send ends only once the helper may send again
-    replica.thread = types.SimpleNamespace(join=lambda: calls.append(("join", replica.may_send.is_set())))
+    replica.threads = [types.SimpleNamespace(join=lambda: calls.append(("join", replica.may_send.is_set())))]
     replica.close()
     assert calls == [("hold", True), ("hold", False), ("join", True), ("close",)]
 
@@ -102,7 +102,7 @@ def test_a_failed_copy_is_logged_and_does_not_stop_later_copies(tmp_path):
 
     replica._queue_d2h = failing
     queued = threading.Event()
-    replica._copy(0, pickle.dumps({"step": 7}), [], None, queued, 0.0, {"step": 7, "done": None})
+    replica._copy(0, pickle.dumps({"step": 7}), [], None, queued, 0.0, {"step": 7, "done": None, "send": False})
     assert queued.is_set()  # the optimizer step does not wait forever
     assert replica.busy is False and replica.own_newest == 1  # the slot it wrote last is unchanged
 
@@ -128,8 +128,9 @@ def test_a_forced_copy_stays_pending_while_the_slot_is_busy(monkeypatch, tmp_pat
     replica.k, replica.force_copy, replica.busy, replica.ready, replica.own_newest = 10, True, True, True, 0
     replica.slot_dir, replica.rank, replica.setup = str(tmp_path), 0, object()
     replica.auto, replica.cost, replica.in_flight, replica.pending = False, rep.CopyCost(), False, None
+    replica.peer_of, replica.sending, replica.sending_slot = None, False, None
     started = []
-    replica._start_copy = lambda step, state, slot: started.append((step, slot))
+    replica._start_copy = lambda step, state, slot, send=True: started.append((step, slot))
     monkeypatch.setattr(rep.torch, "tensor", lambda v, **kw: types.SimpleNamespace(tolist=lambda: v))
     monkeypatch.setattr(rep.dist, "all_reduce", lambda t, op=None, group=None: None)
     replica.maybe_copy(3, dict)
@@ -148,6 +149,40 @@ def test_a_forced_copy_stays_pending_while_the_slot_is_busy(monkeypatch, tmp_pat
     replica.force_copy = True
     replica.maybe_copy(6, dict)
     assert started[-1] == (6, 1)  # no dump: into the slot not written last, as usual
+
+
+def test_copies_go_on_while_a_copy_is_sent_and_never_overwrite_it(monkeypatch, tmp_path):
+    import types
+
+    import xllm.ft.replica as rep
+
+    replica = rep.Replica.__new__(rep.Replica)
+    replica.gpu_peak = types.SimpleNamespace(copies_allowed=True)
+    replica.k, replica.force_copy, replica.busy, replica.ready, replica.own_newest = 1, False, False, True, 0
+    replica.slot_dir, replica.rank, replica.setup = str(tmp_path), 0, object()
+    replica.auto, replica.cost, replica.in_flight, replica.pending = False, rep.CopyCost(), False, None
+    replica.peer_of, replica.sending, replica.sending_slot = 8, False, None
+    started = []
+    replica._start_copy = lambda step, state, slot, send=True: started.append((step, slot, send))
+    agreed = {"sending": 0.0}  # what the other ranks report, MAX-reduced
+    monkeypatch.setattr(rep.torch, "tensor", lambda v, **kw: types.SimpleNamespace(
+        tolist=lambda: v[:5] + [max(v[5], agreed["sending"])]))
+    monkeypatch.setattr(rep.dist, "all_reduce", lambda t, op=None, group=None: None)
+    replica.maybe_copy(1, dict)
+    assert started[-1] == (1, 1, True)  # nothing in flight: copied and sent
+    replica.own_newest, replica.sending, replica.sending_slot = 1, True, 1
+    replica.maybe_copy(2, dict)
+    assert started[-1] == (2, 0, False)  # slot 1 is being sent: copied into slot 0, not sent
+    replica.own_newest = 0
+    replica.maybe_copy(3, dict)
+    assert started[-1] == (3, 0, False)  # slot 1 is still being sent: slot 0 again
+    replica.sending, replica.sending_slot, agreed["sending"] = False, None, 1.0
+    replica.maybe_copy(4, dict)
+    assert started[-1] == (4, 1, False)  # this rank is done, another still sends: not sent, so the ranks stay paired
+    agreed["sending"] = 0.0
+    replica.own_newest = 1
+    replica.maybe_copy(5, dict)
+    assert started[-1] == (5, 0, True)
 
 
 def run_ranks(candidates):
@@ -458,6 +493,7 @@ def bare_replica(tmp_path, model, optimizer):
     r.may_send.set()
     r.last_copy, r.send_fraction, r.k, r.auto, r.cost = None, 0.0, 5, False, CopyCost()
     r.sender = None
+    r.sending, r.sending_slot, r.threads = False, None, []
     return r
 
 

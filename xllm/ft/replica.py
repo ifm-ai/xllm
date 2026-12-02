@@ -410,7 +410,12 @@ class Replica:
         self.registered: List[torch.Tensor] = []
         self.setup: Optional[threading.Thread] = None
         self.ready = self.setup_failed = False
-        self.busy = False
+        self.busy = False  # a device-to-host copy is in progress
+        # the neighbour send runs on its own: the own copies go on every k steps meanwhile (into the other slot); a copy
+        # is sent only when no rank is still sending, agreed with the copy
+        self.sending = False
+        self.sending_slot: Optional[int] = None  # the own slot being sent: no copy overwrites it meanwhile
+        self.threads: List[threading.Thread] = []
         self.may_send = threading.Event()  # cleared while the training loop saves or evaluates: the send waits
         self.may_send.set()
         self.pending: Optional[Tuple[threading.Event, Dict[str, Any]]] = None  # the next optimizer step waits for it
@@ -479,21 +484,22 @@ class Replica:
             elif not self.auto and step % self.k != 0:
                 return
         slot = 0 if self.own_newest is None else 1 - self.own_newest
-        if leased(slot_path(self.slot_dir, "own", self.rank, slot)):
+        if leased(slot_path(self.slot_dir, "own", self.rank, slot)) or slot == self.sending_slot:
             # the agent is dumping the older copy (a dump can take longer than k steps): overwrite the newer one
             # meanwhile, so the copies, and the step a memory restore reaches, do not stall for the whole dump
             slot = 1 - slot
-        dumping = leased(slot_path(self.slot_dir, "own", self.rank, slot))  # both: a stale lease of a dead dumper
+        # both: a stale lease of a dead dumper, or one leased while the other is being sent
+        dumping = leased(slot_path(self.slot_dir, "own", self.rank, slot)) or slot == self.sending_slot
         # every rank must take the same branch: the copy, and the auto k from the measured cost, are agreed here
         cost, t = self.cost.cost(), self.cost.step_time()
         blocked = torch.tensor([float(self.busy), float(not self.ready), float(dumping), -1.0 if cost is None else cost,
-                                -1.0 if t is None else t], device="cuda", dtype=torch.float64)
+                                -1.0 if t is None else t, float(self.sending)], device="cuda", dtype=torch.float64)
         dist.all_reduce(blocked, op=dist.ReduceOp.MAX)
-        busy, unready, dumping, cost, t = blocked.tolist()
+        busy, unready, dumping, cost, t, sending = blocked.tolist()
         if self.auto and self.k > 0 and cost >= 0 and t > 0:
             self._update_k(cost, t)
         if busy or unready or dumping:
-            why = ("the previous copy is still being sent" if busy else "the slots are not set up" if unready
+            why = ("the previous copy is still being copied to the host" if busy else "the slots are not set up" if unready
                    else "both own slots are leased by the agent's dumps")
             # with a copy after every step, one that takes longer than a step skips the next: expected, not a warning
             (logger.info if busy and self.k == 1 else logger.warning)(f"ft: copy at step {step} skipped, {why}")
@@ -501,7 +507,7 @@ class Replica:
         self.force_copy = False
         if self.auto and self.k == 0:
             self.probe = step  # this copy (also a forced one) gives the first cost
-        self._start_copy(step, training_state(), slot)
+        self._start_copy(step, training_state(), slot, send=self.peer_of is not None and not sending)
 
     def _set_auto_k(self) -> bool:
         """Auto k, after the first copy: once every rank knows its cost, k* = sqrt(2 C MTBF) / t. False while some
@@ -543,7 +549,7 @@ class Replica:
             copy["stall_s"] = start.elapsed_time(end) / 1e3
         return None if copy["stall_s"] is None else copy["host_s"] + copy["queue_wait_s"] + copy["stall_s"]
 
-    def _start_copy(self, step: int, training_state: Dict[str, Any], slot: int):
+    def _start_copy(self, step: int, training_state: Dict[str, Any], slot: int, send: bool = True):
         t0 = timer()
         if self.timings and self.rank == 0 and self._hold(self.timings[-1]) is not None:
             last = self.timings[-1]
@@ -563,7 +569,7 @@ class Replica:
         ready.record()
         self.stream.wait_event(ready)
         record = {"step": step, "host_s": timer() - t0, "queue_wait_s": 0.0, "stall_s": None, "d2h_s": None,
-                  "send_s": None, "done": None}
+                  "send_s": None, "done": None, "send": send}
         self.timings.append(record)
         # the neighbour copy is paced over a share of the time to the next copy, so it does not compete in a burst
         # with the training traffic (the median step time without a copy: an eval or a save does not slow it down)
@@ -574,8 +580,12 @@ class Replica:
         queued = threading.Event()
         self.pending = (queued, record)
         self.busy = True
+        if send:
+            self.sending, self.sending_slot = True, slot
+        self.threads = [t for t in self.threads if t.is_alive()]
         self.thread = threading.Thread(target=self._copy, args=(slot, meta, params, out, queued, t0, record),
                                        daemon=True)
+        self.threads.append(self.thread)
         self.thread.start()
 
     def _queue_d2h(self, tensors: List[torch.Tensor], out: torch.Tensor) -> torch.cuda.Event:
@@ -654,6 +664,10 @@ class Replica:
                 record["published"] = True
         except Exception as e:  # e.g. /dev/shm full: this copy is lost (its meta was removed first), the next one retries
             logger.error(f"ft: own copy of step {record['step']} failed: {e!r}")
+        finally:
+            self.busy = False  # the next copy may start; this one's send (if any) goes on
+        if not record["send"]:
+            return
         try:
             if self.peer_of is not None:
                 t1 = timer()
@@ -666,7 +680,8 @@ class Replica:
         except Exception as e:
             logger.error(f"ft: neighbour copy of step {record['step']} failed: {e!r}")
         finally:
-            self.busy = False
+            self.sending_slot = None
+            self.sending = False
 
     def _exchange(self, slot: int, meta: Optional[bytes], rate: Optional[float] = None):
         """The helper sends this rank's copy to peer_of (meta None: its device-to-host copy failed, send nothing), at
@@ -689,7 +704,7 @@ class Replica:
         # release the hold of a save or of the shutdown in the helper too: a send held there never ends, and the join
         # below would wait for it forever
         self.hold_send(False)
-        for thread in (self.setup, self.thread):
+        for thread in [self.setup] + self.threads:
             if thread is not None:
                 thread.join()
         if self.sender is not None:
