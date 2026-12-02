@@ -107,6 +107,7 @@ class MegaBlock(nn.Module):
     def num_parameters(self):
         model_dim = self.mega.mdim
         cema_ndim = self.mega.cema.ndim
+        conv_width = self.mega.v_conv.kernel_size
         head_dim = self.mega.head_dim
         v_head_dim = self.mega.v_head_dim
         n_heads = self.mega.num_heads
@@ -128,6 +129,8 @@ class MegaBlock(nn.Module):
             mega_params += (n_kv_heads + n_heads) * v_head_dim
         # residual
         mega_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, n_heads * v_head_dim)
+        # conv params
+        conv_params = conv_width * n_kv_heads * v_head_dim
         # norm params
         norm_params = model_dim * (3 if self.apply_rmsnorm else 4) + head_dim * (n_heads + n_kv_heads)
         if attn_act_func == 'softdelta':
@@ -137,7 +140,7 @@ class MegaBlock(nn.Module):
         ffn_params = model_dim * ffn_hidden_dim * (3 if swiglu else 2)
         ffn_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, ffn_hidden_dim)
 
-        activated_params = mega_params + cema_params + norm_params + ffn_params
+        activated_params = mega_params + cema_params + conv_params + norm_params + ffn_params
         total_params = activated_params
         return total_params, activated_params
 
@@ -148,16 +151,20 @@ class MegaBlock(nn.Module):
         v_head_dim = self.mega.v_head_dim
         n_heads = self.mega.num_heads
         n_kv_heads = self.mega.num_kv_heads
+        conv_width = self.mega.v_conv.kernel_size
         attn_act_func = self.mega.attn_act_func
 
         qdim = n_heads * head_dim
         kdim = n_kv_heads * head_dim
+        vdim = n_kv_heads * v_head_dim
         hdim = n_heads * v_head_dim
         # TFLoPs
         _, tflops_per_token = self.num_parameters()
         # norm flops
         norm_flops = model_dim * 8 + hdim * 2 + qdim + kdim
-        tflops_per_token += norm_flops
+        # conv flops
+        conv_flops = conv_width * vdim * 2
+        tflops_per_token += norm_flops + conv_flops
         # SCA flops
         if attn_act_func == 'softmax':
             tflops_per_token += (qdim + hdim) * chunk_size * 1.5

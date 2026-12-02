@@ -183,29 +183,29 @@ class GCABlock(nn.Module):
         ffn_hidden_dim = self.nffn.hidden_dim
         swiglu = self.nffn.swiglu
         # GDA
-        gda_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
+        gca_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
         # AWM forget gate
         if self.gca.forget_gate:
-            gda_params += (model_dim + 2) * n_kv_heads * head_dim
+            gca_params += (model_dim + 2) * n_kv_heads * head_dim
         # out proj
-        gda_params += model_dim * n_heads * v_head_dim
+        gca_params += model_dim * n_heads * v_head_dim
         # bias term
-        gda_params += (n_kv_heads + n_heads) * v_head_dim if apply_bias_term else n_kv_heads * v_head_dim
+        gca_params += (n_kv_heads + n_heads) * v_head_dim if apply_bias_term else n_kv_heads * v_head_dim
         # residual
-        gda_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, n_heads * v_head_dim)
+        gca_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, n_heads * v_head_dim)
         # conv params
         conv_params = conv_width * (n_heads * head_dim + n_kv_heads * (head_dim + v_head_dim))
         # norm params
         norm_params = model_dim * (3 if self.apply_rmsnorm else 4) + head_dim * (n_heads + n_kv_heads)
         if attn_act_func == 'softdelta':
-            gda_params += model_dim * (n_kv_heads * head_dim + n_heads)
+            gca_params += model_dim * (n_kv_heads * head_dim + n_heads)
             conv_params += conv_width * n_kv_heads * head_dim
             norm_params += n_kv_heads * head_dim
         # FFN
         ffn_params = model_dim * ffn_hidden_dim * (3 if swiglu else 2)
         ffn_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, ffn_hidden_dim)
 
-        activated_params = gda_params + conv_params + norm_params + ffn_params
+        activated_params = gca_params + conv_params + norm_params + ffn_params
         total_params = activated_params
         return total_params, activated_params
 
