@@ -313,21 +313,24 @@ class MovingAverageGatedAttention(nn.Module):
         n_groups = self.timenorm.groups_per_partition
         ndim = self.cema.ndim
         dim = self.local_mdim
+        width = self.v_conv.kernel_size - 1
+        cdim = self.local_kv_heads * self.v_head_dim
         csize = self.chunk_size
         sdim = self.local_kv_heads * (self.head_dim * 3 + self.v_head_dim)
         adim = self.local_kv_heads * (self.head_dim * self.v_head_dim + self.head_dim + (self.head_dim if self.awm_forget_gate else 0))
         prev_tensor = torch.empty(
-            (bsz, n_groups * 2 + dim * ndim * 2 + csize * sdim + adim),
+            (bsz, n_groups * 2 + dim * ndim * 2 + width * cdim + csize * sdim + adim),
             dtype=torch.float32, device=x.device, requires_grad=self.training
         )
         prev_tensor = recv_from_prev_context_parallel_region(prev_tensor)
         return prev_tensor
 
     def _pack_prev_tensors(
-        self, prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, memory, log_norm_term
+        self, prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, memory, log_norm_term
     ):
         # B x D x N x 2 -> B x (D*N*2)
         h = _c2r(hx).flatten(1)
+        conv_v = conv_state_v.flatten(1)
         k1 = prev_sk.flatten(1)
         k2 = prev_aqk.flatten(1)
         k3 = prev_akk.flatten(1)
@@ -336,10 +339,10 @@ class MovingAverageGatedAttention(nn.Module):
         l = log_norm_term.flatten(1)
         if self.awm_forget_gate:
             g = prev_ag.flatten(1)
-            prev_tensor = torch.cat([prev_mean, prev_var, h, k1, k2, k3, v, g, m, l], dim=-1)
+            prev_tensor = torch.cat([prev_mean, prev_var, h, conv_v, k1, k2, k3, v, g, m, l], dim=-1)
         else:
             assert prev_ag is None
-            prev_tensor = torch.cat([prev_mean, prev_var, h, k1, k2, k3, v, m, l], dim=-1)
+            prev_tensor = torch.cat([prev_mean, prev_var, h, conv_v, k1, k2, k3, v, m, l], dim=-1)
         return prev_tensor
 
     def _unpack_prev_tensors(self, x, prev_tensor):
@@ -347,20 +350,22 @@ class MovingAverageGatedAttention(nn.Module):
         n_groups = self.timenorm.groups_per_partition
         ndim = self.cema.ndim
         dim = self.local_mdim
+        width = self.v_conv.kernel_size - 1
         csize = self.chunk_size
-        n_heads = self.local_heads
         n_kv_heads = self.local_kv_heads
         kdim = self.head_dim
         vdim = self.v_head_dim
+        conv_v_size = width * n_kv_heads * vdim
         ksize = csize * n_kv_heads * kdim
         vsize = csize * n_kv_heads * vdim
         agsize = n_kv_heads * kdim if self.awm_forget_gate else 0
         msize = n_kv_heads * kdim * vdim
         lntsize = n_kv_heads * kdim
-        prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, mem, lnt = torch.split(
-            prev_tensor, [n_groups, n_groups, 2 * dim * ndim, ksize, ksize, ksize, vsize, agsize, msize, lntsize], dim=-1
+        prev_mean, prev_var, hx, conv_v, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, mem, lnt = torch.split(
+            prev_tensor, [n_groups, n_groups, 2 * dim * ndim, conv_v_size, ksize, ksize, ksize, vsize, agsize, msize, lntsize], dim=-1
         )
         hx = _r2c(hx.view(bsz, dim, ndim, 2))
+        conv_v = conv_v.view(bsz, width, n_kv_heads * vdim).to(x)
         prev_sk = prev_sk.view(bsz, csize, n_kv_heads, kdim).to(x)
         prev_aqk = prev_aqk.view(bsz, n_kv_heads, csize, kdim).to(x)
         prev_akk = prev_akk.view(bsz, n_kv_heads, csize, kdim).to(x)
@@ -368,7 +373,7 @@ class MovingAverageGatedAttention(nn.Module):
         prev_ag = prev_ag.view(bsz, n_kv_heads, kdim) if self.awm_forget_gate else None
         mem = mem.view(bsz, n_kv_heads, kdim, vdim).to(x)
         lnt = lnt.view(bsz, n_kv_heads, kdim)
-        return prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, mem, lnt
+        return prev_mean, prev_var, hx, conv_v, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, mem, lnt
 
     def forward(
         self,
@@ -474,7 +479,8 @@ class MovingAverageGatedAttention(nn.Module):
 
         if cache is not None:
             cache_norm = (prev_count.detach(), prev_mean.detach(), prev_var.detach())
-            hx = None if hx is None else hx.detach()
+            hx = hx.detach()
+            conv_state_v = conv_state_v.detach()
             prev_sk = prev_sk.detach()
             prev_v = prev_v.detach()
             prev_aqk = prev_aqk.detach()
@@ -494,7 +500,7 @@ class MovingAverageGatedAttention(nn.Module):
             if bos_mask is not None:
                 send_to_next_context_parallel_region(prev_count)
             prev_tensor = self._pack_prev_tensors(
-                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, memory, log_norm_term
+                prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, memory, log_norm_term
             )
             prev_tensor = send_to_next_context_parallel_region(prev_tensor)
             attn = attn + prev_tensor.to(attn).mean() * 0
@@ -506,7 +512,7 @@ class MovingAverageGatedAttention(nn.Module):
         out = self.residual(h, residual, c=attn)
 
         if cache is not None:
-            cache = (cache_sca, cache_awk, cache_norm, hx)
+            cache = (cache_sca, cache_awk, cache_norm, hx, conv_state_v)
 
         return out, cache
 
