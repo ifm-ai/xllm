@@ -416,6 +416,7 @@ class Replica:
         self.sending = False
         self.sending_slot: Optional[int] = None  # the own slot being sent: no copy overwrites it meanwhile
         self.threads: List[threading.Thread] = []
+        self.agreed: Optional[List[float]] = None  # the copy flags all ranks agreed on before this step's optimizer step
         self.may_send = threading.Event()  # cleared while the training loop saves or evaluates: the send waits
         self.may_send.set()
         self.pending: Optional[Tuple[threading.Event, Dict[str, Any]]] = None  # the next optimizer step waits for it
@@ -463,12 +464,13 @@ class Replica:
         """Call after the optimizer and scheduler steps. Collective over all ranks."""
         busy = self.busy  # read once: the send thread clears it
         self.cost.step(timer(), self.in_flight, not busy)
+        agreed, self.agreed = self.agreed, None  # by wait_copy, for this step only
         try:
-            self._maybe_copy(step, training_state)
+            self._maybe_copy(step, training_state, agreed)
         finally:
             self.in_flight = self.busy or self.pending is not None
 
-    def _maybe_copy(self, step: int, training_state: Callable[[], Dict[str, Any]]):
+    def _maybe_copy(self, step: int, training_state: Callable[[], Dict[str, Any]], agreed: Optional[List[float]] = None):
         if self.setup is None:
             self._start_setup()
         if not self.gpu_peak.copies_allowed or self.k < 0:
@@ -483,19 +485,8 @@ class Replica:
                 return
             elif not self.auto and step % self.k != 0:
                 return
-        slot = 0 if self.own_newest is None else 1 - self.own_newest
-        if leased(slot_path(self.slot_dir, "own", self.rank, slot)) or slot == self.sending_slot:
-            # the agent is dumping the older copy (a dump can take longer than k steps): overwrite the newer one
-            # meanwhile, so the copies, and the step a memory restore reaches, do not stall for the whole dump
-            slot = 1 - slot
-        # both: a stale lease of a dead dumper, or one leased while the other is being sent
-        dumping = leased(slot_path(self.slot_dir, "own", self.rank, slot)) or slot == self.sending_slot
-        # every rank must take the same branch: the copy, and the auto k from the measured cost, are agreed here
-        cost, t = self.cost.cost(), self.cost.step_time()
-        blocked = torch.tensor([float(self.busy), float(not self.ready), float(dumping), -1.0 if cost is None else cost,
-                                -1.0 if t is None else t, float(self.sending)], device="cuda", dtype=torch.float64)
-        dist.all_reduce(blocked, op=dist.ReduceOp.MAX)
-        busy, unready, dumping, cost, t, sending = blocked.tolist()
+        busy, unready, dumping, cost, t, sending = agreed if agreed is not None else self._agree()
+        slot, unavailable = self._free_slot()
         if self.auto and self.k > 0 and cost >= 0 and t > 0:
             self._update_k(cost, t)
         if busy or unready or dumping:
@@ -507,7 +498,34 @@ class Replica:
         self.force_copy = False
         if self.auto and self.k == 0:
             self.probe = step  # this copy (also a forced one) gives the first cost
-        self._start_copy(step, training_state(), slot, send=self.peer_of is not None and not sending)
+        # a slot leased since the agreement: no own copy this time, but the neighbour exchange, agreed, still runs
+        self._start_copy(step, training_state(), None if unavailable else slot,
+                         send=self.peer_of is not None and not sending)
+
+    def _free_slot(self) -> Tuple[int, bool]:
+        """The own slot to copy into, and whether none is free (a dump reads them, a dead dumper left a lease, or one
+        is leased while the other is being sent)."""
+        slot = 0 if self.own_newest is None else 1 - self.own_newest
+        if leased(slot_path(self.slot_dir, "own", self.rank, slot)) or slot == self.sending_slot:
+            # the agent is dumping the older copy (a dump can take longer than k steps): overwrite the newer one
+            # meanwhile, so the copies, and the step a memory restore reaches, do not stall for the whole dump
+            slot = 1 - slot
+        return slot, leased(slot_path(self.slot_dir, "own", self.rank, slot)) or slot == self.sending_slot
+
+    def _agree(self) -> List[float]:
+        """
+        Every rank must take the same branch: the copy, the send, and the auto k from the measured cost, are agreed
+        here, with an all-reduce read on the host. wait_copy agrees right before the optimizer step, when the GPU has
+        nothing else queued (train.py reads the gradient norm just before). Agreeing after the optimizer step made
+        every host wait there for the slowest rank's optimizer step, and only then do its logging, instead of doing it
+        meanwhile (measured at 16 nodes, k 1: 0.3 s per step, 2.4 %).
+        """
+        unavailable = self._free_slot()[1]
+        cost, t = self.cost.cost(), self.cost.step_time()
+        flags = torch.tensor([float(self.busy), float(not self.ready), float(unavailable), -1.0 if cost is None else cost,
+                              -1.0 if t is None else t, float(self.sending)], device="cuda", dtype=torch.float64)
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+        return flags.tolist()
 
     def _set_auto_k(self) -> bool:
         """Auto k, after the first copy: once every rank knows its cost, k* = sqrt(2 C MTBF) / t. False while some
@@ -549,7 +567,8 @@ class Replica:
             copy["stall_s"] = start.elapsed_time(end) / 1e3
         return None if copy["stall_s"] is None else copy["host_s"] + copy["queue_wait_s"] + copy["stall_s"]
 
-    def _start_copy(self, step: int, training_state: Dict[str, Any], slot: int, send: bool = True):
+    def _start_copy(self, step: int, training_state: Dict[str, Any], slot: Optional[int], send: bool = True):
+        """slot None: no own copy (none is free); the thread only takes part in the neighbour exchange."""
         t0 = timer()
         if self.timings and self.rank == 0 and self._hold(self.timings[-1]) is not None:
             last = self.timings[-1]
@@ -559,15 +578,17 @@ class Replica:
         assert sum(nbytes(t) for t in params + buffers) == self.nbytes, "the training state changed size"
         meta = pickle.dumps({"step": step, "epoch": run_epoch(), "rank": self.rank, "nbytes": self.nbytes,
                              "training_state": training_state})
-        out = self.own[slot]
-        invalidate(slot_path(self.slot_dir, "own", self.rank, slot))
-        # the buffers now (they come last): some change during the next backward
-        copy_to_host(buffers, out, sum(nbytes(t) for t in params))
-        torch.cuda.current_stream().synchronize()
-        # parameters and optimizer state change only in the optimizer step: copy them while the next step runs
-        ready = torch.cuda.Event()
-        ready.record()
-        self.stream.wait_event(ready)
+        out = None if slot is None else self.own[slot]
+        if out is not None:
+            invalidate(slot_path(self.slot_dir, "own", self.rank, slot))
+            # the buffers now (they come last): some change during the next backward. Queued on the training stream,
+            # ahead of that backward, and not waited for here: waiting would also wait for the optimizer step on the
+            # GPU. The side stream waits for them below, so the copy's last event covers them.
+            copy_to_host(buffers, out, sum(nbytes(t) for t in params))
+            # parameters and optimizer state change only in the optimizer step: copy them while the next step runs
+            ready = torch.cuda.Event()
+            ready.record()
+            self.stream.wait_event(ready)
         record = {"step": step, "host_s": timer() - t0, "queue_wait_s": 0.0, "stall_s": None, "d2h_s": None,
                   "send_s": None, "done": None, "send": send}
         self.timings.append(record)
@@ -581,7 +602,7 @@ class Replica:
         self.pending = (queued, record)
         self.busy = True
         if send:
-            self.sending, self.sending_slot = True, slot
+            self.sending, self.sending_slot = True, slot  # slot None: nothing of this rank's is read meanwhile
         self.threads = [t for t in self.threads if t.is_alive()]
         self.thread = threading.Thread(target=self._copy, args=(slot, meta, params, out, queued, t0, record),
                                        daemon=True)
@@ -624,7 +645,13 @@ class Replica:
     def wait_copy(self):
         """Call right before the optimizer step: it must not change the tensors while they are being copied. The host
         only waits if the copy is not fully queued yet (it is slower than forward and backward); the stream then
-        waits on the GPU for the rest. Both waits are timed for the auto k."""
+        waits on the GPU for the rest. Both waits are timed for the auto k. Then the ranks agree on the copy after this
+        optimizer step (see _agree)."""
+        self._wait_copy()
+        if self.gpu_peak.copies_allowed and self.k >= 0:
+            self.agreed = self._agree()
+
+    def _wait_copy(self):
         if self.pending is None:
             return
         queued, record = self.pending
@@ -641,12 +668,13 @@ class Replica:
             record["stall_s"] = 0.0
         self.pending = None
 
-    def _copy(self, slot: int, meta: bytes, params: List[torch.Tensor], out: torch.Tensor, queued: threading.Event,
-              t0: float, record: Dict[str, Any]):
+    def _copy(self, slot: Optional[int], meta: bytes, params: List[torch.Tensor], out: Optional[torch.Tensor],
+              queued: threading.Event, t0: float, record: Dict[str, Any]):
         copied = None
         try:
             torch.cuda.set_device(self.device)
-            record["done"] = self._queue_d2h(params, out)
+            if out is not None:
+                record["done"] = self._queue_d2h(params, out)
             record["queue_s"] = timer() - t0
         except Exception as e:
             logger.error(f"ft: own copy of step {record['step']} could not be queued: {e!r}")
@@ -683,7 +711,7 @@ class Replica:
             self.sending_slot = None
             self.sending = False
 
-    def _exchange(self, slot: int, meta: Optional[bytes], rate: Optional[float] = None):
+    def _exchange(self, slot: Optional[int], meta: Optional[bytes], rate: Optional[float] = None):
         """The helper sends this rank's copy to peer_of (meta None: its device-to-host copy failed, send nothing), at
         `rate` bytes/s if given, and receives peer_src's into the peer slot it holds for that rank."""
         pslot = 0 if self.peer_newest is None else 1 - self.peer_newest

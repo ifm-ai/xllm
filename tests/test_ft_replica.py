@@ -128,7 +128,7 @@ def test_a_forced_copy_stays_pending_while_the_slot_is_busy(monkeypatch, tmp_pat
     replica.k, replica.force_copy, replica.busy, replica.ready, replica.own_newest = 10, True, True, True, 0
     replica.slot_dir, replica.rank, replica.setup = str(tmp_path), 0, object()
     replica.auto, replica.cost, replica.in_flight, replica.pending = False, rep.CopyCost(), False, None
-    replica.peer_of, replica.sending, replica.sending_slot = None, False, None
+    replica.peer_of, replica.sending, replica.sending_slot, replica.agreed = None, False, None, None
     started = []
     replica._start_copy = lambda step, state, slot, send=True: started.append((step, slot))
     monkeypatch.setattr(rep.torch, "tensor", lambda v, **kw: types.SimpleNamespace(tolist=lambda: v))
@@ -151,6 +151,35 @@ def test_a_forced_copy_stays_pending_while_the_slot_is_busy(monkeypatch, tmp_pat
     assert started[-1] == (6, 1)  # no dump: into the slot not written last, as usual
 
 
+def test_the_copy_is_agreed_before_the_optimizer_step_and_used_once(monkeypatch, tmp_path):
+    import types
+
+    import xllm.ft.replica as rep
+
+    replica = rep.Replica.__new__(rep.Replica)
+    replica.gpu_peak = types.SimpleNamespace(copies_allowed=True)
+    replica.k, replica.force_copy, replica.busy, replica.ready, replica.own_newest = 1, False, False, True, 0
+    replica.slot_dir, replica.rank, replica.setup = str(tmp_path), 0, object()
+    replica.auto, replica.cost, replica.in_flight, replica.pending, replica.agreed = False, rep.CopyCost(), False, None, None
+    replica.peer_of, replica.sending, replica.sending_slot = None, False, None
+    started, reduced = [], []
+    replica._start_copy = lambda step, state, slot, send=True: started.append((step, slot))
+    monkeypatch.setattr(rep.torch, "tensor", lambda v, **kw: types.SimpleNamespace(tolist=lambda: v))
+    monkeypatch.setattr(rep.dist, "all_reduce", lambda t, op=None, group=None: reduced.append(1))
+    replica.wait_copy()  # before the optimizer step: the one all-reduce of this step
+    replica.maybe_copy(1, dict)
+    assert reduced == [1] and started == [(1, 1)]
+    lease = [rep.lease_path(rep.slot_path(str(tmp_path), "own", 0, s)) for s in (0, 1)]
+    lease[0].parent.mkdir(parents=True)
+    replica.wait_copy()
+    for p in lease:  # a dump leases both slots after the agreement: the step copies nothing of its own
+        p.touch()
+    replica.maybe_copy(2, dict)
+    assert reduced == [1, 1] and started[-1] == (2, None)
+    replica.maybe_copy(3, dict)  # no agreement for this step: agreed here, and both slots are leased
+    assert reduced == [1, 1, 1] and started[-1] == (2, None)
+
+
 def test_copies_go_on_while_a_copy_is_sent_and_never_overwrite_it(monkeypatch, tmp_path):
     import types
 
@@ -161,7 +190,7 @@ def test_copies_go_on_while_a_copy_is_sent_and_never_overwrite_it(monkeypatch, t
     replica.k, replica.force_copy, replica.busy, replica.ready, replica.own_newest = 1, False, False, True, 0
     replica.slot_dir, replica.rank, replica.setup = str(tmp_path), 0, object()
     replica.auto, replica.cost, replica.in_flight, replica.pending = False, rep.CopyCost(), False, None
-    replica.peer_of, replica.sending, replica.sending_slot = 8, False, None
+    replica.peer_of, replica.sending, replica.sending_slot, replica.agreed = 8, False, None, None
     started = []
     replica._start_copy = lambda step, state, slot, send=True: started.append((step, slot, send))
     agreed = {"sending": 0.0}  # what the other ranks report, MAX-reduced
@@ -492,7 +521,7 @@ def bare_replica(tmp_path, model, optimizer):
     r.pending, r.busy, r.setup, r.thread, r.may_send = None, False, None, None, __import__("threading").Event()
     r.may_send.set()
     r.last_copy, r.send_fraction, r.k, r.auto, r.cost = None, 0.0, 5, False, CopyCost()
-    r.sender = None
+    r.sender, r.gpu_peak, r.agreed = None, __import__("types").SimpleNamespace(copies_allowed=False), None
     r.sending, r.sending_slot, r.threads = False, None, []
     return r
 
