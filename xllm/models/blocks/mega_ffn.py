@@ -92,8 +92,7 @@ class MegaBlock(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor],
-                              Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             raise NotImplementedError
@@ -106,6 +105,7 @@ class MegaBlock(nn.Module):
 
     def num_parameters(self):
         model_dim = self.mega.mdim
+        cema_ndim = self.mega.cema.ndim
         head_dim = self.mega.head_dim
         v_head_dim = self.mega.v_head_dim
         n_heads = self.mega.num_heads
@@ -114,8 +114,9 @@ class MegaBlock(nn.Module):
         attn_act_func = self.mega.attn_act_func
         ffn_hidden_dim = self.nffn.hidden_dim
         swiglu = self.nffn.swiglu
-        # GDA
+        # MEGA
         mega_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
+        cema_params = model_dim * cema_ndim * 4 + model_dim
         # AWM forget gate
         if self.mega.forget_gate:
             mega_params += (model_dim + 2) * n_kv_heads * head_dim
@@ -135,7 +136,7 @@ class MegaBlock(nn.Module):
         ffn_params = model_dim * ffn_hidden_dim * (3 if swiglu else 2)
         ffn_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, ffn_hidden_dim)
 
-        activated_params = mega_params + norm_params + ffn_params
+        activated_params = mega_params + cema_params + norm_params + ffn_params
         total_params = activated_params
         return total_params, activated_params
 

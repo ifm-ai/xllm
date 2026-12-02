@@ -105,6 +105,7 @@ class MovingAverageGatedAttention(nn.Module):
 
         # Divide the weight matrix along the last dimension.
         model_parallel_world_size = get_model_parallel_world_size()
+        self.local_mdim = divide_and_check_no_remainder(mdim, model_parallel_world_size)
         self.local_heads = divide_and_check_no_remainder(n_heads, model_parallel_world_size)
         self.local_kv_heads = divide_and_check_no_remainder(self.num_kv_heads, model_parallel_world_size)
 
@@ -299,10 +300,10 @@ class MovingAverageGatedAttention(nn.Module):
         ndim = self.cema.ndim
         dim = self.local_mdim
         csize = self.chunk_size
-        cdim = self.local_heads * (self.head_dim * 3 + self.v_head_dim)
-        adim = self.local_heads * (self.head_dim * self.v_head_dim + self.head_dim)
+        sdim = self.local_kv_heads * (self.head_dim * 3 + self.v_head_dim)
+        adim = self.local_kv_heads * (self.head_dim * self.v_head_dim + self.head_dim + (self.head_dim if self.awm_forget_gate else 0))
         prev_tensor = torch.empty(
-            (bsz, n_groups * 2 + dim * ndim * 2 + csize * cdim + adim),
+            (bsz, n_groups * 2 + dim * ndim * 2 + csize * sdim + adim),
             dtype=torch.float32, device=x.device, requires_grad=self.training
         )
         prev_tensor = recv_from_prev_context_parallel_region(prev_tensor)
@@ -334,23 +335,25 @@ class MovingAverageGatedAttention(nn.Module):
         dim = self.local_mdim
         csize = self.chunk_size
         n_heads = self.local_heads
-        zdim = self.head_dim
+        n_kv_heads = self.local_kv_heads
+        kdim = self.head_dim
         vdim = self.v_head_dim
-        zsize = csize * n_heads * zdim
-        vsize = csize * n_heads * vdim
-        agsize = n_heads * zdim if self.awm_forget_gate else 0
-        msize = n_heads * zdim * vdim
-        lntsize = n_heads * zdim
+        ksize = csize * n_kv_heads * kdim
+        vsize = csize * n_kv_heads * vdim
+        agsize = n_kv_heads * kdim if self.awm_forget_gate else 0
+        msize = n_kv_heads * kdim * vdim
+        lntsize = n_kv_heads * kdim
         prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, mem, lnt = torch.split(
-            prev_tensor, [n_groups, n_groups, 2 * dim * ndim, zsize, zsize, zsize, vsize, agsize, msize, lntsize], dim=-1
+            prev_tensor, [n_groups, n_groups, 2 * dim * ndim, ksize, ksize, ksize, vsize, agsize, msize, lntsize], dim=-1
         )
         hx = _r2c(hx.view(bsz, dim, ndim, 2))
-        prev_sk = prev_sk.view(bsz, csize, n_heads, zdim).to(x)
-        prev_aqk = prev_aqk.view(bsz, n_heads, csize, zdim).to(x)
-        prev_akk = prev_akk.view(bsz, n_heads, csize, zdim).to(x)
-        prev_v = prev_v.view(bsz, csize, n_heads, vdim).to(x)
-        mem = mem.view(bsz, n_heads, zdim, vdim).to(x)
-        lnt = lnt.view(bsz, n_heads, zdim)
+        prev_sk = prev_sk.view(bsz, csize, n_kv_heads, kdim).to(x)
+        prev_aqk = prev_aqk.view(bsz, n_kv_heads, csize, kdim).to(x)
+        prev_akk = prev_akk.view(bsz, n_kv_heads, csize, kdim).to(x)
+        prev_v = prev_v.view(bsz, csize, n_kv_heads, vdim).to(x)
+        prev_ag = prev_ag.view(bsz, n_kv_heads, kdim) if self.awm_forget_gate else None
+        mem = mem.view(bsz, n_kv_heads, kdim, vdim).to(x)
+        lnt = lnt.view(bsz, n_kv_heads, kdim)
         return prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, mem, lnt
 
     def forward(
@@ -364,8 +367,7 @@ class MovingAverageGatedAttention(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor],
-                              Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
     ) -> Tuple[Tensor, Optional[Any]]:
         bsz, seq_len, _ = x.size()
         residual = x
