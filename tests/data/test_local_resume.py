@@ -234,3 +234,63 @@ def test_only_first_refill_total_time_is_logged():
     }
     assert records[0]["event"] == "first_refill"
     assert records[0]["total_seconds"] >= 0
+
+
+def test_a_restore_reuses_cached_refills_and_gives_the_same_batches(tmp_path):
+    from xllm.data.buffer_assembler.refill_cache import RefillCache
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    with open(data_dir / "data.chunk0.jsonl", "w", encoding="utf-8") as handle:
+        for i in range(64):
+            handle.write(json.dumps({"text": "abcdefghij"[: 3 + i % 7] * (1 + i % 3)}) + "\n")
+    cache = tmp_path / "cache"
+
+    def build():
+        loader = _build_loader(str(data_dir))
+        loader.assembler.refill_cache = RefillCache(cache, keep=100)  # buffers of 2 sequences: one refill per batch
+        packs = []
+        pack = loader.assembler.packer.pack
+        loader.assembler.packer.pack = lambda: packs.append(1) or pack()  # counts the refills computed
+        return loader, packs
+
+    loader, computed = build()
+    restored = plain = None
+    try:
+        for _ in range(5):
+            next(loader)
+        state = copy.deepcopy(loader.get_state())
+        expected = [next(loader) for _ in range(8)]
+        assert computed and len(list(cache.glob("refill_*.pkl"))) == len(computed)
+
+        restored, recomputed = build()
+        restored.set_state(state)
+        actual = [next(restored) for _ in range(8)]
+        for expected_batch, actual_batch in zip(expected, actual):
+            _assert_batch_equal(expected_batch, actual_batch)
+        assert not recomputed  # every refill on the way was taken from the cache
+
+        plain = _build_loader(str(data_dir))  # without the cache: the same batches
+        plain.set_state(state)
+        for expected_batch in expected:
+            _assert_batch_equal(expected_batch, next(plain))
+    finally:
+        for x in (loader, restored, plain):
+            if x is not None:
+                x.close()
+
+
+def test_the_refill_cache_keeps_the_newest_and_treats_a_torn_file_as_a_miss(tmp_path):
+    from xllm.data.buffer_assembler.refill_cache import RefillCache
+
+    cache = RefillCache(tmp_path, keep=2)
+    shared = [1, 2]
+    a, b = {"x": [shared, shared]}, {"x": [[1, 2], [1, 2]]}  # equal values, one with a shared object
+    assert cache.key(a) == cache.key(b) != cache.key({"x": [[1, 2], [1, 3]]})
+    keys = [cache.key({"n": i}) for i in range(3)]
+    for i, k in enumerate(keys):
+        cache.save(k, {"n": i})
+        os.utime(cache._path(k), (i, i))  # distinct ages
+    assert cache.load(keys[0]) is None and cache.load(keys[2]) == {"n": 2}
+    cache._path(keys[2]).write_bytes(b"torn")
+    assert cache.load(keys[2]) is None

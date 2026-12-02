@@ -299,6 +299,8 @@ def main(cfg: TrainerConf):
     optimizer, scheduler = build_optimizer(model, cfg.optim, cfg.steps, cfg.dtype)
 
     ft = FtTrainer(cfg, model, optimizer) if cfg.ft.enabled else None  # in-memory copies, sizing gate, progress
+    if ft is not None:
+        ft.cache_data_refills(data_iterator, cfg.data_parallel_rank)
 
     # setup loggers
     enable_loggers = cfg.slurm.is_master and not cfg.disable_logging

@@ -1,5 +1,6 @@
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -11,6 +12,8 @@ import numpy as np
 from xllm.data.dataset_streamer.dataset_streamer import DatasetStreamer
 from xllm.data.buffer_assembler.packer.packer import Packer
 from xllm.data.data_types import Instance, PackedSeq
+
+logger = logging.getLogger()
 
 
 class BufferAssembler:
@@ -87,6 +90,7 @@ class BufferAssembler:
         self._close_event = threading.Event()
         self._rng = np.random.RandomState((self.world_rank, self.world_size))
         self._state_lock = threading.Lock()
+        self.refill_cache = None  # a RefillCache (set under ft): refills reused across process restarts
 
         # Snapshots captured before each prefill cycle.
         self._active_start_state: Dict[str, Any] = {}
@@ -206,6 +210,17 @@ class BufferAssembler:
             self._rng.set_state(rng_state)
         self._inactive_rng_state = self._rng.get_state()
 
+        key = None
+        if self.refill_cache is not None:
+            key = self.refill_cache.key(self._refill_state())
+            done = self.refill_cache.load(key)
+            if done is not None:
+                self._apply_refill_state(done["after"])
+                self._buffers[1 - self._active] = done["seqs"]
+                self._idxs[1 - self._active] = 0
+                logger.info(f"Data refill of {len(done['seqs'])} sequences reused from {self.refill_cache.root}")
+                return
+
         source_targets: List[Tuple[str, float, float, float]] = []
         prefill_items: List[Tuple[str, Instance]] = []
 
@@ -241,11 +256,26 @@ class BufferAssembler:
 
         self._buffers[inactive] = seqs
         self._idxs[inactive] = 0
+        if key is not None:
+            self.refill_cache.save(key, {"seqs": seqs, "after": self._refill_state()})
 
         if measure_first_refill:
             assert refill_start is not None
             self._first_refill_timed = True
             self._write_first_refill_timing(time.perf_counter() - refill_start)
+
+    def _refill_state(self) -> Dict[str, Any]:
+        """Everything a refill reads (taken before it) and leaves behind (taken after it)."""
+        return {"streamers": {ds: st.get_state() for ds, st in self.streamers.items()},
+                "packer": self.packer.get_state(), "credits": dict(self._token_credits), "rng": self._rng.get_state()}
+
+    def _apply_refill_state(self, state: Dict[str, Any]) -> None:
+        for ds, st_state in state["streamers"].items():
+            self.streamers[ds].set_state(st_state)
+            self.streamer_iters[ds] = self.streamers[ds].iter_raw()
+        self.packer.set_state(state["packer"])
+        self._token_credits = dict(state["credits"])
+        self._rng.set_state(state["rng"])
 
     def _do_refill(self) -> None:
         """Background wrapper: catches exceptions for the prefetch thread."""
