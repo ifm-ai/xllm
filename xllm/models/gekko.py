@@ -24,6 +24,7 @@ from xllm.models.xllm import XLLModel
 from xllm.models.blocks import (
     GekkoBlock,
     GekkoMoEBlock,
+    GekkoMoVABlock,
     GekkoOutputLayer,
 )
 from xllm.utils import get_init_fn
@@ -34,9 +35,7 @@ def get_gekko_block_cls(layer_id: int, num_dense_layers: int, num_values: int):
     """Gekko block for a layer: dense for the first num_dense_layers layers, MoE (or MoVA) after them."""
     if layer_id < num_dense_layers:
         return GekkoBlock
-    if num_values > 0:
-        raise NotImplementedError("MoVA is not supported in Gekko layers yet.")
-    return GekkoMoEBlock
+    return GekkoMoVABlock if num_values > 0 else GekkoMoEBlock
 
 
 class Gekko(XLLModel):

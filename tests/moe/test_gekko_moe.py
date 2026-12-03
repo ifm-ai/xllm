@@ -68,15 +68,6 @@ def test_hybrid_dense_layers_cover_both_kinds():
     assert [type(layer) for layer in model.layers] == [GekkoBlock, TransformerBlock, GekkoMoEBlock, TransformerMoEBlock]
 
 
-@pytest.mark.parametrize("arch", ["gekko", "hybrid"])
-def test_mova_in_gekko_layers_is_not_there_yet(arch):
-    extra = dict(full_attn_layer_list="1") if arch == "hybrid" else {}
-    cfg = conf(**MOE, arch=arch, num_values=4, num_activated_values=2, **extra)
-    model_cls = Gekko if arch == "gekko" else HybridGekko
-    with pytest.raises(NotImplementedError, match="MoVA"):
-        model_cls(cfg, TOKENIZER)
-
-
 def test_fused_block_is_rejected_for_gekko_moe_in_training():
     block = GekkoMoEBlock(conf(**MOE, fused_block=True), layer_id=1).train()
     x = torch.randn(2, 8, GEKKO["model_dim"])

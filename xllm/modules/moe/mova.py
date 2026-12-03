@@ -443,5 +443,7 @@ class MOVAttention(nn.Module):
 
 
 def mova_layer_ids(model: nn.Module) -> list[int]:
-    """Decoder layers that hold MoVA attention, read from the built (possibly FSDP-wrapped) model."""
-    return sorted(module.layer_id for module in model.modules() if isinstance(module, MOVAttention))
+    """Decoder layers that hold MoVA attention (Transformer or Gekko), read from the built (possibly FSDP-wrapped) model."""
+    from .gekko_mova import MOVGatedDeltaAttention
+    mova_cls = (MOVAttention, MOVGatedDeltaAttention)
+    return sorted(module.layer_id for module in model.modules() if isinstance(module, mova_cls))

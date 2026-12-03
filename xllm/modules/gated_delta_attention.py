@@ -387,6 +387,35 @@ class GatedDeltaAttention(nn.Module):
                               Tuple[Tensor, Tensor, Tensor],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Optional[Any]]:
+        out, _, cache = self._forward(
+            x, freqs_cis, bos_mask, segment_idx, prev_segment_count, stability_control, deterministic, cache
+        )
+        return out, cache
+
+    def _project_value(
+        self, x: Tensor, mx: Tensor, load_balancing_type: Optional[str]
+    ) -> Tuple[Tensor, Optional[Tensor]]:
+        """Value projection before the causal conv, from the timenorm output: x is B x L x D/TP, mx is gathered.
+
+        Returns B x L x V/TP and an auxiliary loss (None here; MoVA routes the value projection).
+        """
+        return self.wv(mx), None
+
+    def _forward(
+        self,
+        x: Tensor,
+        freqs_cis: Optional[Tensor],
+        bos_mask: Optional[Tensor] = None,
+        segment_idx: Optional[Tensor] = None,
+        prev_segment_count: Optional[Tensor] = None,
+        stability_control: int = 0,
+        deterministic: bool = True,
+        cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
+                              Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
+                              Tuple[Tensor, Tensor, Tensor],
+                              Tuple[Tensor, Tensor, Tensor]]] = None,
+        load_balancing_type: Optional[str] = None,
+    ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         bsz, seq_len, _ = x.size()
         residual = x
 
@@ -442,8 +471,9 @@ class GatedDeltaAttention(nn.Module):
             self.wk(mx), conv_state_k, bos_mask_curr, output_final_state, deterministic
         )
         # B x L x V/TP
+        xv, aux_loss = self._project_value(x, mx, load_balancing_type)
         v, conv_state_v = self.v_conv(
-            self.wv(mx), conv_state_v, bos_mask_curr, output_final_state, deterministic
+            xv, conv_state_v, bos_mask_curr, output_final_state, deterministic
         )
 
         # qk-norm
@@ -535,7 +565,7 @@ class GatedDeltaAttention(nn.Module):
         if cache is not None:
             cache = (cache_sca, cache_awk, cache_norm, cache_conv)
 
-        return out, cache
+        return out, aux_loss, cache
 
     def extra_repr(self) -> str:
         return 'dim={}, heads={} ({}), head_dim={} ({}), v_head_dim={}, chunk={}, backends=({}, {}, {}), gate={}, init={} ({})'.format(
