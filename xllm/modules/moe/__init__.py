@@ -3,4 +3,4 @@ from .expert import Expert
 from .router import TopKRouter
 from .moe import NormalizedMoE
 from .mova import MOVAttention
-from .gekko_mova import MOVGatedDeltaAttention
+from .mova_gda import MOVGatedDeltaAttention
