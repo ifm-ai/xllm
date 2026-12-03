@@ -125,8 +125,7 @@ class MegaBlock(nn.Module):
         # out proj
         mega_params += model_dim * n_heads * v_head_dim
         # bias term
-        if apply_bias_term:
-            mega_params += (n_kv_heads + n_heads) * v_head_dim
+        mega_params += (n_kv_heads + n_heads) * v_head_dim if apply_bias_term else n_kv_heads * v_head_dim
         # residual
         mega_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, n_heads * v_head_dim)
         # conv params

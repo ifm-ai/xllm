@@ -205,18 +205,6 @@ class MovingAverageGatedAttention(nn.Module):
             init_method=init_fn
         )
 
-        # attention gate projection
-        rdim = {"softmax": hdim, "softdelta": hdim + self.num_heads}[attn_act_func]
-        self.wr = ColumnParallelLinear(
-            mdim,
-            rdim,
-            bias=apply_bias_term,
-            input_is_parallel=False,
-            disable_input_reduce=True,
-            gather_output=False,
-            init_method=init_fn
-        )
-
         if self.attn_act_func == "softmax":
             sca_cls = SlidingChunkSoftmaxAttention
         elif self.attn_act_func == "softdelta":
