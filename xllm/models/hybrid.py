@@ -25,10 +25,10 @@ from xllm.models.blocks import (
     TransformerBlock,
     TransformerMoEBlock,
     TransformerMoVABlock,
-    GekkoBlock,
     GekkoOutputLayer
 )
 from xllm.models.transformer import Transformer
+from xllm.models.gekko import get_gekko_block_cls
 from xllm.utils import get_init_fn
 from xllm.optim.roles import register_role
 
@@ -78,7 +78,7 @@ class HybridGekko(XLLModel):
             block_cls = TransformerBlock if layer_id < self.num_dense_layers else \
                 (TransformerMoVABlock if self.num_values > 0 else TransformerMoEBlock)
         else:
-            block_cls = GekkoBlock
+            block_cls = get_gekko_block_cls(layer_id, self.num_dense_layers, self.num_values)
         return block_cls
 
     def forward(
