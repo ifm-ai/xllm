@@ -152,9 +152,10 @@ class GekkoMoVABlock(nn.Module):
         total_params = activated_params
         # MoVA
         value_params = model_dim * n_kv_heads * v_head_dim
+        value_bias_params = n_kv_heads * v_head_dim  # the dense wv bias, which MoVA does not have
         value_router_params = model_dim * self.gda.n_values
-        activated_params += value_params * (self.gda.topk - 1) + value_router_params
-        total_params += value_params * (self.gda.n_values - 1) + value_router_params
+        activated_params += value_params * (self.gda.topk - 1) + value_router_params - value_bias_params
+        total_params += value_params * (self.gda.n_values - 1) + value_router_params - value_bias_params
         # MoE
         shared_expert_params = model_dim * expert_inter_dim * n_shared_experts * 3
         routed_expert_params = model_dim * expert_inter_dim * n_experts * 3

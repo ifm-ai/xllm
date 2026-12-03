@@ -71,8 +71,10 @@ def test_gekko_mova_counts_every_parameter(overrides):
 def test_dense_value_projection_is_gone():
     gda = GekkoMoVABlock(conf(**MOVA), layer_id=1).gda
     names = {name for name, _ in gda.named_parameters()}
-    assert "wv.bias" not in names and {"wv.weight", "v_bias", "router.weight"} <= names
+    assert "wv.bias" not in names and "v_bias" not in names and {"wv.weight", "router.weight"} <= names
     assert gda.wv.weight.shape == (MOVA["num_values"] * gda.num_kv_heads * gda.v_head_dim, gda.mdim)
+    # silu once, per value projection: the MoVA value conv drops the silu the dense one has
+    assert gda.v_conv.activation is None and GekkoBlock(conf(), layer_id=1).gda.v_conv.activation == "silu"
 
 
 # The routed value projection against plain torch
@@ -83,8 +85,6 @@ def test_dense_value_projection_is_gone():
 def test_routed_value_is_the_score_weighted_sum_of_the_chosen_projections(overrides):
     torch.manual_seed(0)
     gda = GekkoMoVABlock(conf(**(MOVA | overrides)), layer_id=1).gda
-    with torch.no_grad():
-        gda.v_bias.normal_()
     x = torch.randn(2, 8, GEKKO["model_dim"], requires_grad=True)
     x_ = x.detach().clone().requires_grad_()
 
@@ -95,14 +95,14 @@ def test_routed_value_is_the_score_weighted_sum_of_the_chosen_projections(overri
     scores, indices, _, _ = gda.router(x_, None)
     w = gda.wv.weight.view(gda.n_values, gda.num_kv_heads * gda.v_head_dim, gda.mdim)
     chosen = F.silu(torch.einsum("bld,blkvd->blkv", x_, w[indices]))
-    expected = (scores.unsqueeze(-1).to(chosen) * chosen).sum(dim=2) + gda.v_bias
+    expected = (scores.unsqueeze(-1).to(chosen) * chosen).sum(dim=2)
     torch.testing.assert_close(out, expected)
 
-    params = [gda.wv.weight, gda.v_bias, gda.router.weight]
+    params = [gda.wv.weight, gda.router.weight]
     grad = torch.randn_like(out)
     got = torch.autograd.grad(out, [x] + params, grad)
     want = torch.autograd.grad(expected, [x_] + params, grad)
-    for name, g, w_ in zip(["x", "wv", "v_bias", "router"], got, want):
+    for name, g, w_ in zip(["x", "wv", "router"], got, want):
         torch.testing.assert_close(g, w_, msg=name)
 
 

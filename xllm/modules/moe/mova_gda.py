@@ -2,14 +2,12 @@ from typing import Optional, Tuple, Any
 import torch
 from torch import Tensor
 import torch.nn.functional as F
-from torch.nn.parameter import Parameter
 
 from xllm.health_metrics import get_active_health_collector
 from xllm.utils import get_init_fn
 from xllm.modules.model_parallel import GroupRowParallelLinear
 from xllm.modules.gated_delta_attention import GatedDeltaAttention
 from xllm.optim.muon_spec import register_muon
-from xllm.optim.roles import register_role
 from .router import TopKRouter
 from .permute.permute_ops import fused_permute_y
 
@@ -18,8 +16,8 @@ class MOVGatedDeltaAttention(GatedDeltaAttention):
     """
     Mixture-of-value Gated Delta Attention: GatedDeltaAttention whose value projection is routed, as in
     MOVAttention. A router picks top-k of num_values value projections per token; the value fed to the
-    causal conv (and from there to SCA and AWM) is the score-weighted sum of silu(W_v_i x), plus a bias
-    shared by all value projections (the dense GDA's wv bias). Everything else is GatedDeltaAttention.
+    causal conv (and from there to SCA and AWM) is the score-weighted sum of silu(W_v_i x). Everything
+    else is GatedDeltaAttention.
     """
     def __init__(
         self,
@@ -44,6 +42,8 @@ class MOVGatedDeltaAttention(GatedDeltaAttention):
         init_fn = get_init_fn(self.init_mode, dim=mdim, std=self.init_std)
         # the routed value projections replace the dense wv (and its Muon spec, which lives on that module)
         del self.wv
+        # silu is applied per value projection (as in MOVAttention), not again after the value conv
+        self.v_conv.activation = None
         self.router = TopKRouter(
             mdim,
             self.n_values,
@@ -63,14 +63,10 @@ class MOVGatedDeltaAttention(GatedDeltaAttention):
             parallel_output=True,
             init_method=init_fn
         )
-        # B x L x V/TP, like the dense wv's bias (zero init)
-        self.v_bias = Parameter(torch.zeros(self.local_kv_heads * self.v_head_dim))
 
         # Muon: one Newton-Schulz block per value projection and kv head, as in MOVAttention; router stays with AdamW
         register_muon(self.wv, layout="(n h d) m", fan_out="d", fan_in="m",
                       h=self.num_kv_heads, d=self.v_head_dim, tp_dim=1)
-        # roles (xllm/optim/roles.py): the value bias is the dense wv's bias, a hidden vector as in GatedDeltaAttention
-        register_role(self, "v_bias", "hidden_vector")
 
     def _project_value(
         self, x: Tensor, mx: Tensor, load_balancing_type: Optional[str]
@@ -94,7 +90,6 @@ class MOVGatedDeltaAttention(GatedDeltaAttention):
         xv = F.silu(self.wv(permuted_x, group_sizes))
         # B x L x V/TP: score-weighted sum over each token's top-k value projections
         xv = fused_permute_y(sorted_indices, xv, routing_scores, bsz, slen, self.topk, self.permutation_backend)
-        xv = xv + self.v_bias.to(xv)
         return xv, aux_loss
 
     def forward(
