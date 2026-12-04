@@ -1,6 +1,7 @@
 from torch import Tensor
 from torch import nn
 
+from xllm.modules.model_parallel import scatter_to_model_parallel_region
 from xllm.modules.rms_norm import GroupRMSNorm
 
 
@@ -24,4 +25,7 @@ class PeriResidual(nn.Module):
     def forward(
         self, h, residual, *args, **kwargs
     ) -> Tensor:
-        return self.norm(h) + residual
+        h = self.norm(h)
+        if self.norm.gather_input:
+            h = scatter_to_model_parallel_region(h)
+        return h + residual

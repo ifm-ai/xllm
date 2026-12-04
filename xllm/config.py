@@ -191,8 +191,8 @@ class ModelConf(Config):
     layernorm_eps: float = 1e-5
     rmsnorm_eps: float = 1e-6
     apply_rmsnorm: bool = False  # True = RMSNorm, False = LayerNorm
-    residual_func: str = "base"  # Residual connection type: base/add means standard addition, ortho for orthogonal residuals.
-    residual_heads: Optional[int] = None  # Num of feature groups for orthogonal residuals. Required when using residual_func='ortho'.
+    residual_func: str = "base"  # Residual connection type: base/add means standard addition, ortho for orthogonal residuals, peri for Peri-LN residuals.
+    residual_heads: Optional[int] = None  # Num of feature groups for orthogonal/peri residuals. Required when using residual_func='ortho'; defaults to 1 for 'peri'.
     # Rope base
     rope_base: float = 100000  # RoPE frequency base
     rope_head_dim: Optional[int] = None  # RoPE dimensions per Q/K head. None means full head_dim, 0 disables RoPE.
@@ -249,7 +249,9 @@ class ModelConf(Config):
 
         assert self.attn_act_func in ['softmax', 'softdelta']
         assert self.attn_gate_func in ['silu', 'softplus']
-        assert self.residual_func in ['base', 'add', 'ortho']
+        assert self.residual_func in ['base', 'add', 'ortho', 'peri']
+        if self.fused_block and self.residual_func == 'peri':
+            raise ValueError("residual_func='peri' is not supported with fused_block=True")
 
         if self.num_values > 0:
             assert 0 < self.num_activated_values <= self.num_values

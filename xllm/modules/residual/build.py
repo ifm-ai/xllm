@@ -5,6 +5,7 @@ from torch import nn
 from .base import BaseResidual
 from .delta import DeltaResidual
 from .ortho import OrthoResidual
+from .peri import PeriResidual
 
 
 def build_residual(
@@ -21,6 +22,9 @@ def build_residual(
     elif residual_func == 'ortho':
         assert num_heads is not None
         return OrthoResidual(rc_id, model_dim, num_heads, eps)
+    elif residual_func == 'peri':
+        num_groups = 1 if num_heads is None else num_heads
+        return PeriResidual(rc_id, model_dim, num_groups, eps)
     else:
         raise ValueError(f"Unknown residual function: {residual_func}")
 
