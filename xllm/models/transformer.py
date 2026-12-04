@@ -91,6 +91,9 @@ class TransformerBlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            qkv_bias=cfg.qkv_bias,
+            attn_sink=cfg.attn_sink,
+            num_attn_sink_tokens=cfg.num_attn_sink_tokens,
         )
 
         self.nffn = NormalizedFeedForwardNetwork(
@@ -229,6 +232,9 @@ class TransformerMoEBlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            qkv_bias=cfg.qkv_bias,
+            attn_sink=cfg.attn_sink,
+            num_attn_sink_tokens=cfg.num_attn_sink_tokens,
         )
 
         self.moe = NormalizedMoE(
@@ -633,6 +639,9 @@ class Transformer(XLLModel):
         else:
             self.rope = None
         self.qknorm = cfg.qknorm
+        self.qkv_bias = cfg.qkv_bias
+        self.attn_sink = cfg.attn_sink
+        self.num_attn_sink_tokens = cfg.num_attn_sink_tokens
         self.apply_attn_gate = cfg.apply_attn_gate
 
         self.layers = nn.ModuleList()
@@ -786,6 +795,13 @@ class Transformer(XLLModel):
             attn_params_per_block += self.model_dim * self.num_heads * (self.head_dim + 1)
         if self.apply_attn_gate:
             attn_params_per_block += self.model_dim * self.num_heads * self.head_dim
+        if getattr(self, 'qkv_bias', False):
+            nq = 2 if self.attn_act_func == 'softdelta' else 1
+            attn_params_per_block += (self.num_heads * nq + 2 * self.num_kv_heads) * self.head_dim
+        if getattr(self, 'attn_sink', False):
+            attn_params_per_block += self.num_heads
+        if getattr(self, 'num_attn_sink_tokens', 0) > 0:
+            attn_params_per_block += 2 * self.num_heads * self.num_attn_sink_tokens * self.head_dim
         attn_params_per_block += num_params_in_residual(self.residual_func, self.model_dim, self.residual_heads, self.num_heads * self.head_dim)
         # Norm
         norm_params_per_block = self.model_dim * (2 if self.apply_rmsnorm else 4)

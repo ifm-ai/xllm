@@ -13,7 +13,9 @@ from xllm.modules.context_parallel import (
 )
 from xllm.modules.fused_ops import (
     flash_attention,
+    flash_sink_attention,
     xattn_causal_flash_attn,
+    xattn_causal_flash_sink_attn,
     swift_efficient_attention,
     memory_efficient_dropout,
 )
@@ -51,6 +53,8 @@ class CausalSoftmaxAttention(nn.Module):
         scale: Optional[float],
         dropout: float,
         backend: Optional[str],
+        attn_sink: bool = False,
+        num_attn_sink_tokens: int = 0,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -61,9 +65,34 @@ class CausalSoftmaxAttention(nn.Module):
         self.dropout = dropout
         self.backend = backend
         self.scale = 1.0 / math.sqrt(self.head_dim) if scale is None else scale
+        self.attn_sink = attn_sink
+        self.num_attn_sink_tokens = num_attn_sink_tokens
 
         if backend == 'xattn':
             assert dropout == 0, f"xattn does not support attention dropout: {dropout}"
+
+        assert not (attn_sink and num_attn_sink_tokens > 0), (
+            "attn_sink and num_attn_sink_tokens > 0 are mutually exclusive"
+        )
+        if (attn_sink or num_attn_sink_tokens > 0) and backend not in (None, 'flash', 'xattn'):
+            raise ValueError(
+                f"Attention sinks require causal_attn_backend in (None, 'flash', 'xattn'), got {backend!r}"
+            )
+
+        if attn_sink:
+            self.sink_logit = nn.Parameter(torch.zeros(self.n_heads))
+            self.register_parameter("sink_k", None)
+            self.register_parameter("sink_v", None)
+        elif num_attn_sink_tokens > 0:
+            self.register_parameter("sink_logit", None)
+            # Stored as 2D (n_heads * num_sink_tokens, head_dim) for FSDP2 & Dion Muon compatibility.
+            self.sink_k = nn.Parameter(torch.empty(self.n_heads * num_attn_sink_tokens, self.head_dim))
+            nn.init.normal_(self.sink_k, mean=0.0, std=1.0 / math.sqrt(self.head_dim))
+            self.sink_v = nn.Parameter(torch.zeros(self.n_heads * num_attn_sink_tokens, self.head_dim))
+        else:
+            self.register_parameter("sink_logit", None)
+            self.register_parameter("sink_k", None)
+            self.register_parameter("sink_v", None)
 
     def forward(
         self,
@@ -112,6 +141,16 @@ class CausalSoftmaxAttention(nn.Module):
             cache_len = end - slen
             new_cache = None
 
+        use_sink = self.sink_logit is not None or self.sink_k is not None
+        sink_k = (
+            self.sink_k.view(self.n_heads, self.num_attn_sink_tokens, self.head_dim)
+            if self.sink_k is not None else None
+        )
+        sink_v = (
+            self.sink_v.view(self.n_heads, self.num_attn_sink_tokens, self.head_dim)
+            if self.sink_v is not None else None
+        )
+
         if self.backend is None:
             n_rep = self.n_heads // self.n_kv_heads
             xk = repeat_kv(xk, n_rep)
@@ -128,10 +167,27 @@ class CausalSoftmaxAttention(nn.Module):
             # B x H x L x L
             scores = torch.matmul(xq, xk) * self.scale
             scores = scores + attn_mask.unsqueeze(1)
-            scores = F.softmax(scores, dim=-1, dtype=torch.float32).to(xq)
-            scores = memory_efficient_dropout(scores, self.dropout, self.training)
-            # B x H x L x D -> B x L x H x D
-            output = rearrange(torch.matmul(scores, xv), 'b h l d -> b l h d')
+            if self.sink_logit is not None:
+                sink_col = self.sink_logit.view(1, self.n_heads, 1, 1).expand(bs, self.n_heads, slen, 1).to(scores)
+                scores = torch.cat([scores, sink_col], dim=-1)
+                scores = F.softmax(scores, dim=-1, dtype=torch.float32).to(xq)[..., :-1]
+                scores = memory_efficient_dropout(scores, self.dropout, self.training)
+                output = rearrange(torch.matmul(scores, xv), 'b h l d -> b l h d')
+            elif sink_k is not None:
+                sink_scores = torch.einsum('bhld,hmd->bhlm', xq, sink_k.to(xq)) * self.scale
+                scores = torch.cat([scores, sink_scores], dim=-1)
+                probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(xq)
+                real_probs = probs[..., :-self.num_attn_sink_tokens]
+                sink_probs = probs[..., -self.num_attn_sink_tokens:]
+                real_probs = memory_efficient_dropout(real_probs, self.dropout, self.training)
+                out_real = torch.matmul(real_probs, xv)
+                out_sink = torch.einsum('bhlm,hmd->bhld', sink_probs, sink_v.to(xv))
+                output = rearrange(out_real + out_sink, 'b h l d -> b l h d')
+            else:
+                scores = F.softmax(scores, dim=-1, dtype=torch.float32).to(xq)
+                scores = memory_efficient_dropout(scores, self.dropout, self.training)
+                # B x H x L x D -> B x L x H x D
+                output = rearrange(torch.matmul(scores, xv), 'b h l d -> b l h d')
         elif self.backend == 'swift':
             n_rep = self.n_heads // self.n_kv_heads
             xk = repeat_kv(xk, n_rep)
@@ -159,9 +215,15 @@ class CausalSoftmaxAttention(nn.Module):
             else:
                 segidx = None
 
-            output = xattn_causal_flash_attn(
-                xq, xk, xv, self.scale, bos_mask, segidx, stability_control, deterministic
-            )
+            if use_sink:
+                output = xattn_causal_flash_sink_attn(
+                    xq, xk, xv, self.sink_logit, sink_k, sink_v,
+                    self.scale, bos_mask, segidx, stability_control, deterministic
+                )
+            else:
+                output = xattn_causal_flash_attn(
+                    xq, xk, xv, self.scale, bos_mask, segidx, stability_control, deterministic
+                )
         elif self.backend == 'flash':
             if segments is not None:
                 cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, total_seqlen_k = segments
@@ -170,10 +232,17 @@ class CausalSoftmaxAttention(nn.Module):
             else:
                 cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k = None, None, None, None
 
-            output = flash_attention(
-                xq, xk, xv, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
-                self.scale, self.dropout, True, deterministic, self.training
-            )
+            if use_sink:
+                output = flash_sink_attention(
+                    xq, xk, xv, self.sink_logit, sink_k, sink_v,
+                    cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+                    self.scale, self.dropout, True, deterministic, self.training
+                )
+            else:
+                output = flash_attention(
+                    xq, xk, xv, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+                    self.scale, self.dropout, True, deterministic, self.training
+                )
         else:
             raise ValueError(f"Unknown causal attention backend: {self.backend}")
 

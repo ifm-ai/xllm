@@ -58,6 +58,9 @@ class MultiheadAttention(nn.Module):
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
+        qkv_bias: bool = False,
+        attn_sink: bool = False,
+        num_attn_sink_tokens: int = 0,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -103,7 +106,7 @@ class MultiheadAttention(nn.Module):
         self.wq = ColumnParallelLinear(
             mdim,
             self.n_heads * self.head_dim * nq,
-            bias=False,
+            bias=qkv_bias,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
@@ -113,7 +116,7 @@ class MultiheadAttention(nn.Module):
         self.wk = ColumnParallelLinear(
             mdim,
             self.n_kv_heads * self.head_dim,
-            bias=False,
+            bias=qkv_bias,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
@@ -123,7 +126,7 @@ class MultiheadAttention(nn.Module):
         self.wv = ColumnParallelLinear(
             mdim,
             self.n_kv_heads * self.head_dim,
-            bias=False,
+            bias=qkv_bias,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
@@ -166,23 +169,34 @@ class MultiheadAttention(nn.Module):
         ) if self.qknorm else None
 
         if self.attn_act_func == "softmax":
-            causal_attention_cls = CausalSoftmaxAttention
+            self.causal_attention = CausalSoftmaxAttention(
+                layer_id,
+                self.local_heads,
+                self.local_kv_heads,
+                self.head_dim,
+                self.rope_head_dim,
+                None,
+                self.attention_dropout,
+                self.causal_attn_backend,
+                attn_sink=attn_sink,
+                num_attn_sink_tokens=num_attn_sink_tokens,
+            )
         elif self.attn_act_func == "softdelta":
             assert not self.norm.gather_input
-            causal_attention_cls = CausalSoftdeltaAttention
+            if attn_sink or num_attn_sink_tokens > 0:
+                raise ValueError("Attention sinks are only supported with attn_act_func='softmax'")
+            self.causal_attention = CausalSoftdeltaAttention(
+                layer_id,
+                self.local_heads,
+                self.local_kv_heads,
+                self.head_dim,
+                self.rope_head_dim,
+                None,
+                self.attention_dropout,
+                self.causal_attn_backend,
+            )
         else:
             raise ValueError(f"Unknown attention activation function: {self.attn_act_func}")
-
-        self.causal_attention = causal_attention_cls(
-            layer_id,
-            self.local_heads,
-            self.local_kv_heads,
-            self.head_dim,
-            self.rope_head_dim,
-            None,
-            self.attention_dropout,
-            self.causal_attn_backend,
-        )
 
         self.wo = RowParallelLinear(
             self.n_heads * self.head_dim,

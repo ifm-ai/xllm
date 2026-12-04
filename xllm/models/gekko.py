@@ -350,6 +350,9 @@ class Gekko(XLLModel):
         ))
         self.causal_conv_width = cfg.causal_conv_width
         self.apply_bias_term = cfg.apply_bias_term
+        self.qkv_bias = cfg.qkv_bias
+        self.attn_sink = cfg.attn_sink
+        self.num_attn_sink_tokens = cfg.num_attn_sink_tokens
 
         if self.rope_head_dim > 0:
             self.rope = RotaryEmbedding(self.rope_head_dim, cfg.chunk_size * 16, base=cfg.rope_base)
@@ -539,6 +542,13 @@ class Gekko(XLLModel):
             attn_params_per_block += self.model_dim * self.num_heads * (self.head_dim + 1)
         if getattr(self, 'apply_attn_gate', False):
             attn_params_per_block += self.model_dim * self.num_heads * self.head_dim
+        if getattr(self, 'qkv_bias', False):
+            nq = 2 if self.attn_act_func == 'softdelta' else 1
+            attn_params_per_block += (self.num_heads * nq + 2 * self.num_kv_heads) * self.head_dim
+        if getattr(self, 'attn_sink', False):
+            attn_params_per_block += self.num_heads
+        if getattr(self, 'num_attn_sink_tokens', 0) > 0:
+            attn_params_per_block += 2 * self.num_heads * self.num_attn_sink_tokens * self.head_dim
         attn_params_per_block += num_params_in_residual(self.residual_func, self.model_dim, self.residual_heads, self.num_heads * self.head_dim)
         attn_norm_params_per_block = self.model_dim * (2 if self.apply_rmsnorm else 4)
         if getattr(self, 'qknorm', False):

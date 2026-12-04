@@ -144,6 +144,9 @@ class ModelConf(Config):
     head_dim: Optional[int] = None  # Dimension of each Q/K head. None means = model_dim // num_heads
     v_head_dim: Optional[int] = None  # Dimension of each V head in Gekko. None means = head_dim
     qknorm: bool = False  # Whether to apply RMSNorm to Q/K heads in Transformer
+    qkv_bias: bool = False  # Whether to include learnable bias terms in Q/K/V projections in MultiheadAttention
+    attn_sink: bool = False  # Whether to add a learnable per-head zero-value attention sink logit
+    num_attn_sink_tokens: int = 0  # Number of learnable virtual sink K/V tokens per head in MultiheadAttention (0 disables)
     attn_act_func: str = 'softmax'  # softmax or softdelta
     apply_attn_gate: bool = False  # Whether to apply gating to attention output in Transformer
     attn_gate_func: str = 'softplus'  # silu or softplus
@@ -252,6 +255,17 @@ class ModelConf(Config):
         assert self.residual_func in ['base', 'add', 'ortho', 'peri']
         if self.fused_block and self.residual_func == 'peri':
             raise ValueError("residual_func='peri' is not supported with fused_block=True")
+        if self.num_attn_sink_tokens < 0:
+            raise ValueError(f"num_attn_sink_tokens must be >= 0, got {self.num_attn_sink_tokens}")
+        if self.attn_sink and self.num_attn_sink_tokens > 0:
+            raise ValueError("attn_sink and num_attn_sink_tokens > 0 are mutually exclusive")
+        if self.attn_sink or self.num_attn_sink_tokens > 0:
+            if self.attn_act_func != 'softmax':
+                raise ValueError("Attention sinks require attn_act_func='softmax'")
+            if self.causal_attn_backend not in (None, 'flash', 'xattn'):
+                raise ValueError("Attention sinks require causal_attn_backend in (None, 'flash', 'xattn')")
+        if self.fused_block and (self.qkv_bias or self.attn_sink or self.num_attn_sink_tokens > 0):
+            raise ValueError("qkv_bias, attn_sink, and num_attn_sink_tokens are not supported with fused_block=True")
 
         if self.num_values > 0:
             assert 0 < self.num_activated_values <= self.num_values
