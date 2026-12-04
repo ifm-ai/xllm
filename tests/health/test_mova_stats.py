@@ -11,7 +11,7 @@ import xllm.models.fused_blocks.transformer.mova as mova_fused
 from tests.health.helpers import MASK, TARGETS, TOKENS, logged_metrics, shard, tiny_transformer
 from tests.health.test_fused_dense_block import _layer_or_rmsnorm_fwd, fused_attention_calls  # noqa: F401
 from xllm.modules.moe.moe import moe_layer_ids
-from xllm.modules.moe.mova import mova_layer_ids
+from xllm.modules.moe.mova_mha import mova_layer_ids
 
 MOE = dict(num_experts=4, num_activated_experts=2, expert_inter_dim=8, num_dense_layers=1)
 MOVA = MOE | dict(num_values=4, num_activated_values=2)  # MoVA requires MoE; both routers share the moe_router_* settings

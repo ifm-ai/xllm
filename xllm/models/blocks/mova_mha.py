@@ -3,7 +3,7 @@ from torch import Tensor
 from torch import nn
 
 from xllm.modules import (
-    MOVAttention,
+    MoVAttention,
     NormalizedMoE,
 )
 from xllm.modules.residual import num_params_in_residual
@@ -36,7 +36,7 @@ class TransformerMoVABlock(nn.Module):
         if self.fused_block:
             assert cfg.causal_attn_backend in ['flash', 'xattn'], f"flash or xattn attention backend is required for fused block."
 
-        self.mova = MOVAttention(
+        self.mova = MoVAttention(
             layer_id=layer_id,
             mdim=cfg.model_dim,
             n_heads=cfg.num_heads,

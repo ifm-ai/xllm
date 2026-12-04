@@ -22,23 +22,23 @@ from xllm.modules.context_parallel import (
     should_send_to_next,
     should_recv_from_prev,
     send_to_next_context_parallel_region,
-    recv_from_prev_context_parallel_region,
 )
 from xllm.modules.layer_norm import GroupLayerNorm
 from xllm.modules.rms_norm import GroupRMSNorm
 from xllm.modules.causal_conv import CausalConv1d
 from xllm.modules.residual import build_residual
-from xllm.modules.multihead_attention import (
+from xllm.modules.causal_attention import (
     CausalSoftmaxAttention,
     CausalSoftdeltaAttention
 )
+from xllm.modules.multihead_attention import MultiheadAttention
 from xllm.modules.fused_ops import memory_efficient_dropout
 from xllm.optim.muon_spec import register_muon
 from .router import TopKRouter
 from .permute.permute_ops import fused_permute_y
 
 
-class MOVAttention(nn.Module):
+class MoVAttention(MultiheadAttention):
     """
     Mixture-of-value attention layer.
     """
@@ -83,7 +83,7 @@ class MOVAttention(nn.Module):
         init_mode: str = 'he',
         init_std: Optional[float] = None,
     ):
-        super().__init__()
+        super(MultiheadAttention, self).__init__()
         self.layer_id = layer_id
 
         self.mdim = mdim
@@ -196,7 +196,7 @@ class MOVAttention(nn.Module):
             causal_conv_width,
             bias=False,
             apply_weight_normalization=causal_conv_weight_normalization,
-            activation='silu',
+            activation=None,
             backend=causal_conv_backend,
         ) if apply_causal_conv else None
 
@@ -277,42 +277,6 @@ class MOVAttention(nn.Module):
             register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=rdim // self.n_heads, tp_dim=0)
         register_muon(self.wo, tp_dim=1)
         # TODO: register role
-
-    def _receive_prev_tensors(self, x):
-        bsz, seq_len, _ = x.size()
-        nk = {"softmax": 1, "softdelta": 2}[self.attn_act_func]
-        width = self.q_conv.kernel_size - 1
-        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim * nk + self.head_dim)
-        prev_tensor = torch.empty(
-            (bsz, width * cdim), dtype=x.dtype, device=x.device, requires_grad=self.training
-        )
-        prev_tensor = recv_from_prev_context_parallel_region(prev_tensor)
-        return prev_tensor
-
-    def _pack_prev_tensors(self, conv_state_q, conv_state_k, conv_state_v):
-        # B x (W-1) x D-> B x (W-1)*D
-        conv_q = conv_state_q.flatten(1)
-        conv_k = conv_state_k.flatten(1)
-        conv_v = conv_state_v.flatten(1)
-        prev_tensor = torch.cat([conv_q, conv_k, conv_v], dim=-1)
-        return prev_tensor
-
-    def _unpack_prev_tensors(self, x, prev_tensor):
-        bsz = x.size(0)
-        nk = {"softmax": 1, "softdelta": 2}[self.attn_act_func]
-        width = self.q_conv.kernel_size - 1
-        n_heads = self.local_heads
-        n_kv_heads = self.local_kv_heads
-        kdim = self.head_dim
-        vdim = self.head_dim
-        conv_q_size = width * n_heads * kdim
-        conv_k_size = width * n_kv_heads * kdim * nk
-        conv_v_size = width * n_kv_heads * vdim
-        conv_q, conv_k, conv_v = torch.split(prev_tensor, [conv_q_size, conv_k_size, conv_v_size], dim=-1)
-        conv_q = conv_q.view(bsz, width, n_heads * kdim)
-        conv_k = conv_k.view(bsz, width, n_kv_heads * kdim * nk)
-        conv_v = conv_v.view(bsz, width, n_kv_heads * vdim)
-        return conv_q, conv_k, conv_v
 
     def forward(
         self,
@@ -446,4 +410,4 @@ class MOVAttention(nn.Module):
 
 def mova_layer_ids(model: nn.Module) -> list[int]:
     """Decoder layers that hold MoVA attention, read from the built (possibly FSDP-wrapped) model."""
-    return sorted(module.layer_id for module in model.modules() if isinstance(module, MOVAttention))
+    return sorted(module.layer_id for module in model.modules() if isinstance(module, MoVAttention))

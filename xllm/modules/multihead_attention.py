@@ -243,8 +243,6 @@ class MultiheadAttention(nn.Module):
             num_features=self.n_heads * self.head_dim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
         )
 
-        # Muon (xllm/optim/muon.py): one Newton-Schulz block per head (each of a kv head's two softdelta
-        # keys is its own block; wr holds a head's gate rows and, for softdelta, its forget logit); wo is whole
         for w in (self.wq, self.wk, self.wv):
             register_muon(w, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         if self.wr is not None:

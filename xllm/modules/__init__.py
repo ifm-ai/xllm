@@ -8,7 +8,7 @@ from .timestep_norm import TimestepNorm
 from .timestep_decay_norm import TimestepDecayNorm
 from .multihead_attention import MultiheadAttention
 from .causal_attention import repeat_kv
-from .moe import NormalizedMoE, MOVAttention
+from .moe import NormalizedMoE, MoVAttention
 
 __all__ = [
     "GroupLayerNorm",
@@ -16,7 +16,7 @@ __all__ = [
     "MovingAverageGatedAttention",
     "GatedChunkAttention",
     "NormalizedFeedForwardNetwork",
-    "MOVAttention",
+    "MoVAttention",
     "NormalizedMoE",
     "RotaryEmbedding",
     "apply_rotary_embeddings",
