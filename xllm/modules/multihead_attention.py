@@ -243,6 +243,7 @@ class MultiheadAttention(nn.Module):
             num_features=self.n_heads * self.head_dim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
         )
 
+        # register muon params
         for w in (self.wq, self.wk, self.wv):
             register_muon(w, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         if self.wr is not None:
@@ -250,10 +251,11 @@ class MultiheadAttention(nn.Module):
         register_muon(self.wo, tp_dim=1)
 
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
-        for module in (self.norm, self.query_norm, self.key_norm, self.q_conv, self.k_conv, self.v_conv):
-            if module is not None:
-                register_role(module, "weight", "hidden_vector")
-                register_role(module, "bias", "hidden_vector")
+        register_role(self.norm, "weight", "hidden_vector")
+        register_role(self.norm, "bias", "hidden_vector")
+        if self.qknorm:
+            register_role(self.query_norm, "weight", "hidden_vector")
+            register_role(self.key_norm, "weight", "hidden_vector")
 
     def _receive_prev_tensors(self, x):
         bsz, seq_len, _ = x.size()

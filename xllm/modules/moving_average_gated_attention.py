@@ -268,6 +268,7 @@ class MovingAverageGatedAttention(nn.Module):
             num_features=hdim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
         )
 
+        # register muon params
         register_muon(self.wq, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wv, layout="(h d) m", fan_out="d", fan_in="m", d=self.v_head_dim, tp_dim=1)
@@ -276,17 +277,19 @@ class MovingAverageGatedAttention(nn.Module):
             register_muon(self.forget_gate, layout="m (h d)", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wo, tp_dim=1)
 
-        # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values); biases,
-        # norm gains and the depthwise causal-conv kernels are the blocks' vectors
-        for module in (self.wq, self.wk, self.wv, self.wr, self.timenorm):
-            register_role(module, "bias", "hidden_vector")
-        # register vector weights
-        for module in (self.cema_norm, self.v_conv, self.timenorm, self.query_norm, self.key_norm):
-            if module is not None:
-                register_role(module, "weight", "hidden_vector")
+        # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
+        register_role(self.timenorm, "weight", "hidden_vector")
+        register_role(self.timenorm, "bias", "hidden_vector")
+        # register qknorm weights as hidden vectors
+        register_role(self.query_norm, "weight", "hidden_vector")
+        register_role(self.key_norm, "weight", "hidden_vector")
+        # bias in wr
+        register_role(self.wr, "bias", "hidden_vector")
+        # alphabet in AWM forget gate
+        if self.forget_gate is not None:
+            register_role(self.forget_gate, "alphabet", "hidden_vector")
         # register CEMA params
-        for name in ('alpha', 'delta', 'theta', 'gamma'):
-            register_role(self.cema, name, "hidden_vector")
+        register_role(self.cema, 'theta', "hidden_vector")
 
     def _receive_prev_count(self, x, bos_mask):
         bsz, seq_len, _ = x.size()

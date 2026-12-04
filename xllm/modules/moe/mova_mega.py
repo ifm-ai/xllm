@@ -1,9 +1,8 @@
 from typing import Optional, Tuple, Any
 import math
 import torch
-from torch import nn, Tensor
+from torch import Tensor
 import torch.nn.functional as F
-from einops import rearrange
 
 from xllm.health_metrics import get_active_health_collector
 from xllm.utils import get_init_fn
@@ -15,7 +14,6 @@ from xllm.modules.model_parallel import (
     RowParallelLinear,
     ColumnParallelLinear,
     GroupRowParallelLinear,
-    scatter_to_model_parallel_region,
     gather_copy_model_parallel_region
 )
 from xllm.modules.context_parallel import (
@@ -23,7 +21,6 @@ from xllm.modules.context_parallel import (
     should_recv_from_prev,
     send_to_next_context_parallel_region,
 )
-from xllm.modules.layer_norm import GroupLayerNorm
 from xllm.modules.rms_norm import GroupRMSNorm
 from xllm.modules.timestep_decay_norm import TimestepDecayNorm
 from xllm.modules.complex_exponential_moving_average import MultiHeadComplexEMA
@@ -35,11 +32,12 @@ from xllm.modules.sliding_chunk_attention import (
 from xllm.modules.adaptive_working_memory import AdaptiveWorkingMemory
 from xllm.modules.gates import ForgetGate
 from xllm.modules.residual import build_residual
+from xllm.modules.moe.router import TopKRouter
+from xllm.modules.moe.permute.permute_ops import fused_permute_y
 from xllm.modules.moving_average_gated_attention import MovingAverageGatedAttention
 from xllm.modules.fused_ops import memory_efficient_dropout
 from xllm.optim.muon_spec import register_muon
-from .router import TopKRouter
-from .permute.permute_ops import fused_permute_y
+from xllm.optim.roles import register_role
 
 
 class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
@@ -294,6 +292,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             num_features=hdim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
         )
 
+        # register muon params
         register_muon(self.wq, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(
@@ -303,7 +302,21 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         if self.forget_gate is not None:
             register_muon(self.forget_gate, layout="m (h d)", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wo, tp_dim=1)
+
         # TODO: register role
+        # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
+        register_role(self.timenorm, "weight", "hidden_vector")
+        register_role(self.timenorm, "bias", "hidden_vector")
+        # register qknorm weights as hidden vectors
+        register_role(self.query_norm, "weight", "hidden_vector")
+        register_role(self.key_norm, "weight", "hidden_vector")
+        # bias in wr
+        register_role(self.wr, "bias", "hidden_vector")
+        # alphabet in AWM forget gate
+        if self.forget_gate is not None:
+            register_role(self.forget_gate, "alphabet", "hidden_vector")
+        # register CEMA params
+        register_role(self.cema, 'theta', "hidden_vector")
 
     def forward(
         self,
@@ -319,6 +332,159 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
                               Tuple[Tensor, Tensor, Tensor],
                               Tensor, Tensor]] = None,
         load_balancing_type: Optional[str] = None
-    ) -> Tuple[Tensor, Optional[Any]]:
+    ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         bsz, seq_len, _ = x.size()
         residual = x
+
+        if cache is not None:
+            cache_sca, cache_awk, cache_norm, hx, conv_state_v = cache
+            prev_count, prev_mean, prev_var = cache_norm
+            prev_sk, prev_v, kv_count = cache_sca
+            prev_aqk, prev_akk, prev_ag, memory, log_norm_term = cache_awk
+        elif should_recv_from_prev():
+            prev_count = self._receive_prev_count(x, bos_mask)
+            prev_tensor = self._receive_prev_tensors(x)
+            (
+                prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk,
+                prev_v, memory, log_norm_term, prev_ag
+            ) = self._unpack_prev_tensors(x, prev_tensor)
+            kv_count = None
+            cache_sca, cache_awk, cache_norm = None, None, None
+        else:
+            prev_count, prev_mean, prev_var = None, None, None
+            prev_sk, prev_v, kv_count = None, None, None
+            prev_aqk, prev_akk, prev_ag, memory, log_norm_term = None, None, None, None, None
+            cache_sca, cache_awk, cache_norm, hx, conv_state_v = None, None, None, None, None
+
+        if bos_mask is not None:
+            full_length = bos_mask.shape[1]
+            curr = full_length - seq_len
+            prev = curr if prev_v is None else curr - self.chunk_size
+            bos_mask_curr = bos_mask[:, curr:]
+            bos_mask = bos_mask[:, prev:]
+            segment_idx = segment_idx[:, prev:]
+        else:
+            bos_mask_curr = None
+
+        # B x L x D
+        x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
+        # B x D x L
+        cema, hx = self.cema(x.transpose(1, 2), hx, bos_mask_curr)
+
+        sx = x
+        # B x L x K
+        routing_scores, routing_indices, tokens_per_expert, aux_loss = self.router(sx, load_balancing_type)
+        health_collector = get_active_health_collector()
+        if health_collector is not None:
+            health_collector.record_router_stats(
+                "mova", self.layer_id, tokens_per_expert, routing_scores, self.router.bias, aux_loss,
+            )
+
+        # B*L*K
+        sorted_indices = torch.argsort(routing_indices.flatten(), stable=True)
+        permute_indices = sorted_indices // self.topk
+        # N
+        group_sizes = tokens_per_expert.tolist()
+        # B*L*K x D/TP
+        permuted_sx = torch.index_select(sx.view(bsz * seq_len, -1), 0, permute_indices)
+        # B*L*K x V/TP
+        v = F.silu(self.wv(permuted_sx, group_sizes))
+        # permute xv
+        v = fused_permute_y(sorted_indices, v, routing_scores, bsz, seq_len, self.topk, self.permutation_backend)
+        # B x L x V/TP
+        if self.causal_conv:
+            output_final_state = cache is not None or should_send_to_next()
+            v, conv_state_v = self.v_conv(
+                v, conv_state_v, bos_mask_curr, output_final_state, deterministic
+            )
+
+        # B x D x L -> B x L x D
+        cema = cema.transpose(1, 2)
+        mx = self.cema_norm(cema)
+        mx = memory_efficient_dropout(mx, self.hidden_dropout, self.training)
+
+        # awm gate
+        prev_length = prev_akk.shape[2] if prev_akk is not None else 0
+        ag = self.forget_gate(mx, prev_length) if self.awm_forget_gate else None
+
+        # B x L x D
+        mx = gather_copy_model_parallel_region(mx)
+        xq = self.wq(mx)
+        xk = self.wk(mx)
+
+        # qk-norm
+        sq = self.query_norm(xq)
+        sk = self.key_norm(xk)
+
+        r = self.wr(mx)
+        g = None
+
+        if self.attn_gate_fn == "silu":
+            r = F.silu(r)
+        elif self.attn_gate_fn == "softplus":
+            r = F.softplus(r, beta=math.log(2))
+        else:
+            raise ValueError(f"Unknown attention gate function {self.attn_gate_fn}")
+
+        prev_sv = prev_v
+        prev_av = prev_v.transpose(1, 2) if prev_v is not None else None
+        # SCA
+        sca, prev_sk, prev_v = self.sliding_chunk_attention(
+            sq, sk, v, g, freqs_cis, prev_sk, prev_sv,
+            bos_mask, segment_idx, stability_control, deterministic
+        )
+        # AWM
+        awk, memory, log_norm_term, prev_aqk, prev_akk, _, prev_ag = self.adaptive_working_memory(
+            xq, xk, v, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
+        )
+
+        # B x L x E/TP
+        attn = self.attn_norm(sca + awk) * r
+        attn = memory_efficient_dropout(attn, self.hidden_dropout, self.training)
+
+        if cache is not None:
+            cache_norm = (prev_count.detach(), prev_mean.detach(), prev_var.detach())
+            hx = hx.detach()
+            conv_state_v = conv_state_v.detach() if self.causal_conv else None
+            prev_sk = prev_sk.detach()
+            prev_v = prev_v.detach()
+            prev_aqk = prev_aqk.detach()
+            prev_akk = prev_akk.detach()
+            prev_ag = prev_ag.detach() if prev_ag is not None else prev_ag
+            memory = memory.detach() if memory is not None else memory
+            log_norm_term = log_norm_term.detach() if log_norm_term is not None else log_norm_term
+            kv_count = kv_count + seq_len
+            if kv_count % self.chunk_size == 0:
+                prev_sk = prev_sk[:, -self.chunk_size:]
+                prev_v = prev_v[:, -self.chunk_size:]
+                prev_aqk = prev_aqk[:, :, -self.chunk_size:]
+                prev_akk = prev_akk[:, :, -self.chunk_size:]
+            cache_sca = (prev_sk, prev_v, kv_count)
+            cache_awk = (prev_aqk, prev_akk, prev_ag, memory, log_norm_term)
+        elif should_send_to_next():
+            if bos_mask is not None:
+                send_to_next_context_parallel_region(prev_count)
+            prev_tensor = self._pack_prev_tensors(
+                prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
+            )
+            prev_tensor = send_to_next_context_parallel_region(prev_tensor)
+            attn = attn + prev_tensor.to(attn).mean() * 0
+
+        # B x L x D/TP
+        h = self.wo(attn) + cema
+        h = memory_efficient_dropout(h, self.dropout, self.training)
+        # residual
+        out = self.residual(h, residual, c=attn)
+
+        if cache is not None:
+            cache = (cache_sca, cache_awk, cache_norm, hx, conv_state_v)
+
+        return out, aux_loss, cache
+
+    def extra_repr(self) -> str:
+        return 'dim={}, heads={} ({}), head_dim={} ({}), v_head_dim={}, values={} ({}), chunk={}, ' \
+               'backends=({}, {}, {}, {}), gate={}, init={} ({})'.format(
+            self.mdim, self.num_heads, self.num_kv_heads, self.head_dim, self.rope_head_dim, self.v_head_dim,
+            self.n_values, self.topk, self.chunk_size, self.timenorm_backend, self.cema_backend, self.causal_conv_backend,
+            self.sca_backend, self.value_backend, self.permutation_backend, self.attn_gate_fn, self.init_mode, self.init_std
+        )

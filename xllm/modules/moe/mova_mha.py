@@ -31,11 +31,12 @@ from xllm.modules.causal_attention import (
     CausalSoftmaxAttention,
     CausalSoftdeltaAttention
 )
+from xllm.modules.moe.router import TopKRouter
+from xllm.modules.moe.permute.permute_ops import fused_permute_y
 from xllm.modules.multihead_attention import MultiheadAttention
 from xllm.modules.fused_ops import memory_efficient_dropout
 from xllm.optim.muon_spec import register_muon
-from .router import TopKRouter
-from .permute.permute_ops import fused_permute_y
+from xllm.optim.roles import register_role
 
 
 class MoVAttention(MultiheadAttention):
@@ -265,9 +266,7 @@ class MoVAttention(MultiheadAttention):
             eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
         )
 
-        # Muon (xllm/optim/muon.py): one Newton-Schulz block per head (each of a kv head's two softdelta
-        # keys is its own block; wr holds a head's gate rows and, for softdelta, its forget logit), one
-        # per value expert and kv head in wv; wo is whole; the router stays with AdamW
+        # register muon params
         for w in (self.wq, self.wk):
             register_muon(w, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(
@@ -276,7 +275,13 @@ class MoVAttention(MultiheadAttention):
         if self.wr is not None:
             register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=rdim // self.n_heads, tp_dim=0)
         register_muon(self.wo, tp_dim=1)
-        # TODO: register role
+
+        # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
+        register_role(self.norm, "weight", "hidden_vector")
+        register_role(self.norm, "bias", "hidden_vector")
+        if self.qknorm:
+            register_role(self.query_norm, "weight", "hidden_vector")
+            register_role(self.key_norm, "weight", "hidden_vector")
 
     def forward(
         self,
