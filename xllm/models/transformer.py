@@ -552,7 +552,7 @@ class TransformerOutputLayer(nn.Module):
         self.output = ColumnParallelLinear(
             self.model_dim,
             self.output_size,
-            bias=False,
+            bias=cfg.output_bias,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
@@ -581,6 +581,7 @@ class TransformerOutputLayer(nn.Module):
                 self.apply_rmsnorm,
                 self.final_norm.gather_input,
                 self.recompute_logits,
+                self.output.bias,
             )
 
         x = self.final_norm(x)
@@ -642,6 +643,7 @@ class Transformer(XLLModel):
         self.qknorm = cfg.qknorm
         self.qkv_bias = cfg.qkv_bias
         self.ffn_bias = cfg.ffn_bias
+        self.output_bias = cfg.output_bias
         self.attn_sink = cfg.attn_sink
         self.num_attn_sink_tokens = cfg.num_attn_sink_tokens
         self.apply_attn_gate = cfg.apply_attn_gate
@@ -845,6 +847,9 @@ class Transformer(XLLModel):
         # final norm
         activated_params += self.model_dim * (1 if self.apply_rmsnorm else 2)
         total_params += self.model_dim * (1 if self.apply_rmsnorm else 2)
+        if getattr(self, 'output_bias', False):
+            activated_params += self.vocab_size
+            total_params += self.vocab_size
         return total_params, activated_params, embed_params
 
     def tflops_per_token(self, seq_len: int):

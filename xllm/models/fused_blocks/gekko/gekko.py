@@ -1097,6 +1097,7 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
         wo: torch.Tensor,  # (voc/MP, d)
         eps: float,
         recompute_logits: bool,
+        wo_b: Optional[torch.Tensor] = None,  # (voc/MP,)
     ):
         assert timenorm_local_groups is not None
         bsz, seq_len, _ = x.size()
@@ -1136,6 +1137,7 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
             collect_logits_stats=(
                 collector is not None and collector.enable_logits_stats
             ),
+            bias=wo_b,
         )
         if output.logits_stats is not None:
             assert collector is not None
@@ -1145,7 +1147,7 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
                 output.logits_stats.minimum,
                 output.logits_stats.maximum,
             )
-        loss, grad_tsn, grad_wo = output.loss, output.grad_input, output.grad_weight
+        loss, grad_tsn, grad_wo, grad_wo_b = output.loss, output.grad_input, output.grad_weight, output.grad_bias
 
         if send_to_next:
             handle1.wait()
@@ -1160,11 +1162,13 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
             timenorm_w,  # (d/MP)
             timenorm_b,  # (d/MP)
             wo,  # (voc/MP, d)
+            wo_b,  # (voc/MP,)
             prev_count,  # (bsz)
             prev_mean,  # (bsz, n_groups/MP)
             prev_var,  # (bsz, n_groups/MP)
             grad_tsn,  # (bsz, slen, d/MP)
             grad_wo,  # (voc/MP, d)
+            grad_wo_b,  # (voc/MP,)
         )
         ctx.recv_from_prev = recv_from_prev
         ctx.send_to_next = send_to_next
@@ -1188,11 +1192,13 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
             timenorm_w,  # (d/MP)
             timenorm_b,  # (d/MP)
             wo,  # (voc/MP, d)
+            wo_b,  # (voc/MP,)
             prev_count,  # (bsz)
             prev_mean,  # (bsz, n_groups/MP)
             prev_var,  # (bsz, n_groups/MP)
             grad_tsn,  # (bsz, slen, d/MP)
             grad_wo,  # (voc/MP, d)
+            grad_wo_b,  # (voc/MP,)
         ) = ctx.saved_tensors
 
         recv_from_prev = ctx.recv_from_prev
@@ -1216,7 +1222,9 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
             mean_var_grad = None
             handle1 = None
 
-        tsn_grad, wo_grad = fused_linear_cross_entropy_bwd(loss_grad, grad_tsn, grad_wo, out_tsn, wo, y, mask)
+        tsn_grad, wo_grad, wo_b_grad = fused_linear_cross_entropy_bwd(
+            loss_grad, grad_tsn, grad_wo, out_tsn, wo, y, mask, bias=wo_b, grad_bias=grad_wo_b
+        )
 
         if handle1 is not None:
             handle1.wait()
@@ -1254,4 +1262,5 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
             wo_grad,
             None,  # eps
             None,  # recompute logits
+            wo_b_grad,
         )

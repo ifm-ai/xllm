@@ -227,7 +227,7 @@ class GekkoOutputLayer(nn.Module):
         )
 
         init_fn = get_init_fn('gaussian', dim=self.model_dim, std=cfg.init_logits_std)
-        self.output = ColumnParallelLinear(self.model_dim, self.output_size, bias=False,
+        self.output = ColumnParallelLinear(self.model_dim, self.output_size, bias=cfg.output_bias,
                                            input_is_parallel=True, gather_output=False, init_method=init_fn)
 
         self.context_parallel_rank = get_context_parallel_rank()
@@ -292,6 +292,7 @@ class GekkoOutputLayer(nn.Module):
                 self.output.weight,
                 self.final_norm.eps,
                 self.recompute_logits,
+                self.output.bias,
             )
 
         if cache is not None:
@@ -353,6 +354,7 @@ class Gekko(XLLModel):
         self.apply_bias_term = cfg.apply_bias_term
         self.qkv_bias = cfg.qkv_bias
         self.ffn_bias = cfg.ffn_bias
+        self.output_bias = cfg.output_bias
         self.attn_sink = cfg.attn_sink
         self.num_attn_sink_tokens = cfg.num_attn_sink_tokens
 
@@ -583,6 +585,9 @@ class Gekko(XLLModel):
         # final norm
         activated_params += self.model_dim * 2
         total_params += self.model_dim * 2
+        if getattr(self, 'output_bias', False):
+            activated_params += self.vocab_size
+            total_params += self.vocab_size
         return total_params, activated_params, embed_params
 
     def tflops_per_token(self, seq_len: int):

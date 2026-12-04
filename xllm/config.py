@@ -183,6 +183,7 @@ class ModelConf(Config):
     init_logits_std: Optional[float] = None  # Std used to truncate normal init of output projection weights. If None, = 1 / sqrt(model_dim)
     # Input & output
     vocab_size: int = -1  # Defined later by tokenizer
+    output_bias: bool = False  # Whether to include a learnable bias term in the output (lm_head) projection.
     # Normalization
     timenorm_num_groups: int = 32  # Num of groups of features used in timestep decay normalization in Gekko.
     timenorm_beta1: float = 0.999  # Used in timestep decay normalization.
