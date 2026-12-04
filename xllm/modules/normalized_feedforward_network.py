@@ -33,7 +33,8 @@ class NormalizedFeedForwardNetwork(nn.Module):
         residual_func: str = 'base',
         residual_heads: Optional[int] = None,
         init_mode: str = 'gaussian',
-        init_std: Optional[float] = None
+        init_std: Optional[float] = None,
+        ffn_bias: bool = False,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -60,7 +61,7 @@ class NormalizedFeedForwardNetwork(nn.Module):
         self.fc1 = ColumnParallelLinear(
             model_dim,
             ffn_hidden_dim,
-            bias=False,
+            bias=ffn_bias,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
@@ -69,7 +70,7 @@ class NormalizedFeedForwardNetwork(nn.Module):
         self.fc2 = RowParallelLinear(
             ffn_hidden_dim,
             model_dim,
-            bias=False,
+            bias=ffn_bias,
             input_is_parallel=True,
             parallel_output=True,
             init_method=get_init_fn(init_mode, dim=ffn_hidden_dim, std=init_std),
@@ -77,7 +78,7 @@ class NormalizedFeedForwardNetwork(nn.Module):
         self.fc3 = ColumnParallelLinear(
             model_dim,
             ffn_hidden_dim,
-            bias=False,
+            bias=ffn_bias,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,

@@ -113,6 +113,7 @@ class TransformerBlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            ffn_bias=cfg.ffn_bias,
         )
 
     def forward(
@@ -640,6 +641,7 @@ class Transformer(XLLModel):
             self.rope = None
         self.qknorm = cfg.qknorm
         self.qkv_bias = cfg.qkv_bias
+        self.ffn_bias = cfg.ffn_bias
         self.attn_sink = cfg.attn_sink
         self.num_attn_sink_tokens = cfg.num_attn_sink_tokens
         self.apply_attn_gate = cfg.apply_attn_gate
@@ -809,6 +811,8 @@ class Transformer(XLLModel):
             norm_params_per_block += self.head_dim * self.num_heads
         # FFN
         ffn_params_per_block = self.model_dim * self.ffn_hidden_dim * (3 if self.swiglu else 2)
+        if getattr(self, 'ffn_bias', False):
+            ffn_params_per_block += self.model_dim + self.ffn_hidden_dim * (2 if self.swiglu else 1)
         ffn_params_per_block += num_params_in_residual(self.residual_func, self.model_dim, self.residual_heads, self.ffn_hidden_dim)
 
         activated_params = norm_params_per_block * self.num_layers

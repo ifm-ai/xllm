@@ -154,6 +154,7 @@ class ModelConf(Config):
     sca_backend: str = 'swift'  # Sliding Chunk Attention (SCA) operator backend (swift/flash/xattn).
     apply_bias_term: bool = False  # Whether the Gekko attention output gating projection W_r includes a bias term.
     ffn_hidden_dim: int = 2048  # Hidden dimension in dense FFN. MoE expert dimensions is set by expert_inter_dim.
+    ffn_bias: bool = False  # Whether to include learnable bias terms in dense FFN projections (fc1, fc2, fc3).
     # Adaptive Working Memory (AWM)
     awm_orthogonal_update: bool = False  # Whether to apply orthogonal update when updating the memory in AWM
     # MoE & MoVA
@@ -264,8 +265,8 @@ class ModelConf(Config):
                 raise ValueError("Attention sinks require attn_act_func='softmax'")
             if self.causal_attn_backend not in (None, 'flash', 'xattn'):
                 raise ValueError("Attention sinks require causal_attn_backend in (None, 'flash', 'xattn')")
-        if self.fused_block and (self.qkv_bias or self.attn_sink or self.num_attn_sink_tokens > 0):
-            raise ValueError("qkv_bias, attn_sink, and num_attn_sink_tokens are not supported with fused_block=True")
+        if self.fused_block and (self.qkv_bias or self.ffn_bias or self.attn_sink or self.num_attn_sink_tokens > 0):
+            raise ValueError("qkv_bias, ffn_bias, attn_sink, and num_attn_sink_tokens are not supported with fused_block=True")
 
         if self.num_values > 0:
             assert 0 < self.num_activated_values <= self.num_values
