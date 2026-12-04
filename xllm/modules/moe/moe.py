@@ -22,6 +22,7 @@ from xllm.modules.rms_norm import GroupRMSNorm
 from xllm.modules.residual import build_residual
 from xllm.metrics import health
 from xllm.utils import get_init_fn
+from xllm.optim.muon_spec import register_muon
 from .router import TopKRouter
 from .expert import Expert
 from .permute import fused_permute_y
@@ -48,12 +49,13 @@ class NormalizedMoE(nn.Module):
         norm_affine: bool = True,
         layernorm_eps: float = 1e-5,
         rmsnorm_eps: float = 1e-6,
+        stream_eps_scale: float = 1.0,
         memory_efficient_norm: bool = False,
         apply_rmsnorm: bool = False,
         residual_func: str = 'base',
         residual_heads: Optional[int] = None,
         init_mode: str = 'gaussian',
-        init_std: Optional[float] = None
+        init_std: Optional[float] = None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -76,7 +78,7 @@ class NormalizedMoE(nn.Module):
         self.expert_end_idx = (rank + 1) * self.n_local_experts
 
         norm_cls = GroupRMSNorm if apply_rmsnorm else GroupLayerNorm
-        norm_eps = rmsnorm_eps if apply_rmsnorm else layernorm_eps
+        norm_eps = (rmsnorm_eps if apply_rmsnorm else layernorm_eps) * stream_eps_scale
         self.norm = norm_cls(
             model_dim,
             num_groups=norm_num_groups,
@@ -137,9 +139,12 @@ class NormalizedMoE(nn.Module):
             init_method=init_fn
         ) if ffn_hidden_dim > 0 else None
 
+        for fc, tp_dim in ((self.fc1, 1), (self.fc2, 0), (self.fc3, 1)):  # row, column, row parallel
+            if fc is not None:
+                register_muon(fc, tp_dim=tp_dim)  # Muon, shared experts as whole matrices (xllm/optim/muon.py)
         self.residual = build_residual(
             residual_func, 2 * layer_id + 2, model_dim, num_heads=residual_heads,
-            num_features=model_dim, eps=rmsnorm_eps, init_std=init_std
+            num_features=model_dim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
         )
 
     def forward(

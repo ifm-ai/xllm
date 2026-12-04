@@ -50,7 +50,7 @@ def timenorm_fwd(
     backend: str,
 ):
     gamma = gamma + 1.0
-    timestep_norm_fwd = xllm_ops.group_timestep_decay_norm_cub_fwd if backend == 'cub' else xllm_ops.group_timestep_decay_norm_fwd
+    timestep_norm_fwd = xllm_ops.group_timestep_decay_norm_cub_fwd if backend == 'cub' else xllm_ops.group_timestep_decay_norm_lookback_fwd
     y, count, mean, var, cummean, cumrstd = timestep_norm_fwd(
         x, bos_mask, prev_count, prev_mean, prev_var, gamma, beta, None, num_groups, beta1, beta2, eps,
     )
@@ -84,7 +84,7 @@ def timenorm_bwd(
             gamma, None, num_groups, beta1, beta2
         )
     else:
-        x_grad, prev_mean_grad, prev_var_grad, gamma_grad, beta_grad = xllm_ops.group_timestep_decay_norm_bwd(
+        x_grad, prev_mean_grad, prev_var_grad, gamma_grad, beta_grad = xllm_ops.group_timestep_decay_norm_lookback_bwd(
             y_grad, mean_grad, var_grad, x_or_y, prev_count, bos_mask, cummean, cumrstd,
             gamma, beta, None, num_groups, beta1, beta2, eps, memory_efficient
         )
@@ -336,15 +336,14 @@ def layer_or_rmsnorm_fwd(
     weight: Optional[Tensor],
     bias: Optional[Tensor],
     num_groups: int,
-    layernorm_eps: float,
-    rmsnorm_eps: float,
+    eps: float,
     apply_rmsnorm: bool,
 ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
     if apply_rmsnorm:
         x_mean = None
-        y, x_invvar = rmsnorm_fwd(x, weight, num_groups, rmsnorm_eps)
+        y, x_invvar = rmsnorm_fwd(x, weight, num_groups, eps)
     else:
-        y, x_mean, x_invvar = layernorm_fwd(x, weight, bias, num_groups, layernorm_eps)
+        y, x_mean, x_invvar = layernorm_fwd(x, weight, bias, num_groups, eps)
 
     return y, x_mean, x_invvar
 

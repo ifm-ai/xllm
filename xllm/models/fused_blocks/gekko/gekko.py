@@ -125,7 +125,7 @@ class GekkoBlockFunction(torch.autograd.Function):
         hidden_dropout: float,
         swiglu: bool,
         timenorm_eps: float,
-        layernorm_eps: float,
+        ffn_norm_eps: float,
         rmsnorm_eps: float,
         apply_rmsnorm: bool,
         residual_func: str,
@@ -151,20 +151,28 @@ class GekkoBlockFunction(torch.autograd.Function):
         send_to_next = should_send_to_next()
         sca_scale = 1.0 / math.sqrt(head_dim)
 
+        if bos_mask is not None:
+            full_length = bos_mask.shape[1]
+            curr = full_length - seq_len
+            prev = curr - attention_chunk_size if recv_from_prev else curr
+            bos_mask_curr = bos_mask[:, curr:]
+            bos_mask = bos_mask[:, prev:]
+            segment_idx = segment_idx[:, prev:]
+        else:
+            bos_mask_curr = None
+
         # recv prev mean & var & count for tsn
         if recv_from_prev:
             prev_mean_var, handle_tsn = recv_prev_mean_var(x, timenorm_local_groups)
             prev_count, handle_count = recv_prev_count(x, bos_mask)
-            bos_mask_curr = bos_mask[:, attention_chunk_size:] if bos_mask is not None else None
             handle_tsn.wait()
             prev_mean, prev_var = torch.unbind(prev_mean_var, dim=2)
             if handle_count is not None:
                 handle_count.wait()
         else:
-            bos_mask_curr = bos_mask
             prev_count = timenorm_prior_count.expand(bsz).contiguous()
-            prev_mean = timenorm_prior_mean.type_as(x).expand(bsz, -1).contiguous()
-            prev_var = timenorm_prior_logv_or_var.type_as(x).expand(bsz, -1).contiguous()
+            prev_mean = timenorm_prior_mean.expand(bsz, -1).float().contiguous()
+            prev_var = timenorm_prior_logv_or_var.expand(bsz, -1).float().contiguous()
 
         # Timestep Normalization
         # start to recv tensors for conv_kv & sca
@@ -390,7 +398,9 @@ class GekkoBlockFunction(torch.autograd.Function):
             handle8.wait()
             handle9.wait()
 
-        xf, _, _ = layer_or_rmsnorm_fwd(xo, ffn_norm_w, ffn_norm_b, ffn_norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm)
+        xf, _, _ = layer_or_rmsnorm_fwd(
+            xo, ffn_norm_w, ffn_norm_b, ffn_norm_local_groups, ffn_norm_eps, apply_rmsnorm
+        )
 
         # FFN & SwiGLU
         xf, _ = all_gather(xf, parallel_region='model', async_op=False)
@@ -464,7 +474,7 @@ class GekkoBlockFunction(torch.autograd.Function):
         ctx.hidden_dropout = hidden_dropout
         ctx.swiglu = swiglu
         ctx.timenorm_eps = timenorm_eps
-        ctx.layernorm_eps = layernorm_eps
+        ctx.ffn_norm_eps = ffn_norm_eps
         ctx.rmsnorm_eps = rmsnorm_eps
         ctx.apply_rmsnorm = apply_rmsnorm
         ctx.residual_func = residual_func
@@ -572,7 +582,7 @@ class GekkoBlockFunction(torch.autograd.Function):
         hidden_dropout = ctx.hidden_dropout
         swiglu = ctx.swiglu
         timenorm_eps = ctx.timenorm_eps
-        layernorm_eps = ctx.layernorm_eps
+        ffn_norm_eps = ctx.ffn_norm_eps
         rmsnorm_eps = ctx.rmsnorm_eps
         apply_rmsnorm = ctx.apply_rmsnorm
         residual_func = ctx.residual_func
@@ -590,13 +600,14 @@ class GekkoBlockFunction(torch.autograd.Function):
         out_rng_state = ctx.out_rng_state
 
         if recv_from_prev and bos_mask is not None:
+            assert bos_mask.shape[1] == 2 * attention_chunk_size
             bos_mask_curr = bos_mask[:, attention_chunk_size:]
         else:
             bos_mask_curr = bos_mask
 
         # recompute xf
         xf, xo_mean, xo_invvar = layer_or_rmsnorm_fwd(
-            xo, ffn_norm_w, ffn_norm_b, ffn_norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm
+            xo, ffn_norm_w, ffn_norm_b, ffn_norm_local_groups, ffn_norm_eps, apply_rmsnorm
         )
         xf, handle_xf = all_gather(xf, parallel_region='model', async_op=True)
 
@@ -1050,7 +1061,7 @@ class GekkoBlockFunction(torch.autograd.Function):
             None,  # hidden dropout
             None,  # swiglu
             None,  # timenorm_eps
-            None,  # layernorm_eps
+            None,  # ffn_norm_eps
             None,  # rmsnorm_eps
             None,  # apply_rmsnorm
             None,  # residual_func
@@ -1106,8 +1117,8 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
                 handle2.wait()
         else:
             prev_count = timenorm_prior_count.expand(bsz).contiguous()
-            prev_mean = timenorm_prior_mean.type_as(x).expand(bsz, -1).contiguous()
-            prev_var = timenorm_prior_logv_or_var.type_as(x).expand(bsz, -1).contiguous()
+            prev_mean = timenorm_prior_mean.expand(bsz, -1).float().contiguous()
+            prev_var = timenorm_prior_logv_or_var.expand(bsz, -1).float().contiguous()
 
         # Final Timestep Normalization
         # B x L x D
