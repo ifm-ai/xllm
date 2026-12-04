@@ -22,11 +22,19 @@ from xllm.modules.rotary_positional_embedding import (
     apply_rotary_embedding,
     apply_rotary_embeddings
 )
-from xllm.metrics import health
+from xllm.health_metrics import get_active_health_collector
 
 
 def repeat_kv(x: Tensor, n_rep: int) -> Tensor:
     return repeat(x, 'b l h d -> b l (h n) d', n=n_rep)
+
+
+def _record_query_key_stats(
+    layer_id: Optional[int], xq: Tensor, xk: Tensor, kq: Optional[Tensor] = None,
+) -> None:
+    collector = get_active_health_collector()
+    if collector is not None and layer_id is not None:
+        collector.record_query_key_stats(layer_id, xq, xk, kq=kq)
 
 
 class CausalSoftmaxAttention(nn.Module):
@@ -91,7 +99,7 @@ class CausalSoftmaxAttention(nn.Module):
             xk = torch.cat([xk_rope, xk_nope], dim=-1)
 
         # Record local post-RoPE heads before K is gathered across context ranks.
-        health.record_query_key_stats(self.layer_id, xq, xk)
+        _record_query_key_stats(self.layer_id, xq, xk)
 
         if cache is not None:
             cache_k, cache_v, cache_len = cache
@@ -242,7 +250,7 @@ class CausalSoftdeltaAttention(nn.Module):
             xk = torch.cat([xk_rope, xk_nope], dim=-1)
 
         # Record both local post-RoPE query sets and K before K is gathered across context ranks.
-        health.record_query_key_stats(self.layer_id, xq, xk, kq=kq)
+        _record_query_key_stats(self.layer_id, xq, xk, kq=kq)
 
         if cache is not None:
             assert segments is None
