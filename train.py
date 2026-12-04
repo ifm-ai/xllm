@@ -500,6 +500,8 @@ def main(cfg: TrainerConf):
             train_loss = state.scale * train_loss
 
         train_loss.backward()
+        if ft is not None:  # ft.send_window: the neighbour send may run from here to the next step's start
+            ft.after_backward()
         if enable_health:
             health_collector.record_matrix_norms(model, gradient_scale=state.scale)
 

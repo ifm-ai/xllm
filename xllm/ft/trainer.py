@@ -90,6 +90,7 @@ class FtTrainer:
             # the copies a memory restart restores from passed the GPU check in an earlier generation of this run,
             # with this model on these GPUs: copy from the first step (the check of the first steps still runs)
             self.gpu_peak.allowed = True
+        self.send_window = cfg.ft.send_window
         nic = rail_nic(get_local_rank(), cfg.ft.ucx_net_devices)
         # a send through the GPU's NCCL rail competes with NCCL: pace it; through a NIC NCCL does not use, it goes
         # as fast as it can (measured: no cost to the training)
@@ -131,12 +132,19 @@ class FtTrainer:
         if self.progress is not None:
             self.progress.pause(False)  # the save or eval of the previous step is over
         self.replica.hold_send(False)
+        if self.send_window:
+            self.replica.send_window(False)
 
     def cache_data_refills(self, data_iterator, data_parallel_rank: int):
         """The data loader's refills are kept in this node's memory: a restart reuses them instead of recomputing
         them (minutes at a large buffer_size). One directory per data stream; the ranks reading it share its files."""
         root = job_slot_dir(self.replica.slot_dir) / "data" / f"dp{data_parallel_rank}"
         data_iterator.assembler.refill_cache = RefillCache(root)
+
+    def after_backward(self):
+        """ft.send_window: the neighbour send may run until the next step starts."""
+        if self.send_window:
+            self.replica.send_window(True)
 
     def before_optimizer_step(self):
         """The optimizer step waits for the in-memory copy still reading the parameters and optimizer state."""

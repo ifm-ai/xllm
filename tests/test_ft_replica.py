@@ -79,13 +79,14 @@ def test_close_releases_a_held_send_before_waiting_for_it():
     from xllm.ft.replica import Replica
 
     replica = Replica.__new__(Replica)
-    replica.may_send, replica.registered, replica.setup = threading.Event(), [], None
+    replica.may_send, replica.registered, replica.setup, replica.threads = threading.Event(), [], None, []
+    replica.paused = replica.window_closed = False
     calls = []
     replica.sender = types.SimpleNamespace(hold=lambda hold: calls.append(("hold", hold)),
                                            close=lambda: calls.append(("close",)))
     replica.hold_send(True)  # the shutdown pauses the trainer, which holds the send
     # the copy thread's send ends only once the helper may send again
-    replica.thread = types.SimpleNamespace(join=lambda: calls.append(("join", replica.may_send.is_set())))
+    replica.threads = [types.SimpleNamespace(join=lambda: calls.append(("join", replica.may_send.is_set())))]
     replica.close()
     assert calls == [("hold", True), ("hold", False), ("join", True), ("close",)]
 
@@ -102,7 +103,7 @@ def test_a_failed_copy_is_logged_and_does_not_stop_later_copies(tmp_path):
 
     replica._queue_d2h = failing
     queued = threading.Event()
-    replica._copy(0, pickle.dumps({"step": 7}), [], None, queued, 0.0, {"step": 7, "done": None})
+    replica._copy(0, pickle.dumps({"step": 7}), [], None, queued, 0.0, {"step": 7, "done": None, "send": False})
     assert queued.is_set()  # the optimizer step does not wait forever
     assert replica.busy is False and replica.own_newest == 1  # the slot it wrote last is unchanged
 
@@ -128,8 +129,9 @@ def test_a_forced_copy_stays_pending_while_the_slot_is_busy(monkeypatch, tmp_pat
     replica.k, replica.force_copy, replica.busy, replica.ready, replica.own_newest = 10, True, True, True, 0
     replica.slot_dir, replica.rank, replica.setup = str(tmp_path), 0, object()
     replica.auto, replica.cost, replica.in_flight, replica.pending = False, rep.CopyCost(), False, None
+    replica.peer_of, replica.sending, replica.sending_slot, replica.agreed = None, False, None, None
     started = []
-    replica._start_copy = lambda step, state, slot: started.append((step, slot))
+    replica._start_copy = lambda step, state, slot, send=True: started.append((step, slot))
     monkeypatch.setattr(rep.torch, "tensor", lambda v, **kw: types.SimpleNamespace(tolist=lambda: v))
     monkeypatch.setattr(rep.dist, "all_reduce", lambda t, op=None, group=None: None)
     replica.maybe_copy(3, dict)
@@ -148,6 +150,69 @@ def test_a_forced_copy_stays_pending_while_the_slot_is_busy(monkeypatch, tmp_pat
     replica.force_copy = True
     replica.maybe_copy(6, dict)
     assert started[-1] == (6, 1)  # no dump: into the slot not written last, as usual
+
+
+def test_the_copy_is_agreed_before_the_optimizer_step_and_used_once(monkeypatch, tmp_path):
+    import types
+
+    import xllm.ft.replica as rep
+
+    replica = rep.Replica.__new__(rep.Replica)
+    replica.gpu_peak = types.SimpleNamespace(copies_allowed=True)
+    replica.k, replica.force_copy, replica.busy, replica.ready, replica.own_newest = 1, False, False, True, 0
+    replica.slot_dir, replica.rank, replica.setup = str(tmp_path), 0, object()
+    replica.auto, replica.cost, replica.in_flight, replica.pending, replica.agreed = False, rep.CopyCost(), False, None, None
+    replica.peer_of, replica.sending, replica.sending_slot = None, False, None
+    started, reduced = [], []
+    replica._start_copy = lambda step, state, slot, send=True: started.append((step, slot))
+    monkeypatch.setattr(rep.torch, "tensor", lambda v, **kw: types.SimpleNamespace(tolist=lambda: v))
+    monkeypatch.setattr(rep.dist, "all_reduce", lambda t, op=None, group=None: reduced.append(1))
+    replica.wait_copy()  # before the optimizer step: the one all-reduce of this step
+    replica.maybe_copy(1, dict)
+    assert reduced == [1] and started == [(1, 1)]
+    lease = [rep.lease_path(rep.slot_path(str(tmp_path), "own", 0, s)) for s in (0, 1)]
+    lease[0].parent.mkdir(parents=True)
+    replica.wait_copy()
+    for p in lease:  # a dump leases both slots after the agreement: the step copies nothing of its own
+        p.touch()
+    replica.maybe_copy(2, dict)
+    assert reduced == [1, 1] and started[-1] == (2, None)
+    replica.maybe_copy(3, dict)  # no agreement for this step: agreed here, and both slots are leased
+    assert reduced == [1, 1, 1] and started[-1] == (2, None)
+
+
+def test_copies_go_on_while_a_copy_is_sent_and_never_overwrite_it(monkeypatch, tmp_path):
+    import types
+
+    import xllm.ft.replica as rep
+
+    replica = rep.Replica.__new__(rep.Replica)
+    replica.gpu_peak = types.SimpleNamespace(copies_allowed=True)
+    replica.k, replica.force_copy, replica.busy, replica.ready, replica.own_newest = 1, False, False, True, 0
+    replica.slot_dir, replica.rank, replica.setup = str(tmp_path), 0, object()
+    replica.auto, replica.cost, replica.in_flight, replica.pending = False, rep.CopyCost(), False, None
+    replica.peer_of, replica.sending, replica.sending_slot, replica.agreed = 8, False, None, None
+    started = []
+    replica._start_copy = lambda step, state, slot, send=True: started.append((step, slot, send))
+    agreed = {"sending": 0.0}  # what the other ranks report, MAX-reduced
+    monkeypatch.setattr(rep.torch, "tensor", lambda v, **kw: types.SimpleNamespace(
+        tolist=lambda: v[:5] + [max(v[5], agreed["sending"])]))
+    monkeypatch.setattr(rep.dist, "all_reduce", lambda t, op=None, group=None: None)
+    replica.maybe_copy(1, dict)
+    assert started[-1] == (1, 1, True)  # nothing in flight: copied and sent
+    replica.own_newest, replica.sending, replica.sending_slot = 1, True, 1
+    replica.maybe_copy(2, dict)
+    assert started[-1] == (2, 0, False)  # slot 1 is being sent: copied into slot 0, not sent
+    replica.own_newest = 0
+    replica.maybe_copy(3, dict)
+    assert started[-1] == (3, 0, False)  # slot 1 is still being sent: slot 0 again
+    replica.sending, replica.sending_slot, agreed["sending"] = False, None, 1.0
+    replica.maybe_copy(4, dict)
+    assert started[-1] == (4, 1, False)  # this rank is done, another still sends: not sent, so the ranks stay paired
+    agreed["sending"] = 0.0
+    replica.own_newest = 1
+    replica.maybe_copy(5, dict)
+    assert started[-1] == (5, 0, True)
 
 
 def run_ranks(candidates):
@@ -292,6 +357,41 @@ def test_a_full_slot_dir_fails_the_setup_with_an_error_and_leaves_the_slot_inval
 # ---------------------------------------------------------------- the neighbour copy, two CPU processes
 
 
+def chunked_rank(rank, port, slot_dir, out):
+    """One exchange of many small chunks, more of them on rank 1, held for a while in the middle."""
+    import os
+    import threading
+
+    import torch.distributed as dist
+
+    from xllm.ft.replica import Replica, publish
+    from xllm.ft.sender import Sender
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), SLURM_JOB_ID="5", GLOO_SOCKET_IFNAME="lo",
+                      FT_SEND_CHUNK_BYTES="4096")
+    dist.init_process_group("gloo", rank=rank, world_size=2)
+    r = Replica.__new__(Replica)
+    try:
+        size = [40000, 47000]
+        r.rank, r.slot_dir, r.peer_of, r.peer_src, r.nbytes = rank, slot_dir, 1 - rank, 1 - rank, size[rank]
+        r.sender = Sender(rank, 2, 1 - rank, 1 - rank, "ft_sender")
+        assert r.sender.request({"cmd": "check", "timeout": 30.0}) == {"from_prev": 1, "from_next": 1}
+        r.own = [reserve_slot(slot_path(slot_dir, "own", rank, s), size[rank]) for s in (0, 1)]
+        r.peer = [reserve_slot(slot_path(slot_dir, "peer", 1 - rank, s), size[1 - rank]) for s in (0, 1)]
+        r.peer_newest, r.may_send, r.paused, r.window_closed = None, threading.Event(), False, False
+        r.may_send.set()
+        r.own[0].copy_(torch.arange(size[rank], dtype=torch.int64).remainder(251 - rank).to(torch.uint8))
+        meta = pickle.dumps({"step": 9, "rank": rank})
+        publish(slot_path(slot_dir, "own", rank, 0), meta)
+        r.hold_send(True)  # a save holds the send: chunks 0 and 1 may be in flight, the rest waits
+        threading.Timer(0.3, r.hold_send, (False,)).start()
+        r._exchange(0, meta)
+        out.put((rank, r.peer_newest))
+    finally:
+        r.sender.close()
+        dist.destroy_process_group()
+
+
 def exchange_rank(rank, port, slot_dir, out):
     import os
 
@@ -313,7 +413,7 @@ def exchange_rank(rank, port, slot_dir, out):
         assert r.sender.request({"cmd": "sizes", "nbytes": r.nbytes}) == {"recv_nbytes": 5 - rank}
         r.own = [reserve_slot(slot_path(slot_dir, "own", rank, s), 4 + rank) for s in (0, 1)]
         r.peer = [reserve_slot(slot_path(slot_dir, "peer", 1 - rank, s), 5 - rank) for s in (0, 1)]
-        r.peer_newest, r.may_send = None, __import__("threading").Event()
+        r.peer_newest, r.may_send, r.paused, r.window_closed = None, __import__("threading").Event(), False, False
         r.may_send.set()
         r.own[1].copy_(torch.arange(4 + rank, dtype=torch.uint8) + 10 * (rank + 1))
         meta = pickle.dumps({"step": 3, "rank": rank})
@@ -369,6 +469,34 @@ def test_the_neighbour_copy_lands_in_the_peer_slot_and_a_failed_one_keeps_the_pr
     assert peer(1, 0).read_bytes() == bytes(range(20, 25))
 
 
+@cuda
+def test_an_exchange_of_many_chunks_of_different_counts_arrives_whole(tmp_path, monkeypatch):
+    import socket
+
+    import torch.distributed as dist
+
+    if not dist.is_ucc_available():
+        pytest.skip("torch built without UCC")
+    monkeypatch.setenv("SLURM_JOB_ID", "5")
+    import torch.multiprocessing as mp
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    ctx = mp.get_context("spawn")
+    out = ctx.Queue()
+    procs = [ctx.Process(target=chunked_rank, args=(r, port, str(tmp_path), out)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(90)
+        assert p.exitcode == 0  # a deadlock in the exchange ends in a UCC timeout: the helper aborts
+    assert dict(out.get() for _ in procs) == {0: 0, 1: 0}
+    for owner, size in ((0, 40000), (1, 47000)):  # 10 and 12 chunks of 4096 bytes
+        got = slot_path(str(tmp_path), "peer", owner, 0).read_bytes()
+        assert got == bytes(torch.arange(size, dtype=torch.int64).remainder(251 - owner).to(torch.uint8).tolist())
+
+
 # ---------------------------------------------------------------- the own copy, on a GPU
 
 
@@ -394,7 +522,8 @@ def bare_replica(tmp_path, model, optimizer):
     r.pending, r.busy, r.setup, r.thread, r.may_send = None, False, None, None, __import__("threading").Event()
     r.may_send.set()
     r.last_copy, r.send_fraction, r.k, r.auto, r.cost = None, 0.0, 5, False, CopyCost()
-    r.sender = None
+    r.sender, r.gpu_peak, r.agreed = None, __import__("types").SimpleNamespace(copies_allowed=False), None
+    r.sending, r.sending_slot, r.threads, r.paused, r.window_closed = False, None, [], False, False
     return r
 
 
