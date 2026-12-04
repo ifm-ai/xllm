@@ -8,6 +8,10 @@ from xllm.modules import (
 )
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
+from xllm.models.blocks.gekko_ffn import (
+    gda_num_parameters,
+    gda_non_matmul_flops_per_token,
+)
 
 
 class GekkoMoVABlock(nn.Module):
@@ -118,41 +122,20 @@ class GekkoMoVABlock(nn.Module):
 
     def num_parameters(self):
         model_dim = self.gda.mdim
-        head_dim = self.gda.head_dim
-        v_head_dim = self.gda.v_head_dim
-        n_heads = self.gda.num_heads
-        n_kv_heads = self.gda.num_kv_heads
-        apply_bias_term = self.gda.apply_bias_term
-        conv_width = self.gda.q_conv.kernel_size
-        attn_act_func = self.gda.attn_act_func
         expert_inter_dim = self.moe.inter_dim
         n_shared_experts = self.moe.n_shared_experts
         n_experts = self.moe.n_experts
         n_activated_experts = self.moe.topk
-        # GDA
-        gda_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
-        # AWM forget gate
-        if self.gda.forget_gate:
-            gda_params += (model_dim + 2) * n_kv_heads * head_dim
-        # out proj
-        gda_params += model_dim * n_heads * v_head_dim
-        # bias term
-        gda_params += (n_kv_heads + n_heads) * v_head_dim if apply_bias_term else n_kv_heads * v_head_dim
-        # residual
-        gda_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, n_heads * v_head_dim)
-        # conv params
-        conv_params = conv_width * (n_heads * head_dim + n_kv_heads * (head_dim + v_head_dim))
-        # norm params
-        norm_params = model_dim * (3 if self.apply_rmsnorm else 4) + head_dim * (n_heads + n_kv_heads)
-        if attn_act_func == 'softdelta':
-            gda_params += model_dim * (n_kv_heads * head_dim + n_heads)
-            conv_params += conv_width * n_kv_heads * head_dim
-            norm_params += n_kv_heads * head_dim
-        activated_params = gda_params + conv_params + norm_params
+
+        # GDA (attention, convs, timenorm and qk-norms)
+        gda_params = gda_num_parameters(self.gda, self.residual_func, self.residual_heads)
+        # MoE input norm
+        norm_params = model_dim * (1 if self.apply_rmsnorm else 2)
+        activated_params = gda_params + norm_params
         total_params = activated_params
         # MoVA
-        value_params = model_dim * n_kv_heads * v_head_dim
-        value_bias_params = n_kv_heads * v_head_dim  # the dense wv bias, which MoVA does not have
+        value_params = model_dim * self.gda.num_kv_heads * self.gda.v_head_dim
+        value_bias_params = self.gda.num_kv_heads * self.gda.v_head_dim  # the dense wv bias, which MoVA does not have
         value_router_params = model_dim * self.gda.n_values
         activated_params += value_params * (self.gda.topk - 1) + value_router_params - value_bias_params
         total_params += value_params * (self.gda.n_values - 1) + value_router_params - value_bias_params
@@ -168,37 +151,5 @@ class GekkoMoVABlock(nn.Module):
         return total_params, activated_params
 
     def tflops_per_token(self, seq_len: int):
-        chunk_size = self.gda.chunk_size
-        model_dim = self.gda.mdim
-        head_dim = self.gda.head_dim
-        v_head_dim = self.gda.v_head_dim
-        n_heads = self.gda.num_heads
-        n_kv_heads = self.gda.num_kv_heads
-        conv_width = self.gda.q_conv.kernel_size
-        attn_act_func = self.gda.attn_act_func
-
-        qdim = n_heads * head_dim
-        kdim = n_kv_heads * head_dim
-        vdim = n_kv_heads * v_head_dim
-        hdim = n_heads * v_head_dim
-        # TFLoPs
         _, tflops_per_token = self.num_parameters()
-        # norm flops
-        norm_flops = model_dim * 8 + hdim * 2 + qdim + kdim
-        # conv flops
-        conv_flops = conv_width * (qdim + kdim + vdim) * 2
-        tflops_per_token += norm_flops + conv_flops
-        # SCA flops
-        if attn_act_func == 'softmax':
-            tflops_per_token += (qdim + hdim) * chunk_size * 1.5
-        elif attn_act_func == 'softdelta':
-            tflops_per_token += (qdim + hdim + kdim) * chunk_size * 1.5
-        else:
-            raise ValueError(f"Unknown attention activation function: {attn_act_func}")
-        # AWM flops
-        tflops_per_token += (kdim * 2 + qdim) * v_head_dim
-        # residual
-        # TODO
-        res_flops = 0.0
-
-        return tflops_per_token
+        return tflops_per_token + gda_non_matmul_flops_per_token(self.gda)
