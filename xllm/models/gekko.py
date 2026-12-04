@@ -52,8 +52,6 @@ class Gekko(XLLModel):
         )
         register_role(embed, "weight", "embed")  # xllm/optim/roles.py
         self.embed = wrap(embed)
-        self.causal_conv_width = cfg.causal_conv_width
-        self.apply_bias_term = cfg.apply_bias_term
 
         if self.rope_head_dim > 0:
             self.rope = RotaryEmbedding(self.rope_head_dim, cfg.chunk_size * 16, base=cfg.rope_base)
