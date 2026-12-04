@@ -1,4 +1,5 @@
 import math
+from typing import Tuple
 import numpy as np
 import torch
 from torch import Tensor
@@ -112,11 +113,15 @@ def scan_cema_fwd(
     bos_mask: Tensor,  # B x L
     backend: str
 ):
+    # The sequential backend runs on B x L x D, and its backward takes h0.
+    if backend == 'sequential':
+        y, h = xllm_ops.cema_sequential_scan_fwd(x.transpose(1, 2).contiguous(), p, q, gamma, bos_mask, hx)
+        return y.transpose(1, 2), h, (hx,)
     if backend == 'cub':
         y, h, chunk_decay, chunk_gain = xllm_ops.cema_cub_scan_fwd(x, p, q, gamma, bos_mask, hx)
     else:
         y, h, chunk_decay, chunk_gain = xllm_ops.cema_blelloch_scan_fwd(x, p, q, gamma, bos_mask, hx)
-    return y, h, chunk_decay, chunk_gain
+    return y, h, (chunk_decay, chunk_gain)
 
 
 def scan_cema_recalc(
@@ -138,22 +143,25 @@ def scan_cema_bwd(
     y_grad: Tensor,
     h_grad: Tensor,
     x: Tensor,  # B x D x L
-    chunk_decay: Tensor,
-    chunk_gain: Tensor,
+    states: Tuple[Tensor, ...],  # from scan_cema_fwd
     p: Tensor,  # D x N
     q: Tensor,  # D x N
     gamma: Tensor,  # D x N
     bos_mask: Tensor,  # B x L
     backend: str
 ):
-    if backend == 'cub':
-        x_grad, p_grad, q_grad, gamma_grad, hx_grad = xllm_ops.cema_cub_scan_bwd(
-            y_grad, h_grad, chunk_decay, chunk_gain, x, p, q, gamma, bos_mask
+    if backend == 'sequential':
+        # x, y_grad and x_grad are B x L x D.
+        x_grad, p_grad, q_grad, gamma_grad, hx_grad = xllm_ops.cema_sequential_scan_bwd(
+            y_grad.transpose(1, 2).contiguous(), h_grad, x.transpose(1, 2).contiguous(),
+            p, q, gamma, bos_mask, *states
         )
-    else:
-        x_grad, p_grad, q_grad, gamma_grad, hx_grad = xllm_ops.cema_blelloch_scan_bwd(
-            y_grad, h_grad, chunk_decay, chunk_gain, x, p, q, gamma, bos_mask
-        )
+        return x_grad.transpose(1, 2), hx_grad, p_grad, q_grad, gamma_grad
+    scan_bwd = {
+        'cub': xllm_ops.cema_cub_scan_bwd,
+        'blelloch': xllm_ops.cema_blelloch_scan_bwd,
+    }[backend]
+    x_grad, p_grad, q_grad, gamma_grad, hx_grad = scan_bwd(y_grad, h_grad, *states, x, p, q, gamma, bos_mask)
     return x_grad, hx_grad, p_grad, q_grad, gamma_grad
 
 
@@ -185,13 +193,11 @@ def test(B: int, L: int, D: int, N: int, multi_segment: bool, dtype: str):
 
     y_manual, h_manual = manual_cema(x.double(), hx.cdouble(), p.double(), q.cdouble(), gamma.cdouble(), bos_mask)
 
-    y_manual_flat = y_manual.flatten()
-    num_elem_y = y_manual_flat.shape[0]
+    num_elem_y = y_manual.numel()
     weight_y = torch.randn(num_elem_y, 1, requires_grad=False, dtype=torch.double, device="cuda") / math.sqrt(B * L)
-    loss = y_manual_flat @ weight_y
-    y_manual.retain_grad()
-    loss.backward()
-    y_grad = y_manual.grad.to(pt_dtype)
+    # The reference gradients back-propagate the same rounded y_grad the kernels get.
+    y_grad = weight_y.view_as(y_manual).to(pt_dtype)
+    y_manual.backward(y_grad.double())
     h_grad = torch.zeros(B, D, N, dtype=torch.complex64, device="cuda")
     x_grad = x.grad
     hx_grad = _c2r(hx.grad)
@@ -249,13 +255,13 @@ def test(B: int, L: int, D: int, N: int, multi_segment: bool, dtype: str):
             torch.testing.assert_close(q_mega_grad, q_grad, rtol=rtol, atol=atol)
             print(f"B={B}, L={L}, D={D}, N={N}, multiseg={multi_segment}, dtype={dtype}: pass mega bwd test")
 
-        for backend in ['cub', 'blelloch']:
+        for backend in ['cub', 'blelloch', 'sequential']:
             # scan forward
-            y1_scan, h1_scan, chunk_decay_1, chunk_gain_1 = scan_cema_fwd(
+            y1_scan, h1_scan, states_1 = scan_cema_fwd(
                 x[:, :, :L1], hx, p, q, gamma, bos_mask[:, :L1] if multi_segment else None, backend
             )
 
-            y2_scan, h2_scan, chunk_decay_2, chunk_gain_2 = scan_cema_fwd(
+            y2_scan, h2_scan, states_2 = scan_cema_fwd(
                 x[:, :, L1:], h1_scan, p, q, gamma, bos_mask[:, L1:] if multi_segment else None, backend
             )
 
@@ -268,11 +274,11 @@ def test(B: int, L: int, D: int, N: int, multi_segment: bool, dtype: str):
             # scan re-compute
             if backend == 'cub':
                 y1_recalc, h1_recalc = scan_cema_recalc(
-                    x[:, :, :L1], chunk_decay_1, chunk_gain_1, p, q, gamma, bos_mask[:, :L1] if multi_segment else None, backend
+                    x[:, :, :L1], *states_1, p, q, gamma, bos_mask[:, :L1] if multi_segment else None, backend
                 )
 
                 y2_recalc, h2_recalc = scan_cema_recalc(
-                    x[:, :, L1:], chunk_decay_2, chunk_gain_2, p, q, gamma, bos_mask[:, L1:] if multi_segment else None, backend
+                    x[:, :, L1:], *states_2, p, q, gamma, bos_mask[:, L1:] if multi_segment else None, backend
                 )
 
                 atol = 1e-8
@@ -284,12 +290,12 @@ def test(B: int, L: int, D: int, N: int, multi_segment: bool, dtype: str):
 
             # scan backward
             x2_scan_grad, h1_scan_grad, p2_scan_grad, q2_scan_grad, gamma2_scan_grad = scan_cema_bwd(
-                y_grad[:, :, L1:], h_grad, x[:, :, L1:], chunk_decay_2, chunk_gain_2, p, q, gamma,
+                y_grad[:, :, L1:], h_grad, x[:, :, L1:], states_2, p, q, gamma,
                 bos_mask[:, L1:] if multi_segment else None, backend
             )
 
             x1_scan_grad, hx_scan_grad, p1_scan_grad, q1_scan_grad, gamma1_scan_grad = scan_cema_bwd(
-                y_grad[:, :, :L1], h1_scan_grad, x[:, :, :L1], chunk_decay_1, chunk_gain_1, p, q, gamma,
+                y_grad[:, :, :L1], h1_scan_grad, x[:, :, :L1], states_1, p, q, gamma,
                 bos_mask[:, :L1] if multi_segment else None, backend
             )
 
@@ -323,7 +329,7 @@ def main(seed: int, dtype: str):
     for B in [1, 2, 3, 4, 5, 8]:
         for L in [3, 4, 11, 32, 128, 255, 512, 733, 1024, 4096, 8192, 16384, 32768, 65536]:
             for D in [8, 64, 123, 256, 1024]:
-                for N in [4, 8, 16]:
+                for N in [1, 2, 4, 8, 16]:
                     if B * L * D * N > 65536 * 1024 * 16:
                         continue
                     for multi_seg in [False, True]:

@@ -4,7 +4,9 @@
 #include "ops/ema_hidden.h"
 #include "ops/ema_parameters.h"
 #include "ops/cema_blelloch_scan.h"
+#include "ops/cema_coeffs.h"
 #include "ops/cema_cub_scan.h"
+#include "ops/cema_sequential_scan.h"
 #include "ops/fftconv.h"
 #include "ops/group_rms_norm.h"
 #include "ops/group_layer_norm.h"
@@ -36,7 +38,9 @@ PYBIND11_MODULE(xllm_extension, m) {
   ops::DefineEMAHiddenOp(m_ops);
   ops::DefineEMAParametersOp(m_ops);
   ops::DefineCEMABlellochScanOp(m_ops);
+  ops::DefineCEMACoeffsOp(m_ops);
   ops::DefineCEMACUBScanOp(m_ops);
+  ops::DefineCEMASequentialScanOp(m_ops);
   ops::DefineFFTConvOp(m_ops);
   ops::DefineGroupLayerNormOp(m_ops);
   ops::DefineGroupRMSNormOp(m_ops);
