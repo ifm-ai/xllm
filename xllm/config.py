@@ -1,10 +1,12 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from logging import getLogger
 from typing import Optional
 from pathlib import Path
 from typing import List, Dict
+import math
 import os
 import json
+import math
 
 from xllm.configuration import Config
 from xllm.distributed import (
@@ -80,6 +82,14 @@ class SlurmConf(Config):
 
 
 @dataclass
+class AdamWRoleConf(Config):
+    """One role's AdamW values. None: the configured optim.adamw.* one."""
+    lr: Optional[float] = None  # In place of optim.adamw.lr
+    epsilon: Optional[float] = None  # In place of optim.adamw.epsilon
+    weight_decay: Optional[float] = None  # In place of optim.adamw.weight_decay; 0 turns it off
+
+
+@dataclass
 class AdamWConf(Config):
     # AdamW: every parameter with optimizer=adamw; with optimizer=muon, those Muon does not take (embedding, norms, head).
     lr: float = 1e-3  # learning rate after warmup
@@ -87,9 +97,33 @@ class AdamWConf(Config):
     beta2: float = 0.95
     epsilon: float = 1e-8
     weight_decay: float = 0.1  # decoupled weight decay
+    # Per-role values (optim.optimizer=muon). Modules tag their parameters with a role (register_role,
+    # xllm/optim/roles.py); AdamW then steps one param group per role, each at the values above unless the role
+    # replaces them. All unset: one AdamW group, as before. The Muon matrices are optim.muon's, not a role.
+    # Scaling rules (muP, Complete(d)P) are the launcher's: it sets these, model.embed_multiplier and the init stds.
+    embed: AdamWRoleConf = field(default_factory=AdamWRoleConf)
+    hidden_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # norm gains, biases, gekko's conv kernels in the blocks
+    final_norm: AdamWRoleConf = field(default_factory=AdamWRoleConf)
+    readout: AdamWRoleConf = field(default_factory=AdamWRoleConf)
+
+    def roles(self) -> Dict[str, "AdamWRoleConf"]:
+        """role -> its values, for the roles AdamW steps."""
+        return {f.name: getattr(self, f.name) for f in fields(self)
+                if isinstance(getattr(self, f.name), AdamWRoleConf)}
+
+    def roles_set(self) -> bool:
+        """Whether any role replaces a value; if not, the optimizer keeps its two plain groups."""
+        return any(role != AdamWRoleConf() for role in self.roles().values())
 
     def __post_init__(self):
         assert self.lr >= 0 and self.weight_decay >= 0 and self.epsilon > 0
+        for name, role in self.roles().items():
+            for value_name in ("lr", "weight_decay"):  # 0 is allowed: frozen / no decay
+                value = getattr(role, value_name)
+                if value is not None and not (math.isfinite(value) and value >= 0):
+                    raise ValueError(f"optim.adamw.{name}.{value_name} must be finite and >= 0, got {value}")
+            if role.epsilon is not None and not (math.isfinite(role.epsilon) and role.epsilon > 0):
+                raise ValueError(f"optim.adamw.{name}.epsilon must be finite and > 0, got {role.epsilon}")
 
 
 @dataclass
@@ -125,6 +159,8 @@ class OptimConf(Config):
 
     def __post_init__(self):
         assert self.optimizer in ['adamw', 'muon']
+        assert not self.adamw.roles_set() or self.optimizer == "muon", \
+            "per-role AdamW values (--optim.adamw.<role>.*) require optim.optimizer=muon"
         assert self.scheduler in ['linear', 'cosine', 'constant', 'wsd']
         assert self.warmup >= 0
         if self.scheduler == 'wsd':
@@ -206,7 +242,10 @@ class ModelConf(Config):
     attention_dropout: float = 0.0  # Dropout rate for attention weights after softmax.
 
     swiglu: bool = False  # Whether to use SwiGLU in dense FFN. Otherwise uses SiLU.
-    embed_multiplier: float = 1.0  # Multiplier on the embedding output (the former scale_emb: sqrt(model_dim)).
+    # Multiplier on the embedding output (the former scale_emb: sqrt(model_dim)). Norms that read the residual stream
+    # automatically scale their eps by embed_multiplier^2 so this is an exact reparameterization of scaling every
+    # branch output by 1 / embed_multiplier.
+    embed_multiplier: float = 1.0
     layerwise_ckpt: bool = False  # Whether to enable activation checkpointing for each layer to save memory by recomputing forward during backprop.
 
     fused_block: bool = False  # Whether to use custom fused forward/backward implementations for training blocks; incompatible with layerwise_ckpt.
@@ -229,10 +268,14 @@ class ModelConf(Config):
         layers = [int(layer_id) for layer_id in self.full_attn_layer_list.split(',')]
         return layers
 
+    @property
+    def stream_eps_scale(self) -> float:
+        return self.embed_multiplier * self.embed_multiplier
+
     def __post_init__(self):
         assert self.arch in ['transformer', 'gekko', 'hybrid']
         assert self.ddp_backend in ['fsdp1', 'fsdp2']
-        assert self.embed_multiplier > 0 and self.embed_multiplier != float('inf'), \
+        assert self.embed_multiplier > 0 and math.isfinite(self.stream_eps_scale), \
             f'model.embed_multiplier must be finite and > 0, got {self.embed_multiplier}'
 
         assert self.causal_attn_backend in [None, "swift", "flash", 'xattn']
