@@ -1,4 +1,5 @@
 from logging import getLogger
+from typing import Any, Tuple
 
 import torch
 from torch import nn
@@ -19,6 +20,45 @@ def rescale_grads(model: nn.Module, scale: float):
     for p in p_with_grads:
         assert p.grad is not None  # mypy
         p.grad /= scale
+
+
+def update_loss_scale_and_unscale_grads(
+    model: nn.Module,
+    state: Any,
+    grad_norm: float,
+    loss_rescaling: bool,
+) -> Tuple[bool, float]:
+    """Update dynamic loss scale for the next step and unscale current gradients.
+
+    Unscaling and the returned ``unscaled_grad_norm`` always divide by the
+    scale that was active during ``backward()``, before any scale-up mutation
+    on ``state.scale`` takes effect for the following step.
+    """
+    bwd_scale = state.scale
+    overflow = False
+    if loss_rescaling:
+        if grad_norm > 500.0 or grad_norm != grad_norm:
+            state.scale /= 2
+            state.scale_updates += 1
+            if state.scale < 0.1:
+                raise FloatingPointError(
+                    (
+                        "Minimum loss scale reached ({}). Your loss is probably exploding. "
+                        "Try lowering the learning rate, using gradient clipping or increasing the batch size."
+                    ).format(state.scale)
+                )
+            overflow = True
+        elif grad_norm < 0.05 and state.scale < 4096:
+            state.scale *= 2
+            state.scale_updates += 1
+    else:
+        assert bwd_scale == 1.0
+
+    if overflow:
+        return True, grad_norm / bwd_scale
+
+    rescale_grads(model, scale=bwd_scale)
+    return False, grad_norm / bwd_scale
 
 
 def build_optimizer(model: nn.Module, cfg: OptimConf, total_steps: int, param_dtype: str):

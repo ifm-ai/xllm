@@ -58,7 +58,11 @@ from xllm.utils import (
     collect_provenance,
 )
 from xllm.models import build_model
-from xllm.optim import build_optimizer, rescale_grads, restore_optimizer_config
+from xllm.optim import (
+    build_optimizer,
+    restore_optimizer_config,
+    update_loss_scale_and_unscale_grads,
+)
 from xllm.metrics.monitor import GPUMonitor, Timings
 from xllm.metrics.metric_logger import MetricLogger, build_mlogger
 from xllm.metrics.health import HealthMetricCollector
@@ -465,39 +469,29 @@ def main(cfg: TrainerConf):
             aux_loss = aux_loss / num_aux_loss
             train_loss = train_loss + cfg.moe_aux_loss_coeff * aux_loss
 
+        bwd_scale = state.scale
         if cfg.loss_rescaling:
-            train_loss = state.scale * train_loss
+            train_loss = bwd_scale * train_loss
 
         train_loss.backward()
         if enable_health:
-            health_collector.record_matrix_norms(model, gradient_scale=state.scale)
+            health_collector.record_matrix_norms(model, gradient_scale=bwd_scale)
 
         # grad clip
         s_clip = timer()
         timings.forward_backward += s_clip - s_fwd_bwd
 
-        clip_max_norm = cfg.optim.clip * state.scale
+        clip_max_norm = cfg.optim.clip * bwd_scale
         grad_norm = clip_grad_norm_(fsdp_module=model, max_norm=clip_max_norm)
 
-        # update scale / status
-        overflow = False
-        if cfg.loss_rescaling:
-            # detect inf and nan
-            if grad_norm > 500. or grad_norm != grad_norm:
-                state.scale /= 2
-                state.scale_updates += 1
-                if state.scale < 0.1:
-                    raise FloatingPointError((
-                        'Minimum loss scale reached ({}). Your loss is probably exploding. '
-                        'Try lowering the learning rate, using gradient clipping or increasing the batch size.'
-                    ).format(state.scale))
-
-                overflow = True
-            elif grad_norm < 0.05 and state.scale < 4096:
-                state.scale *= 2
-                state.scale_updates += 1
-        else:
-            assert state.scale == 1.0
+        # update scale for the next step and unscale current gradients with bwd_scale
+        s_optimize = timer()
+        overflow, unscaled_grad_norm = update_loss_scale_and_unscale_grads(
+            model=model,
+            state=state,
+            grad_norm=grad_norm,
+            loss_rescaling=cfg.loss_rescaling,
+        )
 
         if overflow:
             logger.warning('Overflow detected, setting loss scale to: ' + str(state.scale))
@@ -512,10 +506,8 @@ def main(cfg: TrainerConf):
             state.clip_cumulative += 1
 
         # optim step
-        s_optimize = timer()
         timings.grad_clip += s_optimize - s_clip
 
-        rescale_grads(model, scale=state.scale)
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad()
@@ -531,7 +523,7 @@ def main(cfg: TrainerConf):
         if aux_loss is not None:
             aux_loss = aux_loss.item()
             aux_losses.append(aux_loss)
-        grad_norms.append(grad_norm)
+        grad_norms.append(unscaled_grad_norm)
         if cfg.optim.optimizer == "muon":
             # muon and adamw, or with roles muon and one AdamW group per role
             group_lrs = {group.get("role") or group["algorithm"]: float(group["lr"]) for group in optimizer.param_groups}
@@ -555,7 +547,7 @@ def main(cfg: TrainerConf):
                 "max_aux_loss": reduce_scalar(aux_loss, op='max'),
             })
         optim_metrics.update({
-            "g_norm": grad_norm / state.scale,
+            "g_norm": unscaled_grad_norm,
             "clip_cumulative": state.clip_cumulative,
             "n_tokens": n_tokens,
         })
