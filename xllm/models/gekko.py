@@ -23,10 +23,19 @@ from xllm.modules.utils import (
 from xllm.models.xllm import XLLModel
 from xllm.models.blocks import (
     GekkoBlock,
+    GekkoMoEBlock,
+    GekkoMoVABlock,
     GekkoOutputLayer,
 )
 from xllm.utils import get_init_fn
 from xllm.optim.roles import register_role
+
+
+def get_gekko_block_cls(layer_id: int, num_dense_layers: int, num_values: int):
+    """Gekko block for a layer: dense for the first num_dense_layers layers, MoE (or MoVA) after them."""
+    if layer_id < num_dense_layers:
+        return GekkoBlock
+    return GekkoMoVABlock if num_values > 0 else GekkoMoEBlock
 
 
 class Gekko(XLLModel):
@@ -62,7 +71,8 @@ class Gekko(XLLModel):
 
         self.layers = nn.ModuleList()
         for layer_id in range(self.num_layers):
-            layer = GekkoBlock(cfg, layer_id)
+            block_cls = get_gekko_block_cls(layer_id, self.num_dense_layers, self.num_values)
+            layer = block_cls(cfg, layer_id)
             self.layers.append(wrap(layer))
 
         self.output = wrap(GekkoOutputLayer(cfg))

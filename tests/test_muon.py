@@ -149,7 +149,7 @@ def check_model_blocks():
     wo / FFN whole; experts one per expert, shared experts whole."""
     import dataclasses
     from xllm.configuration import ConfStore
-    from xllm.models.gekko import GekkoBlock
+    from xllm.models.gekko import GekkoBlock, GekkoMoEBlock, GekkoMoVABlock
     from xllm.models.transformer import TransformerBlock, TransformerMoEBlock
 
     def expected(parent, attr, shape):
@@ -160,13 +160,18 @@ def check_model_blocks():
             n *= 2
         if type(parent).__name__ == "Expert":
             n = parent.n_experts
+        if attr == "wv" and hasattr(parent, "n_values"):  # MoVA: one block per value projection and kv head
+            n *= parent.n_values
         return row_boxes(shape, n)
 
+    gekko_moe = dict(num_experts=8, num_activated_experts=2, num_shared_experts=1, expert_inter_dim=512)
     # (config, block, overrides, registered weights: the marked ones, plus experts and shared experts)
     # softdelta (ifm #58): no wg; the transformer gets a wr (the per-head forget logits)
     cases = [("k2-horizon-0.9B", TransformerBlock, {}, 7), ("k2-horizon-0.9B", TransformerBlock, {"attn_act_func": "softdelta"}, 8),
              ("gekko-0.9B", GekkoBlock, {}, 8), ("gekko-0.9B", GekkoBlock, {"attn_act_func": "softdelta"}, 8),
-             ("gekko-4B", GekkoBlock, {}, 8), ("k2-horizon-moe-36B-a4B", TransformerMoEBlock, {}, 11)]
+             ("gekko-4B", GekkoBlock, {}, 8), ("k2-horizon-moe-36B-a4B", TransformerMoEBlock, {}, 11),
+             ("gekko-0.9B", GekkoMoEBlock, gekko_moe, 11),
+             ("gekko-0.9B", GekkoMoVABlock, gekko_moe | dict(num_values=4, num_activated_values=2), 11)]
     for name, cls, overrides, n_registered in cases:
         block = cls(dataclasses.replace(ConfStore[name], **overrides), layer_id=0)
         checked = []
