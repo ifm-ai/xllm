@@ -191,14 +191,16 @@ class Gekko(XLLModel):
 # register some models configurations
 # fmt: off
 
-ConfStore["gekko-0.9B"] = ModelConf(arch='gekko', num_layers=28, model_dim=1536, cema_ndim=8, num_heads=8, num_kv_heads=4,
-                                    head_dim=256, v_head_dim=256, rope_head_dim=128, rope_base=500000, chunk_size=4096,
-                                    causal_conv_width=4, causal_conv_weight_normalization=True, ffn_hidden_dim=4096, swiglu=True,
-                                    layernorm_num_groups=2, timenorm_num_groups=24, timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6)
+ConfStore["gekko-0.9B"] = ModelConf(arch='gekko', num_layers=28, chunk_size=4096, model_dim=1536, cema_ndim=8,
+                                    num_heads=8, num_kv_heads=4, head_dim=256, v_head_dim=256,
+                                    rope_head_dim=128, rope_base=500000, ffn_hidden_dim=4096, swiglu=True,
+                                    layernorm_num_groups=2, timenorm_num_groups=24, apply_rmsnorm=True,
+                                    timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6)
 
-ConfStore["gekko-4B"] = ModelConf(arch='gekko', num_layers=36, model_dim=2560, cema_ndim=8, num_heads=32, num_kv_heads=8,
-                                  head_dim=128, v_head_dim=128, rope_head_dim=128, rope_base=500000, chunk_size=4096,
-                                  causal_conv_width=4, causal_conv_weight_normalization=True, ffn_hidden_dim=9216, swiglu=True,
-                                  layernorm_num_groups=4, timenorm_num_groups=40, timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6)
+ConfStore["gekko-4B"] = ModelConf(arch='gekko', num_layers=36, chunk_size=4096, model_dim=2560, cema_ndim=8,
+                                  num_heads=32, num_kv_heads=8, head_dim=128, v_head_dim=128,
+                                  rope_head_dim=128, rope_base=500000, ffn_hidden_dim=9216, swiglu=True,
+                                  layernorm_num_groups=4, timenorm_num_groups=40, apply_rmsnorm=True,
+                                  timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6)
 
 # fmt: on

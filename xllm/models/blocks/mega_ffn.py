@@ -38,6 +38,10 @@ class MegaBlock(nn.Module):
             chunk_size=cfg.chunk_size,
             attn_act_func=cfg.attn_act_func,
             attn_gate_func=cfg.attn_gate_func,
+            apply_causal_conv=cfg.apply_conv_in_sca,
+            causal_conv_width=cfg.causal_conv_width,
+            causal_conv_backend=cfg.causal_conv_backend,
+            causal_conv_weight_normalization=cfg.causal_conv_weight_normalization,
             awm_forget_gate=cfg.apply_awm_gate,
             awm_orthogonal_update=cfg.awm_orthogonal_update,
             cema_backend=cfg.cema_backend,
@@ -107,12 +111,13 @@ class MegaBlock(nn.Module):
     def num_parameters(self):
         model_dim = self.mega.mdim
         cema_ndim = self.mega.cema.ndim
-        conv_width = self.mega.v_conv.kernel_size
         head_dim = self.mega.head_dim
         v_head_dim = self.mega.v_head_dim
         n_heads = self.mega.num_heads
         n_kv_heads = self.mega.num_kv_heads
         apply_bias_term = self.mega.apply_bias_term
+        apply_causal_conv = self.mega.causal_conv
+        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         attn_act_func = self.mega.attn_act_func
         ffn_hidden_dim = self.nffn.hidden_dim
         swiglu = self.nffn.swiglu
@@ -125,7 +130,8 @@ class MegaBlock(nn.Module):
         # out proj
         mega_params += model_dim * n_heads * v_head_dim
         # bias term
-        mega_params += (n_kv_heads + n_heads) * v_head_dim if apply_bias_term else n_kv_heads * v_head_dim
+        if apply_bias_term:
+            mega_params += n_heads * v_head_dim
         # residual
         mega_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, n_heads * v_head_dim)
         # conv params
@@ -150,7 +156,8 @@ class MegaBlock(nn.Module):
         v_head_dim = self.mega.v_head_dim
         n_heads = self.mega.num_heads
         n_kv_heads = self.mega.num_kv_heads
-        conv_width = self.mega.v_conv.kernel_size
+        apply_causal_conv = self.mega.causal_conv
+        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         attn_act_func = self.mega.attn_act_func
 
         qdim = n_heads * head_dim

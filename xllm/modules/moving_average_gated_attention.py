@@ -66,6 +66,7 @@ class MovingAverageGatedAttention(nn.Module):
         attention_dropout: float = 0.0,
         hidden_dropout: float = 0.0,
         cema_backend: str = 'cub',
+        apply_causal_conv: bool = False,
         causal_conv_width: int = 4,
         causal_conv_backend: str = 'triton',
         causal_conv_weight_normalization: bool = True,
@@ -96,6 +97,7 @@ class MovingAverageGatedAttention(nn.Module):
         self.rope_head_dim = self.head_dim if rope_head_dim is None else rope_head_dim
         self.attn_act_func = attn_act_func
         self.apply_bias_term = apply_bias_term
+        self.causal_conv = apply_causal_conv
 
         assert self.num_heads % self.num_kv_heads == 0
         assert 0 <= self.rope_head_dim <= self.head_dim
@@ -173,11 +175,11 @@ class MovingAverageGatedAttention(nn.Module):
         self.v_conv = CausalConv1d(
             vdim,
             causal_conv_width,
-            bias=True,
+            bias=False,
             apply_weight_normalization=causal_conv_weight_normalization,
             activation='silu',
             backend=causal_conv_backend,
-        )
+        ) if apply_causal_conv else None
 
         # qk-norm
         self.query_norm = GroupRMSNorm(
@@ -279,10 +281,13 @@ class MovingAverageGatedAttention(nn.Module):
 
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values); biases,
         # norm gains and the depthwise causal-conv kernels are the blocks' vectors
-        for module in (self.wq, self.wk, self.wv, self.wr, self.timenorm, self.v_conv):
+        for module in (self.wq, self.wk, self.wv, self.wr, self.timenorm):
             register_role(module, "bias", "hidden_vector")
+        # register vector weights
         for module in (self.cema_norm, self.v_conv, self.timenorm, self.query_norm, self.key_norm):
-            register_role(module, "weight", "hidden_vector")
+            if module is not None:
+                register_role(module, "weight", "hidden_vector")
+        # register CEMA params
         for name in ('alpha', 'delta', 'theta', 'gamma'):
             register_role(self.cema, name, "hidden_vector")
 
@@ -301,36 +306,39 @@ class MovingAverageGatedAttention(nn.Module):
         n_groups = self.timenorm.groups_per_partition
         ndim = self.cema.ndim
         dim = self.local_mdim
-        width = self.v_conv.kernel_size - 1
-        cdim = self.local_kv_heads * self.v_head_dim
+        width = self.v_conv.kernel_size - 1 if self.causal_conv else 0
+        cdim = width * self.local_kv_heads * self.v_head_dim
         csize = self.chunk_size
         sdim = self.local_kv_heads * (self.head_dim * 3 + self.v_head_dim)
         adim = self.local_kv_heads * (self.head_dim * self.v_head_dim + self.head_dim + (self.head_dim if self.awm_forget_gate else 0))
         prev_tensor = torch.empty(
-            (bsz, n_groups * 2 + dim * ndim * 2 + width * cdim + csize * sdim + adim),
+            (bsz, n_groups * 2 + dim * ndim * 2 + cdim + csize * sdim + adim),
             dtype=torch.float32, device=x.device, requires_grad=self.training
         )
         prev_tensor = recv_from_prev_context_parallel_region(prev_tensor)
         return prev_tensor
 
     def _pack_prev_tensors(
-        self, prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, memory, log_norm_term
+        self, prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
     ):
         # B x D x N x 2 -> B x (D*N*2)
         h = _c2r(hx).flatten(1)
-        conv_v = conv_state_v.flatten(1)
+        tensors = [prev_mean, prev_var, h]
+        if self.causal_conv:
+            conv_v = conv_state_v.flatten(1)
+            tensors.append(conv_v)
         k1 = prev_sk.flatten(1)
         k2 = prev_aqk.flatten(1)
         k3 = prev_akk.flatten(1)
         v = prev_v.flatten(1)
         m = memory.flatten(1)
         l = log_norm_term.flatten(1)
+        tensors.extend([k1, k2, k3, v, m, l])
         if self.awm_forget_gate:
             g = prev_ag.flatten(1)
-            prev_tensor = torch.cat([prev_mean, prev_var, h, conv_v, k1, k2, k3, v, g, m, l], dim=-1)
-        else:
-            assert prev_ag is None
-            prev_tensor = torch.cat([prev_mean, prev_var, h, conv_v, k1, k2, k3, v, m, l], dim=-1)
+            tensors.append(g)
+
+        prev_tensor = torch.cat(tensors, dim=-1)
         return prev_tensor
 
     def _unpack_prev_tensors(self, x, prev_tensor):
@@ -338,7 +346,7 @@ class MovingAverageGatedAttention(nn.Module):
         n_groups = self.timenorm.groups_per_partition
         ndim = self.cema.ndim
         dim = self.local_mdim
-        width = self.v_conv.kernel_size - 1
+        width = self.v_conv.kernel_size - 1 if self.causal_conv else 0
         csize = self.chunk_size
         n_kv_heads = self.local_kv_heads
         kdim = self.head_dim
@@ -349,19 +357,19 @@ class MovingAverageGatedAttention(nn.Module):
         agsize = n_kv_heads * kdim if self.awm_forget_gate else 0
         msize = n_kv_heads * kdim * vdim
         lntsize = n_kv_heads * kdim
-        prev_mean, prev_var, hx, conv_v, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, mem, lnt = torch.split(
-            prev_tensor, [n_groups, n_groups, 2 * dim * ndim, conv_v_size, ksize, ksize, ksize, vsize, agsize, msize, lntsize], dim=-1
+        prev_mean, prev_var, hx, conv_v, prev_sk, prev_aqk, prev_akk, prev_v, mem, lnt, prev_ag = torch.split(
+            prev_tensor, [n_groups, n_groups, 2 * dim * ndim, conv_v_size, ksize, ksize, ksize, vsize, msize, lntsize, agsize], dim=-1
         )
         hx = _r2c(hx.view(bsz, dim, ndim, 2))
-        conv_v = conv_v.view(bsz, width, n_kv_heads * vdim).to(x)
+        conv_v = conv_v.view(bsz, width, n_kv_heads * vdim).to(x) if self.causal_conv else None
         prev_sk = prev_sk.view(bsz, csize, n_kv_heads, kdim).to(x)
         prev_aqk = prev_aqk.view(bsz, n_kv_heads, csize, kdim).to(x)
         prev_akk = prev_akk.view(bsz, n_kv_heads, csize, kdim).to(x)
         prev_v = prev_v.view(bsz, csize, n_kv_heads, vdim).to(x)
-        prev_ag = prev_ag.view(bsz, n_kv_heads, kdim) if self.awm_forget_gate else None
         mem = mem.view(bsz, n_kv_heads, kdim, vdim).to(x)
         lnt = lnt.view(bsz, n_kv_heads, kdim)
-        return prev_mean, prev_var, hx, conv_v, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, mem, lnt
+        prev_ag = prev_ag.view(bsz, n_kv_heads, kdim) if self.awm_forget_gate else None
+        return prev_mean, prev_var, hx, conv_v, prev_sk, prev_aqk, prev_akk, prev_v, mem, lnt, prev_ag
 
     def forward(
         self,
@@ -390,7 +398,7 @@ class MovingAverageGatedAttention(nn.Module):
             prev_tensor = self._receive_prev_tensors(x)
             (
                 prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk,
-                prev_v, prev_ag, memory, log_norm_term
+                prev_v, memory, log_norm_term, prev_ag
             ) = self._unpack_prev_tensors(x, prev_tensor)
             kv_count = None
             cache_sca, cache_awk, cache_norm = None, None, None
@@ -415,11 +423,15 @@ class MovingAverageGatedAttention(nn.Module):
         # B x D x L
         cema, hx = self.cema(x.transpose(1, 2), hx, bos_mask_curr)
 
+        v = self.wv(x)
         # B x L x V/TP
-        output_final_state = cache is not None or should_send_to_next()
-        v, conv_state_v = self.v_conv(
-            self.wv(x), conv_state_v, bos_mask_curr, output_final_state, deterministic
-        )
+        if self.causal_conv:
+            output_final_state = cache is not None or should_send_to_next()
+            v, conv_state_v = self.v_conv(
+                v, conv_state_v, bos_mask_curr, output_final_state, deterministic
+            )
+        else:
+            v = F.silu(v)
 
         # B x D x L -> B x L x D
         cema = cema.transpose(1, 2)
@@ -468,7 +480,7 @@ class MovingAverageGatedAttention(nn.Module):
         if cache is not None:
             cache_norm = (prev_count.detach(), prev_mean.detach(), prev_var.detach())
             hx = hx.detach()
-            conv_state_v = conv_state_v.detach()
+            conv_state_v = conv_state_v.detach() if self.causal_conv else None
             prev_sk = prev_sk.detach()
             prev_v = prev_v.detach()
             prev_aqk = prev_aqk.detach()
@@ -488,7 +500,7 @@ class MovingAverageGatedAttention(nn.Module):
             if bos_mask is not None:
                 send_to_next_context_parallel_region(prev_count)
             prev_tensor = self._pack_prev_tensors(
-                prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, memory, log_norm_term
+                prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
             )
             prev_tensor = send_to_next_context_parallel_region(prev_tensor)
             attn = attn + prev_tensor.to(attn).mean() * 0

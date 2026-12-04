@@ -214,6 +214,7 @@ class ModelConf(Config):
     causal_conv_backend: str = 'triton'  # triton or fla
     causal_conv_weight_normalization: bool = True  # Whether to apply softmax normalization for causal convolution weights
     apply_conv_in_causal_attn: bool = False  # Whether to apply causal convs on qkv of MHA
+    apply_conv_in_sca: bool = False  # Whether to apply causal conv on value of SCA
     # Initialization
     init_mode: str = 'he'  # he, gaussian, xavier, or none (skipping init)
     init_std: Optional[float] = None  # Init std for gaussian; If None, deriving from input dimensions. he/xavier requires None
