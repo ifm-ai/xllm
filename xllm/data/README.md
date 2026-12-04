@@ -81,8 +81,8 @@ DATA_CFGS=(
 | `global_batch_size` | Alternative to `batch_size`: total batch size across data-parallel ranks; must be divisible by the data-parallel size. |
 | `buffer_size` | Controls the shuffle window: approximately `buffer_size * seq_len` tokens per rank per refill. |
 | `num_workers` | Threads reading and tokenizing different sources; one source is not split across workers. |
-| `packing_type` | `simple` concatenates tokens; `bestfit` uses length-aware packing to reduce padding, keeping documents intact when they fit in one sequence. |
-| `skip_long_docs` | With `bestfit`, `true` skips overlong chat records; text records are still split. |
+| `packing_type` | `simple` concatenates tokens; `bestfit` uses length-aware packing to reduce padding, keeping documents intact when they fit in one sequence. `hybrid` is the same but spreads long documents across sequences (see below). |
+| `skip_long_docs` | With `bestfit` or `hybrid`, `true` skips overlong chat records; text records are still split. |
 
 Set either `batch_size` or `global_batch_size`, not both.
 
@@ -101,9 +101,19 @@ overlap by one token to preserve next-token prediction. Chunks that cannot yet b
 emitted are retained for the next refill. Packed sequences are shuffled before
 training.
 
+`hybrid` keeps everything above except placement. Since a new sequence is
+always the emptiest, it first opens as many sequences as the pending tokens can
+fill (up to the bin limit). Chunks are still taken longest first, but each goes
+into the sequence with the **most** remaining space (worst-fit decreasing),
+unless it fits in a sequence with less than max(2000, 5% of `seq_len`) tokens
+left: then it goes into the fullest such sequence (best-fit). Long documents are
+thus spread across sequences and topped up with short ones, rather than grouped
+with documents of similar length, which balances per-sequence attention cost,
+while the last gaps are closed tightly to keep padding at `bestfit` levels.
+
 This trades buffer memory and refill work for less padding and a wider shuffle
 window, without a full-dataset packing pass. With `log_wandb=true`, training
-already reports `train/padding ratio` and `train/truncation ratio` for `bestfit`.
+already reports `train/padding ratio` and `train/truncation ratio` for `bestfit` and `hybrid`.
 
 ## Output and Resume
 
