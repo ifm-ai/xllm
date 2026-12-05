@@ -219,8 +219,9 @@ class TransformerMoVABlock(nn.Module):
 
         # MoVA
         total_mova_params, activated_mova_params = mova_num_params(
-            model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, n_values, n_activated_values,
-            conv_width, apply_attn_gate, qknorm, self.apply_rmsnorm, self.residual_func, self.residual_heads
+            model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width,
+            n_values, n_activated_values, apply_attn_gate, qknorm,
+            self.apply_rmsnorm, self.residual_func, self.residual_heads
         )
 
         # MoE
@@ -253,8 +254,8 @@ class TransformerMoVABlock(nn.Module):
 
 def mova_num_params(
     model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width,
-    n_values, n_activated_values, apply_attn_gate, qknorm, apply_rmsnorm,
-    residual_func, residual_heads
+    n_values, n_activated_values, apply_attn_gate, qknorm,
+    apply_rmsnorm, residual_func, residual_heads
 ):
     # Norm
     norm_params = model_dim * (1 if apply_rmsnorm else 2)

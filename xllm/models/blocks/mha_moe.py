@@ -249,6 +249,6 @@ def moe_num_params(
     residual_params = num_params_in_residual(residual_func, model_dim, residual_heads, model_dim)
 
     activated_params = shared_expert_params + activated_expert_params + router_params + residual_params + norm_params
-    total_params = shared_expert_params + routed_expert_params + router_params + residual_params +norm_params
+    total_params = shared_expert_params + routed_expert_params + router_params + residual_params + norm_params
 
     return total_params, activated_params
