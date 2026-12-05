@@ -203,7 +203,6 @@ class TransformerMoVABlock(nn.Module):
     def num_parameters(self):
         model_dim = self.mova.mdim
         attn_act_func = self.mova.attn_act_func
-        nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
         head_dim = self.mova.head_dim
         n_heads = self.mova.n_heads
         n_kv_heads = self.mova.n_kv_heads

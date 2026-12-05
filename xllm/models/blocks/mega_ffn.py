@@ -8,6 +8,7 @@ from xllm.modules import (
 )
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
+from xllm.models.blocks.mha_ffn import ffn_num_params
 
 
 class MegaBlock(nn.Module):

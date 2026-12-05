@@ -189,7 +189,6 @@ class TransformerMoEBlock(nn.Module):
     def num_parameters(self):
         model_dim = self.attention.mdim
         attn_act_func = self.attention.attn_act_func
-        nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
         head_dim = self.attention.head_dim
         n_heads = self.attention.n_heads
         n_kv_heads = self.attention.n_kv_heads

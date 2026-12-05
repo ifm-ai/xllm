@@ -9,6 +9,7 @@ from xllm.modules import (
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
 from xllm.models.fused_blocks import GCABlockFunction
+from xllm.models.blocks.mha_moe import moe_num_params
 
 
 class GCABlock(nn.Module):
