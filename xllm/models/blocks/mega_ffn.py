@@ -138,9 +138,6 @@ class MegaBlock(nn.Module):
         conv_params = conv_width * n_kv_heads * v_head_dim
         # norm params
         norm_params = model_dim * (3 if self.apply_rmsnorm else 4) + head_dim * (n_heads + n_kv_heads)
-        if attn_act_func == 'softdelta':
-            mega_params += model_dim * (n_kv_heads * head_dim + n_heads)
-            norm_params += n_kv_heads * head_dim
         # FFN
         ffn_params = model_dim * ffn_hidden_dim * (3 if swiglu else 2)
         ffn_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, ffn_hidden_dim)

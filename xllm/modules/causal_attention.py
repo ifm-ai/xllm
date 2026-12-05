@@ -73,7 +73,6 @@ class CausalSoftmaxAttention(nn.Module):
         xq: Tensor,
         xk: Tensor,
         xv: Tensor,
-        g: Optional[Tensor],
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor],
         segments: Optional[Any],
@@ -219,7 +218,6 @@ class CausalSoftdeltaAttention(nn.Module):
         xq: Tensor,
         xk: Tensor,
         xv: Tensor,
-        g: Optional[Tensor],
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor],
         segments: Optional[Any],
@@ -227,100 +225,7 @@ class CausalSoftdeltaAttention(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tensor, Tensor, int]] = None,
     ):
-        bs, slen, _ = xq.shape
-        xq = rearrange(xq, 'b l (h s) -> b l h s', h=self.n_heads)
-        xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.n_kv_heads)
-        kq = xk[:, :, :, :self.head_dim]
-        xk = xk[:, :, :, self.head_dim:]
-        xv = rearrange(xv, 'b l (k s) -> b l k s', k=self.n_kv_heads)
-
-        if self.nope:
-            assert freqs_cis is None
-        elif self.rope_head_dim == self.head_dim:
-            xq = apply_rotary_embedding(xq, freqs_cis=freqs_cis, backward=False)
-            kq, xk = apply_rotary_embeddings(kq, xk, freqs_cis=freqs_cis, backward=False)
-        elif self.rope_head_dim > 0:
-            xq_rope, xq_nope = torch.split(xq, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1)
-            kq_rope, kq_nope = torch.split(kq, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1)
-            xk_rope, xk_nope = torch.split(xk, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1)
-            xq_rope = apply_rotary_embedding(xq_rope, freqs_cis=freqs_cis, backward=False)
-            kq_rope, xk_rope = apply_rotary_embeddings(kq_rope, xk_rope, freqs_cis=freqs_cis, backward=False)
-            xq = torch.cat([xq_rope, xq_nope], dim=-1)
-            kq = torch.cat([kq_rope, kq_nope], dim=-1)
-            xk = torch.cat([xk_rope, xk_nope], dim=-1)
-
-        # Record both local post-RoPE query sets and K before K is gathered across context ranks.
-        _record_query_key_stats(self.layer_id, xq, xk, kq=kq)
-
-        if cache is not None:
-            assert segments is None
-            cache_k, cache_v, cache_len = cache
-            xk = torch.cat([cache_k, xk], dim=1) if cache_k is not None else xk
-            xv = torch.cat([cache_v, xv], dim=1) if cache_v is not None else xv
-
-            cache_k = xk.detach()
-            cache_v = xv.detach()
-            new_cache = (cache_k, cache_v, cache_len + slen)
-        else:
-            end = (get_context_parallel_rank() + 1) * slen
-            xk = gather_copy_context_parallel_region(xk, dim=1)[:, :end]
-            xv = gather_copy_context_parallel_region(xv, dim=1)[:, :end]
-            cache_len = end - slen
-            new_cache = None
-
-        if self.backend is None:
-            n_rep = self.n_heads // self.n_kv_heads
-            kq = repeat_kv(kq, n_rep)
-            xk = repeat_kv(xk, n_rep)
-            xv = repeat_kv(xv, n_rep)
-
-            xq = rearrange(xq, 'b l h d -> b h l d')
-            kq = rearrange(kq, 'b l h d -> b h l d')
-            xk = rearrange(xk, 'b l h d -> b h d l')
-            xv = rearrange(xv, 'b l h d -> b h l d')
-            # B x L1 x L2
-            full_inf = torch.full((bs, slen, slen + cache_len), float("-inf"), device=xq.device)
-            attn_mask1 = torch.triu(full_inf, diagonal=cache_len + 1).type_as(xq)
-            attn_mask2 = torch.triu(full_inf, diagonal=cache_len).type_as(xq)
-            if segments is not None:
-                attn_mask1 = attn_mask1.masked_fill(segments, value=float("-inf"))
-                attn_mask2 = attn_mask2.masked_fill(segments, value=float("-inf"))
-            # B x L1 x 1
-            all_inf = torch.all(attn_mask2.isinf(), dim=2, keepdim=True)
-            attn_mask2 = attn_mask2.masked_fill(all_inf, value=0.0)
-            # B x H x L1 x L2
-            scores1 = torch.matmul(xq, xk) * self.scale
-            scores2 = torch.matmul(kq, xk) * self.scale
-            scores1 = scores1 + attn_mask1.unsqueeze(1)
-            scores2 = scores2 + attn_mask2.unsqueeze(1)
-            scores1 = F.softmax(scores1, dim=-1, dtype=torch.float32).to(xq)
-            scores2 = F.softmax(scores2, dim=-1, dtype=torch.float32).to(kq)
-            scores2 = scores2 * torch.logical_not(all_inf).to(kq).unsqueeze(1)
-            scores1 = memory_efficient_dropout(scores1, self.dropout, self.training)
-            scores2 = memory_efficient_dropout(scores2, self.dropout, self.training)
-            # B x H x L x D -> B x L x H x D
-            out1 = rearrange(torch.matmul(scores1, xv), 'b h l d -> b l h d')
-            out2 = rearrange(torch.matmul(scores2, xv), 'b h l d -> b l h d')
-            out2 = out2 * rearrange(torch.sigmoid(g), 'b l h -> b l h 1')
-            output = out1 - out2
-        elif self.backend == 'xattn':
-            if segments is not None:
-                segidx, total_seqlen_k = segments
-                xk = xk[:, -total_seqlen_k:]
-                xv = xv[:, -total_seqlen_k:]
-                bos_mask = bos_mask[:, -total_seqlen_k:]
-                segidx = segidx[:, -total_seqlen_k:]
-            else:
-                segidx = None
-
-            output = xattn_softdelta_attn(
-                xq, kq, xk, xv, g, self.scale, bos_mask, segidx, stability_control, deterministic
-            )
-        else:
-            raise ValueError(f"Unknown softdelta attention backend: {self.backend}")
-
-        output = rearrange(output, 'b l h d -> b l (h d)')
-        return output, new_cache
+        raise NotImplementedError
 
     def extra_repr(self) -> str:
         return 'heads={}, kv_heads={}, head_dim={}, rope_head_dim={}, backend={}'.format(

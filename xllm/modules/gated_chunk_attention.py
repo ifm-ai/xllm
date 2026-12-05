@@ -137,10 +137,9 @@ class GatedChunkAttention(nn.Module):
             init_method=init_fn
         )
         # key & value projections
-        nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
         self.wk = ColumnParallelLinear(
             mdim,
-            kdim * nk,
+            kdim,
             bias=False,
             input_is_parallel=False,
             disable_input_reduce=True,
@@ -167,7 +166,7 @@ class GatedChunkAttention(nn.Module):
             backend=causal_conv_backend,
         )
         self.k_conv = CausalConv1d(
-            kdim * nk,
+            kdim,
             causal_conv_width,
             bias=False,
             apply_weight_normalization=causal_conv_weight_normalization,
@@ -192,18 +191,17 @@ class GatedChunkAttention(nn.Module):
             memory_efficient=False,
         )
         self.key_norm = GroupRMSNorm(
-            kdim * nk,
-            num_groups=self.num_kv_heads * nk,
+            kdim,
+            num_groups=self.num_kv_heads,
             elementwise_affine=True,
             eps=rmsnorm_eps,
             memory_efficient=False,
         )
 
         # attention gate projection
-        rdim = {"softmax": hdim, "softdelta": hdim + self.num_heads}[attn_act_func]
         self.wr = ColumnParallelLinear(
             mdim,
-            rdim,
+            hdim,
             bias=apply_bias_term,
             input_is_parallel=False,
             disable_input_reduce=True,
@@ -278,17 +276,22 @@ class GatedChunkAttention(nn.Module):
         register_muon(self.wq, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wv, layout="(h d) m", fan_out="d", fan_in="m", d=self.v_head_dim, tp_dim=0)
-        register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=rdim // self.num_heads, tp_dim=0)
+        register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=self.v_head_dim, tp_dim=0)
         if self.forget_gate is not None:
             register_muon(self.forget_gate, layout="m (h d)", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wo, tp_dim=1)
 
-        # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values); biases,
-        # norm gains and the depthwise causal-conv kernels are the blocks' vectors
-        for module in (self.wv, self.wr, self.q_conv, self.k_conv, self.v_conv, self.timenorm):
-            register_role(module, "bias", "hidden_vector")
-        for module in (self.q_conv, self.k_conv, self.v_conv, self.timenorm, self.query_norm, self.key_norm):
-            register_role(module, "weight", "hidden_vector")
+        # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
+        register_role(self.timenorm, "weight", "hidden_vector")
+        register_role(self.timenorm, "bias", "hidden_vector")
+        # register qknorm weights as hidden vectors
+        register_role(self.query_norm, "weight", "hidden_vector")
+        register_role(self.key_norm, "weight", "hidden_vector")
+        # bias in wr
+        register_role(self.wr, "bias", "hidden_vector")
+        # alphabet in AWM forget gate
+        if self.forget_gate is not None:
+            register_role(self.forget_gate, "alphabet", "hidden_vector")
 
     def _receive_prev_count(self, x, bos_mask):
         bsz, seq_len, _ = x.size()
@@ -451,14 +454,6 @@ class GatedChunkAttention(nn.Module):
         sk = self.key_norm(xk)
 
         r = self.wr(mx)
-        g = None
-        if self.attn_act_func == 'softdelta':
-            rg = rearrange(r, 'b l (h v) -> b l h v', h=self.local_heads)
-            # B x L x H*V
-            r = rearrange(rg[:, :, :, :self.v_head_dim], 'b l h v -> b l (h v)')
-            # B x L x H
-            g = rg[:, :, :, -1]
-
         if self.attn_gate_fn == "silu":
             r = F.silu(r)
         elif self.attn_gate_fn == "softplus":
@@ -485,7 +480,7 @@ class GatedChunkAttention(nn.Module):
         prev_av = prev_v.transpose(1, 2) if prev_v is not None else None
         # SCA
         sca, prev_sk, prev_v = self.sliding_chunk_attention(
-            sq, sk, v, g, freqs_cis, prev_sk, prev_sv,
+            sq, sk, v, freqs_cis, prev_sk, prev_sv,
             bos_mask, segment_idx, stability_control, deterministic
         )
         # AWM

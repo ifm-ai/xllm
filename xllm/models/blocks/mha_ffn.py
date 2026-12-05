@@ -170,11 +170,13 @@ class TransformerBlock(nn.Module):
         ffn_hidden_dim = self.nffn.hidden_dim
         swiglu = self.nffn.swiglu
 
+        # MHA
         mha_params = mha_num_params(
             model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, apply_attn_gate,
             qknorm, self.apply_rmsnorm, self.residual_func, self.residual_heads
         )
 
+        # FFN
         ffn_params = ffn_num_params(
             model_dim, ffn_hidden_dim, swiglu, self.apply_rmsnorm, self.residual_func, self.residual_heads
         )
@@ -203,18 +205,15 @@ def mha_num_params(
     model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width,
     apply_attn_gate, qknorm, apply_rmsnorm, residual_func, residual_heads
 ):
-    nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
     # MHA
-    attn_params = model_dim * (n_heads * 2 + n_kv_heads * (nk + 1)) * head_dim
-    if attn_act_func == 'softdelta':
-        attn_params += model_dim * n_heads
+    attn_params = model_dim * (n_heads * 2 + n_kv_heads * 2) * head_dim
     if apply_attn_gate:
         attn_params += model_dim * n_heads * head_dim
     attn_params += num_params_in_residual(residual_func, model_dim, residual_heads, n_heads * head_dim)
     # Norm
     norm_params = model_dim * (1 if apply_rmsnorm else 2)
     if qknorm:
-        norm_params += (n_heads + n_kv_heads * nk) * head_dim
+        norm_params += (n_heads + n_kv_heads) * head_dim
     # conv params
     conv_params = conv_width * (n_heads * head_dim + 2 * n_kv_heads * head_dim)
 
@@ -243,8 +242,7 @@ def mha_non_matmul_flops_per_token(
     if attn_act_func == 'softmax':
         tflops_per_token = n_heads * head_dim * seq_len
     elif attn_act_func == 'softdelta':
-        tflops_per_token = model_dim * n_heads
-        tflops_per_token += (n_heads + n_kv_heads) * head_dim * seq_len  # qkv - kkv
+        tflops_per_token = (n_heads + n_kv_heads) * head_dim * seq_len  # qkv - kkv
     else:
         raise ValueError(f"Unknown attention activation function: {attn_act_func}")
 

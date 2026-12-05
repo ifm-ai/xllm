@@ -129,10 +129,9 @@ class MultiheadAttention(nn.Module):
         )
 
         # key & value projections
-        nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
         self.wk = ColumnParallelLinear(
             mdim,
-            self.n_kv_heads * self.head_dim * nk,
+            self.n_kv_heads * self.head_dim,
             bias=False,
             input_is_parallel=False,
             disable_input_reduce=True,
@@ -161,7 +160,7 @@ class MultiheadAttention(nn.Module):
         ) if apply_causal_conv else None
 
         self.k_conv = CausalConv1d(
-            self.n_kv_heads * self.head_dim * nk,
+            self.n_kv_heads * self.head_dim,
             causal_conv_width,
             bias=False,
             apply_weight_normalization=causal_conv_weight_normalization,
@@ -188,26 +187,23 @@ class MultiheadAttention(nn.Module):
         ) if self.qknorm else None
 
         self.key_norm = GroupRMSNorm(
-            self.n_kv_heads * self.head_dim * nk,
-            num_groups=self.n_kv_heads * nk,
+            self.n_kv_heads * self.head_dim,
+            num_groups=self.n_kv_heads,
             elementwise_affine=True,
             eps=rmsnorm_eps,
             memory_efficient=False,
         ) if self.qknorm else None
 
         # attention gate projection
-        rdim = {"softmax": 0, "softdelta": self.n_heads}[attn_act_func]
-        if self.apply_attn_gate:
-            rdim += self.n_heads * self.head_dim
         self.wr = ColumnParallelLinear(
             mdim,
-            rdim,
+            self.n_heads * self.head_dim,
             bias=False,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
             init_method=init_fn
-        ) if rdim > 0 else None
+        ) if apply_attn_gate > 0 else None
 
         if self.attn_act_func == "softmax":
             causal_attention_cls = CausalSoftmaxAttention
@@ -247,7 +243,7 @@ class MultiheadAttention(nn.Module):
         for w in (self.wq, self.wk, self.wv):
             register_muon(w, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         if self.wr is not None:
-            register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=rdim // self.n_heads, tp_dim=0)
+            register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wo, tp_dim=1)
 
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
@@ -360,27 +356,23 @@ class MultiheadAttention(nn.Module):
             xq = self.query_norm(xq)
             xk = self.key_norm(xk)
 
-        if self.wr is not None:
-            rg = rearrange(self.wr(x), 'b l (h s) -> b l h s', h=self.local_heads)
-            # B x L x H*S
-            r = rearrange(rg[:, :, :, :self.head_dim], 'b l h s -> b l (h s)') if self.apply_attn_gate else None
-            # B x L x H
-            g = rg[:, :, :, -1] if self.attn_act_func == 'softdelta' else None
-        else:
-            r = g = None
-
-        # B x L x (H*S)
-        attn, cache_attn = self.causal_attention(
-            xq, xk, xv, g, None if self.nope else freqs_cis,
-            bos_mask, segments, stability_control, deterministic, cache_attn
-        )
         if self.apply_attn_gate:
+            r = self.wr(x)
             if self.attn_gate_fn == "silu":
                 r = F.silu(r)
             elif self.attn_gate_fn == "softplus":
                 r = F.softplus(r, beta=math.log(2))
             else:
                 raise ValueError(f"Unknown attention gate function {self.attn_gate_fn}")
+        else:
+            r = None
+
+        # B x L x (H*S)
+        attn, cache_attn = self.causal_attention(
+            xq, xk, xv, None if self.nope else freqs_cis,
+            bos_mask, segments, stability_control, deterministic, cache_attn
+        )
+        if self.apply_attn_gate:
             attn = attn * r
 
         attn = memory_efficient_dropout(attn, self.hidden_dropout, self.training)
