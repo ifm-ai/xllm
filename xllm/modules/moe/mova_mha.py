@@ -1,7 +1,7 @@
 from typing import Optional, Tuple, Any
 import math
 import torch
-from torch import nn, Tensor
+from torch import Tensor
 import torch.nn.functional as F
 from einops import rearrange
 
@@ -411,8 +411,3 @@ class MoVAttention(MultiheadAttention):
             self.permutation_backend, self.attn_gate_fn if self.apply_attn_gate else None,
             self.init_mode, self.init_std
         )
-
-
-def mova_layer_ids(model: nn.Module) -> list[int]:
-    """Decoder layers that hold MoVA attention, read from the built (possibly FSDP-wrapped) model."""
-    return sorted(module.layer_id for module in model.modules() if isinstance(module, MoVAttention))
