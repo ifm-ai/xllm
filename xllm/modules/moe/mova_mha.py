@@ -367,7 +367,7 @@ class MoVAttention(MultiheadAttention):
             xk = self.key_norm(xk)
 
         if self.apply_attn_gate:
-            r = self.wr(x)
+            r = self.wr(mx)
             if self.attn_gate_fn == "silu":
                 r = F.silu(r)
             elif self.attn_gate_fn == "softplus":
