@@ -145,8 +145,8 @@ class GekkoMoVABlock(nn.Module):
         fgate = self.mega.awm_forget_gate
         apply_causal_conv = self.mega.causal_conv
         conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
-        n_values = self.mova.n_values
-        n_activated_values = self.mova.topk
+        n_values = self.mega.n_values
+        n_activated_values = self.mega.topk
         attn_act_func = self.mega.attn_act_func
         expert_inter_dim = self.moe.inter_dim
         n_shared_experts = self.moe.n_shared_experts
