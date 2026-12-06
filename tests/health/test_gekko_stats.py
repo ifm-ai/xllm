@@ -8,7 +8,7 @@ from tests.health.helpers import stats
 from xllm.config import ModelConf
 from xllm.distributed import FullyShardedDataParallel
 from xllm.health_metrics import HealthMetricCollector
-from xllm.models.gekko import GekkoBlock
+from xllm.models.gekko import GCABlock
 
 # The Gekko hooks run inside fused CUDA kernels, so the statistics tests feed the collector exactly the
 # tensors the hooks pass, shaped (batch, seq, heads, head_dim); the norm tests use a real GekkoBlock.
@@ -192,14 +192,14 @@ def _gekko_block(**overrides):
     )
     cfg.update(overrides)
     torch.manual_seed(0)
-    return GekkoBlock(ModelConf(**cfg), layer_id=0)
+    return GCABlock(ModelConf(**cfg), layer_id=0)
 
 
 def _shard_block(block, backend, monkeypatch):
     """Shard one decoder layer. FSDP1 builds its handles on the first forward, so run an identity one."""
     if backend == "fsdp1":
         wrapped = FullyShardedDataParallel(block, device_id=torch.device("cpu"))
-        monkeypatch.setattr(GekkoBlock, "forward", lambda self, x, *args, **kwargs: (x, None, None))
+        monkeypatch.setattr(GCABlock, "forward", lambda self, x, *args, **kwargs: (x, None, None))
         wrapped(torch.zeros(1, 4, 8))
         return wrapped
     from torch.distributed.device_mesh import init_device_mesh
@@ -242,7 +242,7 @@ def test_gekko_weight_norms_cover_every_present_parameter(monkeypatch, backend, 
 @pytest.mark.usefixtures("single_process_group")
 def test_a_missing_required_gekko_parameter_is_an_error(monkeypatch):
     block = _gekko_block()
-    block.gda.q_conv.register_parameter("weight", None)
+    block.gca.q_conv.register_parameter("weight", None)
 
     with pytest.raises(RuntimeError, match="Expected 16 matrix parameters for layer 0, found 15"):
         _weight_norms(_shard_block(block, "fsdp2", monkeypatch))

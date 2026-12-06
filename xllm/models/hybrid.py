@@ -26,6 +26,8 @@ from xllm.models.blocks import (
     TransformerMoEBlock,
     TransformerMoVABlock,
     GekkoBlock,
+    GekkoMoEBlock,
+    GekkoMoVABlock,
     GekkoOutputLayer
 )
 from xllm.models.transformer import Transformer
@@ -57,8 +59,6 @@ class HybridGekko(XLLModel):
         )
         register_role(embed, "weight", "embed")  # xllm/optim/roles.py
         self.embed = wrap(embed)
-        self.causal_conv_width = cfg.causal_conv_width
-        self.apply_bias_term = cfg.apply_bias_term
 
         if self.rope_head_dim > 0:
             self.rope = RotaryEmbedding(self.rope_head_dim, cfg.chunk_size * 16, base=cfg.rope_base)
@@ -78,7 +78,8 @@ class HybridGekko(XLLModel):
             block_cls = TransformerBlock if layer_id < self.num_dense_layers else \
                 (TransformerMoVABlock if self.num_values > 0 else TransformerMoEBlock)
         else:
-            block_cls = GekkoBlock
+            block_cls = GekkoBlock if layer_id < self.num_dense_layers else \
+                (GekkoMoVABlock if self.num_values > 0 else GekkoMoEBlock)
         return block_cls
 
     def forward(
@@ -244,30 +245,27 @@ class HybridGekko(XLLModel):
 
 ConfStore["hybrid-gekko-0.9B"] = ModelConf(
     arch='hybrid', num_layers=28, full_attn_layer_list='7,17,27', chunk_size=4096, model_dim=1536,
-    num_heads=8, num_kv_heads=4, head_dim=256, v_head_dim=256, qknorm=True,
-    apply_attn_gate=True, attn_gate_func='softplus', apply_conv_in_causal_attn=True,
-    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
-    causal_conv_width=4, causal_conv_weight_normalization=True, ffn_hidden_dim=4096, swiglu=True,
+    cema_ndim=8, num_heads=8, num_kv_heads=4, head_dim=256, v_head_dim=256, qknorm=True,
+    apply_attn_gate=True, attn_gate_func='softplus', apply_nope_in_causal_attn=True,
+    rope_head_dim=128, rope_base=500000, ffn_hidden_dim=4096, swiglu=True,
     layernorm_num_groups=2, timenorm_num_groups=24, apply_rmsnorm=True,
     timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
 )
 
 ConfStore["hybrid-gekko-4B"] = ModelConf(
     arch='hybrid', num_layers=36, full_attn_layer_list='8,17,26,35', chunk_size=4096, model_dim=2560,
-    num_heads=32, num_kv_heads=8, head_dim=128, v_head_dim=128, qknorm=True,
-    apply_attn_gate=True, attn_gate_func='softplus', apply_conv_in_causal_attn=True,
-    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
-    causal_conv_width=4, causal_conv_weight_normalization=True, ffn_hidden_dim=9216, swiglu=True,
-    layernorm_num_groups=2, timenorm_num_groups=40, apply_rmsnorm=True,
+    cema_ndim=8, num_heads=32, num_kv_heads=8, head_dim=128, v_head_dim=128, qknorm=True,
+    apply_attn_gate=True, attn_gate_func='softplus', apply_nope_in_causal_attn=True,
+    rope_head_dim=128, rope_base=500000, ffn_hidden_dim=9216, swiglu=True,
+    layernorm_num_groups=4, timenorm_num_groups=40, apply_rmsnorm=True,
     timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
 )
 
 ConfStore["hybrid-gekko-7B"] = ModelConf(
     arch='hybrid', num_layers=46, chunk_size=4096, full_attn_layer_list='5,15,25,35,45', model_dim=3584,
-    num_heads=40, num_kv_heads=8, head_dim=128, v_head_dim=128, qknorm=True,
-    apply_attn_gate=True, attn_gate_func='softplus', apply_conv_in_causal_attn=True,
-    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
-    causal_conv_width=4, causal_conv_weight_normalization=True, ffn_hidden_dim=8192, swiglu=True,
+    cema_ndim=8, num_heads=40, num_kv_heads=8, head_dim=128, v_head_dim=128, qknorm=True,
+    apply_attn_gate=True, attn_gate_func='softplus', apply_nope_in_causal_attn=True,
+    rope_head_dim=128, rope_base=500000, ffn_hidden_dim=8192, swiglu=True,
     layernorm_num_groups=4, timenorm_num_groups=56, apply_rmsnorm=True,
     timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
 )

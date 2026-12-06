@@ -1,7 +1,10 @@
 from .mha_ffn import TransformerBlock
 from .mha_moe import TransformerMoEBlock
-from .mova import TransformerMoVABlock
-from .gekko_ffn import GekkoBlock
+from .mova_mha import TransformerMoVABlock
+from .gca_ffn import GCABlock
+from .mega_ffn import GekkoBlock
+from .mega_moe import GekkoMoEBlock
+from .mova_mega import GekkoMoVABlock
 from .llm_head import (
     TransformerOutputLayer,
     GekkoOutputLayer

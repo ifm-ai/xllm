@@ -9,6 +9,10 @@ from xllm.modules import (
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
 from xllm.models.fused_blocks import TransformerMoEBlockFunction
+from xllm.models.blocks.mha_ffn import (
+    mha_num_params,
+    mha_non_matmul_flops_per_token
+)
 
 
 class TransformerMoEBlock(nn.Module):
@@ -185,7 +189,6 @@ class TransformerMoEBlock(nn.Module):
     def num_parameters(self):
         model_dim = self.attention.mdim
         attn_act_func = self.attention.attn_act_func
-        nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
         head_dim = self.attention.head_dim
         n_heads = self.attention.n_heads
         n_kv_heads = self.attention.n_kv_heads
@@ -198,29 +201,19 @@ class TransformerMoEBlock(nn.Module):
         n_activated_experts = self.moe.topk
 
         # MHA
-        attn_params = model_dim * (n_heads * 2 + n_kv_heads * (nk + 1)) * head_dim
-        if attn_act_func == 'softdelta':
-            attn_params += model_dim * n_heads
-        if apply_attn_gate:
-            attn_params += model_dim * n_heads * head_dim
-        attn_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, n_heads * head_dim)
-        # Norm
-        norm_params = model_dim * (2 if self.apply_rmsnorm else 4)
-        if qknorm:
-            norm_params += (n_heads + n_kv_heads * nk) * head_dim
-        # conv params
-        conv_params = conv_width * (n_heads * head_dim + 2 * n_kv_heads * head_dim)
+        mha_params = mha_num_params(
+            model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, apply_attn_gate,
+            qknorm, self.apply_rmsnorm, self.residual_func, self.residual_heads
+        )
 
-        activated_params = attn_params + norm_params + conv_params
-        total_params = activated_params
         # MoE
-        shared_expert_params = model_dim * expert_inter_dim * n_shared_experts * 3
-        routed_expert_params = model_dim * expert_inter_dim * n_experts * 3
-        activated_expert_params = model_dim * expert_inter_dim * n_activated_experts * 3
-        router_params = model_dim * n_experts
-        residual_params = num_params_in_residual(self.residual_func, model_dim, self.residual_heads, model_dim)
-        activated_params += shared_expert_params + activated_expert_params + router_params + residual_params
-        total_params += shared_expert_params + routed_expert_params + router_params
+        total_moe_params, activated_moe_params = moe_num_params(
+            model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
+            self.apply_rmsnorm, self.residual_func, self.residual_heads
+        )
+
+        activated_params = mha_params + activated_moe_params
+        total_params = mha_params + total_moe_params
 
         return total_params, activated_params
 
@@ -233,25 +226,28 @@ class TransformerMoEBlock(nn.Module):
         qknorm = self.attention.qknorm
         conv_width = self.attention.q_conv.kernel_size if self.apply_causal_conv else 0
 
-        qdim = n_heads * head_dim
-        kdim = vdim = n_kv_heads * head_dim
-
         _, tflops_per_token = self.num_parameters()
-        if attn_act_func == 'softmax':
-            tflops_per_token += n_heads * head_dim * seq_len
-        elif attn_act_func == 'softdelta':
-            tflops_per_token += model_dim * n_heads
-            tflops_per_token += (n_heads + n_kv_heads) * head_dim * seq_len  # qkv - kkv
-        else:
-            raise ValueError(f"Unknown attention activation function: {attn_act_func}")
-
-        # norm flops
-        norm_flops = model_dim * 2 + ((qdim + kdim) if qknorm else 0)
-        # conv flops
-        conv_flops = conv_width * (qdim + kdim + vdim) * 2
-        tflops_per_token += norm_flops + conv_flops
-        # residual
-        # TODO
-        res_flops = 0.0
-
+        tflops_per_token = tflops_per_token + mha_non_matmul_flops_per_token(
+            seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads,
+            conv_width, qknorm, self.residual_func, self.residual_heads
+        )
         return tflops_per_token
+
+
+def moe_num_params(
+    model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
+    apply_rmsnorm, residual_func, residual_heads
+):
+    # Norm
+    norm_params = model_dim * (1 if apply_rmsnorm else 2)
+    # MoE
+    shared_expert_params = model_dim * expert_inter_dim * n_shared_experts * 3
+    routed_expert_params = model_dim * expert_inter_dim * n_experts * 3
+    activated_expert_params = model_dim * expert_inter_dim * n_activated_experts * 3
+    router_params = model_dim * n_experts
+    residual_params = num_params_in_residual(residual_func, model_dim, residual_heads, model_dim)
+
+    activated_params = shared_expert_params + activated_expert_params + router_params + residual_params + norm_params
+    total_params = shared_expert_params + routed_expert_params + router_params + residual_params + norm_params
+
+    return total_params, activated_params

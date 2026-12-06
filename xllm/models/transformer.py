@@ -57,8 +57,6 @@ class Transformer(XLLModel):
             self.rope = RotaryEmbedding(self.rope_head_dim, cfg.chunk_size * 16, base=cfg.rope_base)
         else:
             self.rope = None
-        self.qknorm = cfg.qknorm
-        self.apply_attn_gate = cfg.apply_attn_gate
 
         self.layers = nn.ModuleList()
         for layer_id in range(self.num_layers):

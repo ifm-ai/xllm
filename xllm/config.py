@@ -206,11 +206,15 @@ class ModelConf(Config):
     moe_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected experts. None means no scaling
     moe_expert_backend: str = 'torch'  # sequential, nested, torch, or te
     moe_permutation_backend: str = 'triton'  # Token permutation and unpermutation backend: torch or triton
+    # CEMA
+    cema_ndim: int = 16
+    cema_backend: str = 'cub'
     # Causal conv1d
     causal_conv_width: int = 4  # Width of Q/K/V causal convolution kernel in Gekko. Currently supports 1-4 tokens
     causal_conv_backend: str = 'triton'  # triton or fla
     causal_conv_weight_normalization: bool = True  # Whether to apply softmax normalization for causal convolution weights
     apply_conv_in_causal_attn: bool = False  # Whether to apply causal convs on qkv of MHA
+    apply_conv_in_sca: bool = False  # Whether to apply causal conv on value of SCA
     # Initialization
     init_mode: str = 'he'  # he, gaussian, xavier, or none (skipping init)
     init_std: Optional[float] = None  # Init std for gaussian; If None, deriving from input dimensions. he/xavier requires None

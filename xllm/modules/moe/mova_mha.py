@@ -1,7 +1,7 @@
 from typing import Optional, Tuple, Any
 import math
 import torch
-from torch import nn, Tensor
+from torch import Tensor
 import torch.nn.functional as F
 from einops import rearrange
 
@@ -22,23 +22,24 @@ from xllm.modules.context_parallel import (
     should_send_to_next,
     should_recv_from_prev,
     send_to_next_context_parallel_region,
-    recv_from_prev_context_parallel_region,
 )
 from xllm.modules.layer_norm import GroupLayerNorm
 from xllm.modules.rms_norm import GroupRMSNorm
 from xllm.modules.causal_conv import CausalConv1d
 from xllm.modules.residual import build_residual
-from xllm.modules.multihead_attention import (
+from xllm.modules.causal_attention import (
     CausalSoftmaxAttention,
     CausalSoftdeltaAttention
 )
+from xllm.modules.moe.router import TopKRouter
+from xllm.modules.moe.permute.permute_ops import fused_permute_y
+from xllm.modules.multihead_attention import MultiheadAttention
 from xllm.modules.fused_ops import memory_efficient_dropout
 from xllm.optim.muon_spec import register_muon
-from .router import TopKRouter
-from .permute.permute_ops import fused_permute_y
+from xllm.optim.roles import register_role
 
 
-class MOVAttention(nn.Module):
+class MoVAttention(MultiheadAttention):
     """
     Mixture-of-value attention layer.
     """
@@ -83,7 +84,7 @@ class MOVAttention(nn.Module):
         init_mode: str = 'he',
         init_std: Optional[float] = None,
     ):
-        super().__init__()
+        super(MultiheadAttention, self).__init__()
         self.layer_id = layer_id
 
         self.mdim = mdim
@@ -151,10 +152,9 @@ class MOVAttention(nn.Module):
         )
 
         # key & value projections
-        nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
         self.wk = ColumnParallelLinear(
             mdim,
-            self.n_kv_heads * self.head_dim * nk,
+            self.n_kv_heads * self.head_dim,
             bias=False,
             input_is_parallel=False,
             disable_input_reduce=True,
@@ -183,7 +183,7 @@ class MOVAttention(nn.Module):
         ) if apply_causal_conv else None
 
         self.k_conv = CausalConv1d(
-            self.n_kv_heads * self.head_dim * nk,
+            self.n_kv_heads * self.head_dim,
             causal_conv_width,
             bias=False,
             apply_weight_normalization=causal_conv_weight_normalization,
@@ -196,7 +196,7 @@ class MOVAttention(nn.Module):
             causal_conv_width,
             bias=False,
             apply_weight_normalization=causal_conv_weight_normalization,
-            activation='silu',
+            activation=None,
             backend=causal_conv_backend,
         ) if apply_causal_conv else None
 
@@ -210,26 +210,23 @@ class MOVAttention(nn.Module):
         ) if self.qknorm else None
 
         self.key_norm = GroupRMSNorm(
-            self.n_kv_heads * self.head_dim * nk,
-            num_groups=self.n_kv_heads * nk,
+            self.n_kv_heads * self.head_dim,
+            num_groups=self.n_kv_heads,
             elementwise_affine=True,
             eps=rmsnorm_eps,
             memory_efficient=False,
         ) if self.qknorm else None
 
         # attention gate projection
-        rdim = {"softmax": 0, "softdelta": self.n_heads}[attn_act_func]
-        if self.apply_attn_gate:
-            rdim += self.n_heads * self.head_dim
         self.wr = ColumnParallelLinear(
             mdim,
-            rdim,
+            self.n_heads * self.head_dim,
             bias=False,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
             init_method=init_fn
-        ) if rdim > 0 else None
+        ) if apply_attn_gate > 0 else None
 
         if self.attn_act_func == "softmax":
             causal_attention_cls = CausalSoftmaxAttention
@@ -265,52 +262,22 @@ class MOVAttention(nn.Module):
             eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
         )
 
-        # Muon (xllm/optim/muon.py): one Newton-Schulz block per head (each of a kv head's two softdelta
-        # keys is its own block; wr holds a head's gate rows and, for softdelta, its forget logit), one
-        # per value expert and kv head in wv; wo is whole; the router stays with AdamW
+        # register muon params
         for w in (self.wq, self.wk):
             register_muon(w, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
-        register_muon(self.wv, layout="(n h d) m", fan_out="d", fan_in="m",
-                      h=self.n_kv_heads, d=self.head_dim, tp_dim=1)
+        register_muon(
+            self.wv, layout="(n h d) m", fan_out="d", fan_in="m", h=self.n_kv_heads, d=self.head_dim, tp_dim=1
+        )
         if self.wr is not None:
-            register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=rdim // self.n_heads, tp_dim=0)
+            register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wo, tp_dim=1)
 
-    def _receive_prev_tensors(self, x):
-        bsz, seq_len, _ = x.size()
-        nk = {"softmax": 1, "softdelta": 2}[self.attn_act_func]
-        width = self.q_conv.kernel_size - 1
-        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim * nk + self.head_dim)
-        prev_tensor = torch.empty(
-            (bsz, width * cdim), dtype=x.dtype, device=x.device, requires_grad=self.training
-        )
-        prev_tensor = recv_from_prev_context_parallel_region(prev_tensor)
-        return prev_tensor
-
-    def _pack_prev_tensors(self, conv_state_q, conv_state_k, conv_state_v):
-        # B x (W-1) x D-> B x (W-1)*D
-        conv_q = conv_state_q.flatten(1)
-        conv_k = conv_state_k.flatten(1)
-        conv_v = conv_state_v.flatten(1)
-        prev_tensor = torch.cat([conv_q, conv_k, conv_v], dim=-1)
-        return prev_tensor
-
-    def _unpack_prev_tensors(self, x, prev_tensor):
-        bsz = x.size(0)
-        nk = {"softmax": 1, "softdelta": 2}[self.attn_act_func]
-        width = self.q_conv.kernel_size - 1
-        n_heads = self.local_heads
-        n_kv_heads = self.local_kv_heads
-        kdim = self.head_dim
-        vdim = self.head_dim
-        conv_q_size = width * n_heads * kdim
-        conv_k_size = width * n_kv_heads * kdim * nk
-        conv_v_size = width * n_kv_heads * vdim
-        conv_q, conv_k, conv_v = torch.split(prev_tensor, [conv_q_size, conv_k_size, conv_v_size], dim=-1)
-        conv_q = conv_q.view(bsz, width, n_heads * kdim)
-        conv_k = conv_k.view(bsz, width, n_kv_heads * kdim * nk)
-        conv_v = conv_v.view(bsz, width, n_kv_heads * vdim)
-        return conv_q, conv_k, conv_v
+        # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
+        register_role(self.norm, "weight", "hidden_vector")
+        register_role(self.norm, "bias", "hidden_vector")
+        if self.qknorm:
+            register_role(self.query_norm, "weight", "hidden_vector")
+            register_role(self.key_norm, "weight", "hidden_vector")
 
     def forward(
         self,
@@ -399,27 +366,23 @@ class MOVAttention(nn.Module):
             xq = self.query_norm(xq)
             xk = self.key_norm(xk)
 
-        if self.wr is not None:
-            rg = rearrange(self.wr(mx), 'b l (h s) -> b l h s', h=self.local_heads)
-            # B x L x H*S
-            r = rearrange(rg[:, :, :, :self.head_dim], 'b l h s -> b l (h s)') if self.apply_attn_gate else None
-            # B x L x H
-            g = rg[:, :, :, -1] if self.attn_act_func == 'softdelta' else None
-        else:
-            r = g = None
-
-        # B x L x (H*S)
-        attn, cache_attn = self.causal_attention(
-            xq, xk, xv, g, None if self.nope else freqs_cis,
-            bos_mask, segments, stability_control, deterministic, cache_attn
-        )
         if self.apply_attn_gate:
+            r = self.wr(mx)
             if self.attn_gate_fn == "silu":
                 r = F.silu(r)
             elif self.attn_gate_fn == "softplus":
                 r = F.softplus(r, beta=math.log(2))
             else:
                 raise ValueError(f"Unknown attention gate function {self.attn_gate_fn}")
+        else:
+            r = None
+
+        # B x L x (H*S)
+        attn, cache_attn = self.causal_attention(
+            xq, xk, xv, None if self.nope else freqs_cis,
+            bos_mask, segments, stability_control, deterministic, cache_attn
+        )
+        if self.apply_attn_gate:
             attn = attn * r
 
         attn = memory_efficient_dropout(attn, self.hidden_dropout, self.training)
@@ -440,8 +403,3 @@ class MOVAttention(nn.Module):
             self.permutation_backend, self.attn_gate_fn if self.apply_attn_gate else None,
             self.init_mode, self.init_std
         )
-
-
-def mova_layer_ids(model: nn.Module) -> list[int]:
-    """Decoder layers that hold MoVA attention, read from the built (possibly FSDP-wrapped) model."""
-    return sorted(module.layer_id for module in model.modules() if isinstance(module, MOVAttention))

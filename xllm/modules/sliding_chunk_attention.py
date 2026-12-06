@@ -53,7 +53,6 @@ class SlidingChunkSoftmaxAttention(nn.Module):
         xq: Tensor,
         xk: Tensor,
         xv: Tensor,
-        g: Optional[Tensor],
         freqs_cis: Optional[Tensor],
         prev_k: Optional[Tensor] = None,
         prev_v: Optional[Tensor] = None,
@@ -151,7 +150,6 @@ class SlidingChunkSoftdeltaAttention(nn.Module):
         xq: Tensor,
         xk: Tensor,
         xv: Tensor,
-        g: Optional[Tensor],
         freqs_cis: Optional[Tensor],
         prev_k: Optional[Tensor] = None,
         prev_v: Optional[Tensor] = None,
@@ -160,52 +158,7 @@ class SlidingChunkSoftdeltaAttention(nn.Module):
         stability_control: int = 0,
         deterministic: bool = True,
     ):
-        bs, slen, _ = xq.shape
-        xq = rearrange(xq, 'b l (h s) -> b l h s', h=self.n_heads)
-        xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.n_kv_heads)
-        kq = xk[:, :, :, :self.head_dim]
-        xk = xk[:, :, :, self.head_dim:]
-        xv = rearrange(xv, 'b l (k s) -> b l k s', k=self.n_kv_heads)
-
-        if self.rope_head_dim == self.head_dim:
-            xq = apply_rotary_embedding(xq, freqs_cis=freqs_cis, backward=False)
-            kq, xk = apply_rotary_embeddings(kq, xk, freqs_cis=freqs_cis, backward=False)
-        elif self.rope_head_dim > 0:
-            xq_rope, xq_nope = torch.split(xq, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1)
-            kq_rope, kq_nope = torch.split(kq, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1)
-            xk_rope, xk_nope = torch.split(xk, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1)
-            xq_rope = apply_rotary_embedding(xq_rope, freqs_cis=freqs_cis, backward=False)
-            kq_rope, xk_rope = apply_rotary_embeddings(kq_rope, xk_rope, freqs_cis=freqs_cis, backward=False)
-            xq = torch.cat([xq_rope, xq_nope], dim=-1)
-            kq = torch.cat([kq_rope, kq_nope], dim=-1)
-            xk = torch.cat([xk_rope, xk_nope], dim=-1)
-
-        if slen >= self.chunk_size:
-            assert slen % self.chunk_size == 0
-            output = sliding_chunk_softdelta_attention(
-                xq, kq, xk, xv, g, self.chunk_size, self.scale, prev_k, prev_v,
-                bos_mask, segment_idx, self.dropout, stability_control, deterministic,
-                self.backend, self.training
-            )
-            prev_k = xk[:, (slen - self.chunk_size):]
-            prev_v = xv[:, (slen - self.chunk_size):]
-        else:
-            # tail or step-by-step generation mode
-            xk = torch.cat([prev_k, xk], dim=1) if prev_k is not None else xk
-            xv = torch.cat([prev_v, xv], dim=1) if prev_v is not None else xv
-            assert xk.shape[1] <= self.chunk_size * 2
-            if self.backend in ['xattn', 'flash']:
-                output = xattn_softdelta_attn(
-                    xq, kq, xk, xv, g, self.scale, bos_mask, segment_idx, stability_control, deterministic
-                )
-            else:
-                raise ValueError(f"Unknown backend: {self.backend}.")
-
-            prev_k = xk
-            prev_v = xv
-
-        output = rearrange(output, 'b l h d -> b l (h d)')
-        return output, prev_k, prev_v
+        raise NotImplementedError
 
     def extra_repr(self) -> str:
         return 'heads={} ({}), head_dim={} ({}), v_head_dim={}, chunk={}, backend={}'.format(

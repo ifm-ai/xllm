@@ -23,6 +23,8 @@ from xllm.modules.utils import (
 from xllm.models.xllm import XLLModel
 from xllm.models.blocks import (
     GekkoBlock,
+    GekkoMoEBlock,
+    GekkoMoVABlock,
     GekkoOutputLayer,
 )
 from xllm.utils import get_init_fn
@@ -52,8 +54,6 @@ class Gekko(XLLModel):
         )
         register_role(embed, "weight", "embed")  # xllm/optim/roles.py
         self.embed = wrap(embed)
-        self.causal_conv_width = cfg.causal_conv_width
-        self.apply_bias_term = cfg.apply_bias_term
 
         if self.rope_head_dim > 0:
             self.rope = RotaryEmbedding(self.rope_head_dim, cfg.chunk_size * 16, base=cfg.rope_base)
@@ -62,7 +62,9 @@ class Gekko(XLLModel):
 
         self.layers = nn.ModuleList()
         for layer_id in range(self.num_layers):
-            layer = GekkoBlock(cfg, layer_id)
+            block_cls = GekkoBlock if layer_id < self.num_dense_layers else \
+                (GekkoMoVABlock if self.num_values > 0 else GekkoMoEBlock)
+            layer = block_cls(cfg, layer_id)
             self.layers.append(wrap(layer))
 
         self.output = wrap(GekkoOutputLayer(cfg))
@@ -79,7 +81,7 @@ class Gekko(XLLModel):
         cache: Optional[Tuple[List[Tuple[Tuple[Tensor, Tensor, int],
                                          Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
                                          Tuple[Tensor, Tensor, Tensor],
-                                         Tuple[Tensor, Tensor, Tensor]]],
+                                         Tensor, Tensor]],
                               Tuple[Tensor, Tensor, Tensor],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
     ):
@@ -193,14 +195,16 @@ class Gekko(XLLModel):
 # register some models configurations
 # fmt: off
 
-ConfStore["gekko-0.9B"] = ModelConf(arch='gekko', num_layers=28, model_dim=1536, num_heads=8, num_kv_heads=4,
-                                    head_dim=256, v_head_dim=256, rope_head_dim=128, rope_base=500000, chunk_size=4096,
-                                    causal_conv_width=4, causal_conv_weight_normalization=True, ffn_hidden_dim=4096, swiglu=True,
-                                    layernorm_num_groups=2, timenorm_num_groups=24, timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6)
+ConfStore["gekko-0.9B"] = ModelConf(arch='gekko', num_layers=28, chunk_size=4096, model_dim=1536, cema_ndim=8,
+                                    num_heads=8, num_kv_heads=4, head_dim=256, v_head_dim=256,
+                                    rope_head_dim=128, rope_base=500000, ffn_hidden_dim=4096, swiglu=True,
+                                    layernorm_num_groups=2, timenorm_num_groups=24, apply_rmsnorm=True,
+                                    timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6)
 
-ConfStore["gekko-4B"] = ModelConf(arch='gekko', num_layers=36, model_dim=2560, num_heads=32, num_kv_heads=8,
-                                  head_dim=128, v_head_dim=128, rope_head_dim=128, rope_base=500000, chunk_size=4096,
-                                  causal_conv_width=4, causal_conv_weight_normalization=True, ffn_hidden_dim=9216, swiglu=True,
-                                  layernorm_num_groups=2, timenorm_num_groups=40, timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6)
+ConfStore["gekko-4B"] = ModelConf(arch='gekko', num_layers=36, chunk_size=4096, model_dim=2560, cema_ndim=8,
+                                  num_heads=32, num_kv_heads=8, head_dim=128, v_head_dim=128,
+                                  rope_head_dim=128, rope_base=500000, ffn_hidden_dim=9216, swiglu=True,
+                                  layernorm_num_groups=4, timenorm_num_groups=40, apply_rmsnorm=True,
+                                  timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6)
 
 # fmt: on
