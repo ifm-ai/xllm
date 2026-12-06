@@ -228,8 +228,8 @@ class TransformerMoEBlock(nn.Module):
 
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + mha_non_matmul_flops_per_token(
-            seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, qknorm,
-            self.residual_func, self.residual_heads
+            seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads,
+            conv_width, qknorm, self.residual_func, self.residual_heads
         )
         return tflops_per_token
 

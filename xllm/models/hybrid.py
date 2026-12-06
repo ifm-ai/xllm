@@ -25,7 +25,9 @@ from xllm.models.blocks import (
     TransformerBlock,
     TransformerMoEBlock,
     TransformerMoVABlock,
-    MegaBlock,
+    GekkoBlock,
+    GekkoMoEBlock,
+    GekkoMoVABlock,
     GekkoOutputLayer
 )
 from xllm.models.transformer import Transformer
@@ -76,7 +78,8 @@ class HybridGekko(XLLModel):
             block_cls = TransformerBlock if layer_id < self.num_dense_layers else \
                 (TransformerMoVABlock if self.num_values > 0 else TransformerMoEBlock)
         else:
-            block_cls = MegaBlock
+            block_cls = GekkoBlock if layer_id < self.num_dense_layers else \
+                (GekkoMoVABlock if self.num_values > 0 else GekkoMoEBlock)
         return block_cls
 
     def forward(

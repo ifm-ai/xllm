@@ -7,10 +7,14 @@ from xllm.modules import (
     NormalizedMoE,
 )
 from xllm.config import ModelConf
+from xllm.models.blocks.mega_ffn import (
+    mega_num_params,
+    mega_non_matmul_flops_per_token
+)
 from xllm.models.blocks.mha_moe import moe_num_params
 
 
-class MegaMoEBlock(nn.Module):
+class GekkoMoEBlock(nn.Module):
     def __init__(self, cfg: ModelConf, layer_id: int):
         super().__init__()
         self.layer_id = layer_id
@@ -116,3 +120,57 @@ class MegaMoEBlock(nn.Module):
         # MoE
         out, aux_loss = self.moe(y, moe_router_load_balancing_type)
         return out, aux_loss, cache
+
+    def num_parameters(self):
+        model_dim = self.mega.mdim
+        cema_ndim = self.mega.cema.ndim
+        head_dim = self.mega.head_dim
+        v_head_dim = self.mega.v_head_dim
+        n_heads = self.mega.num_heads
+        n_kv_heads = self.mega.num_kv_heads
+        apply_bias_term = self.mega.apply_bias_term
+        fgate = self.mega.awm_forget_gate
+        apply_causal_conv = self.mega.causal_conv
+        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
+        attn_act_func = self.mega.attn_act_func
+        expert_inter_dim = self.moe.inter_dim
+        n_shared_experts = self.moe.n_shared_experts
+        n_experts = self.moe.n_experts
+        n_activated_experts = self.moe.topk
+
+        # MEGA
+        mega_params = mega_num_params(
+            model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
+            fgate, conv_width, apply_bias_term, self.residual_func, self.residual_heads
+        )
+
+        # MoE
+        total_moe_params, activated_moe_params = moe_num_params(
+            model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
+            self.apply_rmsnorm, self.residual_func, self.residual_heads
+        )
+
+        activated_params = mega_params + activated_moe_params
+        total_params = mega_params + total_moe_params
+
+        return total_params, activated_params
+
+    def tflops_per_token(self, seq_len: int):
+        chunk_size = self.mega.chunk_size
+        model_dim = self.mega.mdim
+        head_dim = self.mega.head_dim
+        v_head_dim = self.mega.v_head_dim
+        n_heads = self.mega.num_heads
+        n_kv_heads = self.mega.num_kv_heads
+        apply_causal_conv = self.mega.causal_conv
+        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
+        attn_act_func = self.mega.attn_act_func
+
+        # TFLoPs
+        _, tflops_per_token = self.num_parameters()
+        tflops_per_token = tflops_per_token + mega_non_matmul_flops_per_token(
+            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
+            conv_width, self.residual_func, self.residual_heads
+        )
+
+        return tflops_per_token

@@ -11,7 +11,7 @@ from xllm.config import ModelConf
 from xllm.models.blocks.mha_ffn import ffn_num_params
 
 
-class MegaBlock(nn.Module):
+class GekkoBlock(nn.Module):
     def __init__(self, cfg: ModelConf, layer_id: int):
         super().__init__()
         self.layer_id = layer_id
@@ -117,35 +117,24 @@ class MegaBlock(nn.Module):
         n_heads = self.mega.num_heads
         n_kv_heads = self.mega.num_kv_heads
         apply_bias_term = self.mega.apply_bias_term
+        fgate = self.mega.awm_forget_gate
         apply_causal_conv = self.mega.causal_conv
         conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         attn_act_func = self.mega.attn_act_func
         ffn_hidden_dim = self.nffn.hidden_dim
         swiglu = self.nffn.swiglu
         # MEGA
-        mega_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
-        cema_params = model_dim * cema_ndim * 4 + model_dim
-        # AWM forget gate
-        if self.mega.forget_gate:
-            mega_params += (model_dim + 2) * n_kv_heads * head_dim
-        # out proj
-        mega_params += model_dim * n_heads * v_head_dim
-        # bias term
-        if apply_bias_term:
-            mega_params += n_heads * v_head_dim
-        # residual
-        mega_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, n_heads * v_head_dim)
-        # conv params
-        conv_params = conv_width * n_kv_heads * v_head_dim
-        # norm params
-        norm_params = model_dim * (3 if self.apply_rmsnorm else 4) + head_dim * (n_heads + n_kv_heads)
+        mega_params = mega_num_params(
+            model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
+            fgate, conv_width, apply_bias_term, self.residual_func, self.residual_heads
+        )
         # FFN
-        ffn_params = model_dim * ffn_hidden_dim * (3 if swiglu else 2)
-        ffn_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, ffn_hidden_dim)
+        ffn_params = ffn_num_params(
+            model_dim, ffn_hidden_dim, swiglu, self.apply_rmsnorm, self.residual_func, self.residual_heads
+        )
 
-        activated_params = mega_params + cema_params + conv_params + norm_params + ffn_params
-        total_params = activated_params
-        return total_params, activated_params
+        activated_params = mega_params + ffn_params
+        return activated_params, activated_params
 
     def tflops_per_token(self, seq_len: int):
         chunk_size = self.mega.chunk_size
@@ -158,28 +147,65 @@ class MegaBlock(nn.Module):
         conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         attn_act_func = self.mega.attn_act_func
 
-        qdim = n_heads * head_dim
-        kdim = n_kv_heads * head_dim
-        vdim = n_kv_heads * v_head_dim
-        hdim = n_heads * v_head_dim
         # TFLoPs
         _, tflops_per_token = self.num_parameters()
-        # norm flops
-        norm_flops = model_dim * 8 + hdim * 2 + qdim + kdim
-        # conv flops
-        conv_flops = conv_width * vdim * 2
-        tflops_per_token += norm_flops + conv_flops
-        # SCA flops
-        if attn_act_func == 'softmax':
-            tflops_per_token += (qdim + hdim) * chunk_size * 1.5
-        elif attn_act_func == 'softdelta':
-            tflops_per_token += (qdim + hdim + kdim) * chunk_size * 1.5
-        else:
-            raise ValueError(f"Unknown attention activation function: {attn_act_func}")
-        # AWM flops
-        tflops_per_token += (kdim * 2 + qdim) * v_head_dim
-        # residual
-        # TODO
-        res_flops = 0.0
+        tflops_per_token = tflops_per_token + mega_non_matmul_flops_per_token(
+            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
+            conv_width, self.residual_func, self.residual_heads
+        )
 
         return tflops_per_token
+
+
+def mega_num_params(
+    model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
+    fgate, conv_width, apply_bias_term, residual_func, residual_heads
+):
+    # MEGA
+    mega_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
+    cema_params = model_dim * cema_ndim * 4 + model_dim
+    # AWM forget gate
+    if fgate:
+        mega_params += (model_dim + 2) * n_kv_heads * head_dim
+    # out proj
+    mega_params += model_dim * n_heads * v_head_dim
+    # bias term
+    if apply_bias_term:
+        mega_params += n_heads * v_head_dim
+    # residual
+    mega_params += num_params_in_residual(residual_func, model_dim, residual_heads, n_heads * v_head_dim)
+    # conv params
+    conv_params = conv_width * n_kv_heads * v_head_dim
+    # norm params
+    norm_params = model_dim * 2 + head_dim * (n_heads + n_kv_heads)
+
+    return mega_params + cema_params + conv_params + norm_params
+
+
+def mega_non_matmul_flops_per_token(
+    chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
+    conv_width, residual_func, residual_heads
+):
+    qdim = n_heads * head_dim
+    kdim = n_kv_heads * head_dim
+    vdim = n_kv_heads * v_head_dim
+    hdim = n_heads * v_head_dim
+    # norm flops
+    norm_flops = model_dim * 8 + hdim * 2 + qdim + kdim
+    # conv flops
+    conv_flops = conv_width * vdim * 2
+    # SCA flops
+    if attn_act_func == 'softmax':
+        tflops_per_token = (qdim + hdim) * chunk_size * 1.5
+    elif attn_act_func == 'softdelta':
+        tflops_per_token = (qdim + hdim + kdim) * chunk_size * 1.5
+    else:
+        raise ValueError(f"Unknown attention activation function: {attn_act_func}")
+    # AWM flops
+    tflops_per_token += (kdim * 2 + qdim) * v_head_dim
+    # residual
+    # TODO
+    res_flops = 0.0
+
+    tflops_per_token += norm_flops + conv_flops + res_flops
+    return tflops_per_token

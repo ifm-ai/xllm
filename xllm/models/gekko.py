@@ -22,7 +22,9 @@ from xllm.modules.utils import (
 )
 from xllm.models.xllm import XLLModel
 from xllm.models.blocks import (
-    MegaBlock,
+    GekkoBlock,
+    GekkoMoEBlock,
+    GekkoMoVABlock,
     GekkoOutputLayer,
 )
 from xllm.utils import get_init_fn
@@ -60,7 +62,9 @@ class Gekko(XLLModel):
 
         self.layers = nn.ModuleList()
         for layer_id in range(self.num_layers):
-            layer = MegaBlock(cfg, layer_id)
+            block_cls = GekkoBlock if layer_id < self.num_dense_layers else \
+                (GekkoMoVABlock if self.num_values > 0 else GekkoMoEBlock)
+            layer = block_cls(cfg, layer_id)
             self.layers.append(wrap(layer))
 
         self.output = wrap(GekkoOutputLayer(cfg))
