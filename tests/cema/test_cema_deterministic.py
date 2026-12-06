@@ -23,10 +23,7 @@ def scan_cema_fwd(
     if backend == 'sequential':
         y, h = xllm_ops.cema_sequential_scan_fwd(x.transpose(1, 2).contiguous(), p, q, gamma, bos_mask, hx)
         return y.transpose(1, 2), h, (hx,)
-    if backend == 'cub':
-        y, h, chunk_decay, chunk_gain = xllm_ops.cema_cub_scan_fwd(x, p, q, gamma, bos_mask, hx)
-    else:
-        y, h, chunk_decay, chunk_gain = xllm_ops.cema_blelloch_scan_fwd(x, p, q, gamma, bos_mask, hx)
+    y, h, chunk_decay, chunk_gain = xllm_ops.cema_cub_scan_fwd(x, p, q, gamma, bos_mask, hx)
     return y, h, (chunk_decay, chunk_gain)
 
 
@@ -63,11 +60,9 @@ def scan_cema_bwd(
             p, q, gamma, bos_mask, *states
         )
         return x_grad.transpose(1, 2), hx_grad, p_grad, q_grad, gamma_grad
-    scan_bwd = {
-        'cub': xllm_ops.cema_cub_scan_bwd,
-        'blelloch': xllm_ops.cema_blelloch_scan_bwd,
-    }[backend]
-    x_grad, p_grad, q_grad, gamma_grad, hx_grad = scan_bwd(y_grad, h_grad, *states, x, p, q, gamma, bos_mask)
+    x_grad, p_grad, q_grad, gamma_grad, hx_grad = xllm_ops.cema_cub_scan_bwd(
+        y_grad, h_grad, *states, x, p, q, gamma, bos_mask
+    )
     return x_grad, hx_grad, p_grad, q_grad, gamma_grad
 
 
@@ -96,7 +91,7 @@ def test(B: int, L: int, D: int, N: int, dtype: str):
         y_grad = torch.randn(B, D, L, requires_grad=False, dtype=pt_dtype, device="cuda")
         h_grad = torch.randn(B, D, N, dtype=torch.complex64, device="cuda")
 
-        for backend in ['blelloch', 'cub', 'sequential']:
+        for backend in ['cub', 'sequential']:
             # forward-1
             y1_scan, h1_scan, states1 = scan_cema_fwd(x, hx, p, q, gamma, bos_mask, backend)
             h1_scan = _c2r(h1_scan)

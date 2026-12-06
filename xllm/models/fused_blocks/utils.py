@@ -178,8 +178,7 @@ def cema_fwd(
         output, h = xllm_ops.cema_sequential_scan_fwd(x.transpose(1, 2), p, q, gamma, bos_mask, hx, True)
         return output.transpose(1, 2), h, (hx,)
     residual = x
-    cema_scan_fwd = xllm_ops.cema_cub_scan_fwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_fwd
-    output, h, chunk_decay, chunk_gain = cema_scan_fwd(x, p, q, gamma, bos_mask, hx)
+    output, h, chunk_decay, chunk_gain = xllm_ops.cema_cub_scan_fwd(x, p, q, gamma, bos_mask, hx)
     states = (chunk_decay, chunk_gain)
     # residual
     output = output + residual
@@ -209,9 +208,8 @@ def cema_bwd(
         )
         x_grad = x_grad.transpose(1, 2)
     else:
-        cema_scan_bwd = xllm_ops.cema_cub_scan_bwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_bwd
         x_grad_residual = y_grad
-        x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_scan_bwd(
+        x_grad, p_grad, q_grad, gamma_grad, hx_grad = xllm_ops.cema_cub_scan_bwd(
             y_grad, h_grad, *states, x, p, q, gamma, bos_mask
         )
         x_grad = x_grad + x_grad_residual

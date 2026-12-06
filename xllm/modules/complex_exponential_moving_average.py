@@ -5,7 +5,7 @@ from torch import nn
 import torch.distributed as dist
 
 from xllm_extension.ops import cema_coeffs_fwd, cema_coeffs_bwd
-from .fused_ops import cema_blelloch_scan
+from .fused_ops import cema_scan
 from xllm.distributed import (
     get_model_parallel_rank,
     get_model_parallel_world_size,
@@ -66,7 +66,7 @@ class MultiHeadComplexEMA(nn.Module):
     ):
         super().__init__()
         # 'sequential' runs on x given as a B x D x L view of B x L x D memory.
-        assert backend in ['cub', 'blelloch', 'sequential'], backend
+        assert backend in ['cub', 'sequential'], backend
         self.embed_dim = embed_dim
         self.ndim = ndim
         self.backend = backend
@@ -140,7 +140,7 @@ class MultiHeadComplexEMA(nn.Module):
         p, q, gamma = self.coeffs()
 
         # B x D x L, with the residual
-        output, h = cema_blelloch_scan(x, hx, p, q, gamma, bos_mask, self.backend, True)
+        output, h = cema_scan(x, hx, p, q, gamma, bos_mask, self.backend, True)
         return output, h
 
     def extra_repr(self) -> str:

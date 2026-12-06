@@ -141,8 +141,8 @@ def test_decay_timestep_norm(
 def test_scan_cema(
     x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, backend
 ):
-    cema_scan_fwd = xllm_ops.cema_cub_scan_fwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_fwd
-    cema_scan_bwd = xllm_ops.cema_cub_scan_bwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_bwd
+    cema_scan_fwd = xllm_ops.cema_cub_scan_fwd
+    cema_scan_bwd = xllm_ops.cema_cub_scan_bwd
 
     x = x.contiguous()
     y_grad = y_grad.contiguous()
@@ -417,7 +417,6 @@ def test(B: int, L: int, D: int, W: int, H: int, HKV: int, S: int, V: int, chunk
     )
     ##################################################
     # test_scan_cema(x.transpose(1, 2), hx, p, q, gamma, y_grad.transpose(1, 2), h_grad, bos_mask, epochs, 'cub')
-    # test_scan_cema(x.transpose(1, 2), hx, p, q, gamma, y_grad.transpose(1, 2), h_grad, bos_mask, epochs, 'blelloch')
     ###########################################################
     test_causal_conv1d(x, None, conv_w, None, y_grad, final_state_grad, bos_mask, epochs, 'fla')
     test_causal_conv1d(x, None, conv_w, None, y_grad, final_state_grad, bos_mask, epochs, 'triton')

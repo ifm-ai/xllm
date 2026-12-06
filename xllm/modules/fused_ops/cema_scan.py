@@ -3,8 +3,6 @@ import torch
 from torch.autograd.function import FunctionCtx
 
 from xllm_extension.ops import (
-    cema_blelloch_scan_fwd,
-    cema_blelloch_scan_bwd,
     cema_cub_scan_fwd,
     cema_cub_scan_bwd,
     cema_sequential_scan_fwd,
@@ -12,7 +10,7 @@ from xllm_extension.ops import (
 )
 
 
-class CEMABlellochScanFunc(torch.autograd.Function):
+class CEMAScanFunc(torch.autograd.Function):
 
     @staticmethod
     def forward(
@@ -33,8 +31,7 @@ class CEMABlellochScanFunc(torch.autograd.Function):
             y = y.transpose(1, 2)
             states = ()
         else:
-            cema_scan_fwd = cema_cub_scan_fwd if backend == 'cub' else cema_blelloch_scan_fwd
-            y, h, chunk_decay, chunk_gain = cema_scan_fwd(x, p, q, gamma, bos_mask, hx)
+            y, h, chunk_decay, chunk_gain = cema_cub_scan_fwd(x, p, q, gamma, bos_mask, hx)
             states = (chunk_decay, chunk_gain)
             if residual:
                 y = y + x
@@ -68,8 +65,7 @@ class CEMABlellochScanFunc(torch.autograd.Function):
         else:
             if h_grad is None:
                 h_grad = torch.zeros(x.size(0), x.size(1), p.size(1), dtype=q.dtype, device=x.device)
-            cema_scan_bwd = cema_cub_scan_bwd if backend == 'cub' else cema_blelloch_scan_bwd
-            x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_scan_bwd(
+            x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_cub_scan_bwd(
                 y_grad, h_grad, *states, x, p, q, gamma, bos_mask
             )
             if residual:
@@ -79,4 +75,4 @@ class CEMABlellochScanFunc(torch.autograd.Function):
         return x_grad, hx_grad, p_grad, q_grad, gamma_grad, None, None, None
 
 
-cema_blelloch_scan = CEMABlellochScanFunc.apply
+cema_scan = CEMAScanFunc.apply
