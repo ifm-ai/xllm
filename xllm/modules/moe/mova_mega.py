@@ -417,8 +417,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         sk = self.key_norm(xk)
 
         r = self.wr(mx)
-        g = None
-
         if self.attn_gate_fn == "silu":
             r = F.silu(r)
         elif self.attn_gate_fn == "softplus":
@@ -430,7 +428,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         prev_av = prev_v.transpose(1, 2) if prev_v is not None else None
         # SCA
         sca, prev_sk, prev_v = self.sliding_chunk_attention(
-            sq, sk, v, g, freqs_cis, prev_sk, prev_sv,
+            sq, sk, v, freqs_cis, prev_sk, prev_sv,
             bos_mask, segment_idx, stability_control, deterministic
         )
         # AWM
