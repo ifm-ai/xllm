@@ -24,6 +24,7 @@ class GekkoBlock(nn.Module):
         self.recompute_awk = cfg.recompute_awk
         self.recompute_fc1_out = cfg.recompute_fc1_out
         self.recompute_fc3_out = cfg.recompute_fc3_out
+        self.apply_causal_conv = cfg.apply_conv_in_sca,
         self.apply_rmsnorm = cfg.apply_rmsnorm
         self.rmsnorm_eps = cfg.rmsnorm_eps
 
@@ -39,14 +40,14 @@ class GekkoBlock(nn.Module):
             chunk_size=cfg.chunk_size,
             attn_act_func=cfg.attn_act_func,
             attn_gate_func=cfg.attn_gate_func,
-            apply_causal_conv=cfg.apply_conv_in_sca,
-            causal_conv_width=cfg.causal_conv_width,
-            causal_conv_backend=cfg.causal_conv_backend,
-            causal_conv_weight_normalization=cfg.causal_conv_weight_normalization,
             awm_forget_gate=cfg.apply_awm_gate,
             awm_orthogonal_update=cfg.awm_orthogonal_update,
             cema_backend=cfg.cema_backend,
             sca_backend=cfg.sca_backend,
+            apply_causal_conv=cfg.apply_conv_in_sca,
+            causal_conv_width=cfg.causal_conv_width,
+            causal_conv_backend=cfg.causal_conv_backend,
+            causal_conv_weight_normalization=cfg.causal_conv_weight_normalization,
             dropout=cfg.dropout,
             attention_dropout=cfg.attention_dropout,
             hidden_dropout=cfg.hidden_dropout,
