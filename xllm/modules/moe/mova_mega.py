@@ -483,7 +483,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
 
     def extra_repr(self) -> str:
         return 'dim={}, heads={} ({}), head_dim={} ({}), v_head_dim={}, values={} ({}), chunk={}, ' \
-               'backends=({}, {}, {}, {}), gate={}, init={} ({})'.format(
+               'backends=({}, {}, {}, {}, {}, {}), gate={}, init={} ({})'.format(
             self.mdim, self.num_heads, self.num_kv_heads, self.head_dim, self.rope_head_dim, self.v_head_dim,
             self.n_values, self.topk, self.chunk_size, self.timenorm_backend, self.cema_backend, self.causal_conv_backend,
             self.sca_backend, self.value_backend, self.permutation_backend, self.attn_gate_fn, self.init_mode, self.init_std
