@@ -374,27 +374,8 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
         cema, hx = self.cema(x, hx, bos_mask_curr)
 
-        sx = x
-        # B x L x K
-        routing_scores, routing_indices, tokens_per_expert, aux_loss = self.router(sx, load_balancing_type)
-        health_collector = get_active_health_collector()
-        if health_collector is not None:
-            health_collector.record_router_stats(
-                "mova", self.layer_id, tokens_per_expert, routing_scores, self.router.bias, aux_loss,
-            )
-
-        # B*L*K
-        sorted_indices = torch.argsort(routing_indices.flatten(), stable=True)
-        permute_indices = sorted_indices // self.topk
-        # N
-        group_sizes = tokens_per_expert.tolist()
-        # B*L*K x D/TP
-        permuted_sx = torch.index_select(sx.view(bsz * seq_len, -1), 0, permute_indices)
-        # B*L*K x V/TP
-        v = F.silu(self.wv(permuted_sx, group_sizes))
-        # permute xv
-        v = fused_permute_y(sorted_indices, v, routing_scores, bsz, seq_len, self.topk, self.permutation_backend)
         # B x L x V/TP
+        v, aux_loss = self._route_value(x, load_balancing_type)
         if self.causal_conv:
             output_final_state = cache is not None or should_send_to_next()
             v, conv_state_v = self.v_conv(
@@ -480,6 +461,31 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             cache = (cache_sca, cache_awk, cache_norm, hx, conv_state_v)
 
         return out, aux_loss, cache
+
+    def _route_value(self, sx: Tensor, load_balancing_type: Optional[str]) -> Tuple[Tensor, Optional[Tensor]]:
+        """Routed value projection: the score-weighted sum of silu(W_v_i sx) over each token's top-k
+        value projections. sx: B x L x D/TP (the timenorm output); returns B x L x V/TP and the router aux loss."""
+        bsz, seq_len, _ = sx.size()
+        # B x L x K
+        routing_scores, routing_indices, tokens_per_expert, aux_loss = self.router(sx, load_balancing_type)
+        health_collector = get_active_health_collector()
+        if health_collector is not None:
+            health_collector.record_router_stats(
+                "mova", self.layer_id, tokens_per_expert, routing_scores, self.router.bias, aux_loss,
+            )
+
+        # B*L*K
+        sorted_indices = torch.argsort(routing_indices.flatten(), stable=True)
+        permute_indices = sorted_indices // self.topk
+        # N
+        group_sizes = tokens_per_expert.tolist()
+        # B*L*K x D/TP
+        permuted_sx = torch.index_select(sx.reshape(bsz * seq_len, -1), 0, permute_indices)
+        # B*L*K x V/TP
+        v = F.silu(self.wv(permuted_sx, group_sizes))
+        # B x L x V/TP
+        v = fused_permute_y(sorted_indices, v, routing_scores, bsz, seq_len, self.topk, self.permutation_backend)
+        return v, aux_loss
 
     def extra_repr(self) -> str:
         return 'dim={}, heads={} ({}), head_dim={} ({}), v_head_dim={}, values={} ({}), chunk={}, ' \
