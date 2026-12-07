@@ -4,7 +4,8 @@ import torch
 from torch import nn
 import torch.distributed as dist
 
-from .fused_ops import cema_blelloch_scan
+from xllm_extension.ops import cema_coeffs_fwd, cema_coeffs_bwd
+from .fused_ops import cema_scan
 from xllm.distributed import (
     get_model_parallel_rank,
     get_model_parallel_world_size,
@@ -38,6 +39,19 @@ def _reset_parameters(alpha, delta, theta, gamma, embed_dim, ndim):
         gamma[:, :, 1] = 0.0
 
 
+class CEMACoeffsFunc(torch.autograd.Function):
+    """p and q from alpha, delta and theta, one kernel each way."""
+
+    @staticmethod
+    def forward(ctx, alpha: torch.Tensor, delta: torch.Tensor, theta: torch.Tensor):
+        ctx.save_for_backward(alpha, delta, theta)
+        return cema_coeffs_fwd(alpha, delta, theta)
+
+    @staticmethod
+    def backward(ctx, p_grad: torch.Tensor, q_grad: torch.Tensor):
+        return cema_coeffs_bwd(p_grad, q_grad, *ctx.saved_tensors)
+
+
 class MultiHeadComplexEMA(nn.Module):
     """Complex Exponential Moving Average Layer.
 
@@ -51,6 +65,8 @@ class MultiHeadComplexEMA(nn.Module):
         backend: str = 'cub'
     ):
         super().__init__()
+        # 'sequential' runs on x given as a B x D x L view of B x L x D memory.
+        assert backend in ['cub', 'sequential'], backend
         self.embed_dim = embed_dim
         self.ndim = ndim
         self.backend = backend
@@ -99,19 +115,9 @@ class MultiHeadComplexEMA(nn.Module):
 
     def _calc_coeffs(self):
         self._coeffs = None
-        # D
-        theta = torch.sigmoid(self.theta.float()) * (2 * math.pi / self.ndim)
-        # N
-        wavelets = torch.arange(1, self.ndim + 1, dtype=theta.dtype, device=theta.device)
-        # D x N
-        theta = wavelets * theta.unsqueeze(1)
-
-        # D x N
-        alpha = torch.sigmoid(self.alpha.float())
-        delta = torch.sigmoid(self.delta.float())
-        # coeffs
-        p = alpha
-        q = torch.polar(1.0 - alpha * delta, theta)
+        # D x N: p = sigmoid(alpha), q = polar(1 - p * sigmoid(delta), wavelets * angle),
+        # angle = sigmoid(theta) * 2 pi / N.
+        p, q = CEMACoeffsFunc.apply(self.alpha.float(), self.delta.float(), self.theta.float())
         # D x N
         gamma = _r2c(self.gamma.float())
         return p, q, gamma
@@ -133,11 +139,8 @@ class MultiHeadComplexEMA(nn.Module):
         # calc coeffs
         p, q, gamma = self.coeffs()
 
-        # B x D x L
-        residual = x
-        output, h = cema_blelloch_scan(x, hx, p, q, gamma, bos_mask, self.backend)
-        # residual
-        output = output + residual
+        # B x D x L, with the residual
+        output, h = cema_scan(x, hx, p, q, gamma, bos_mask, self.backend, True)
         return output, h
 
     def extra_repr(self) -> str:

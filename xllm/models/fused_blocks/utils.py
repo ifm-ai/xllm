@@ -168,25 +168,28 @@ def cema_fwd(
     bos_mask: Optional[Tensor],
     ndim: int,
     backend: str,
-) -> Tuple[Tensor, Optional[Tensor], Tensor, Tensor]:
+) -> Tuple[Tensor, Optional[Tensor], Tuple[Tensor, ...]]:
     # calc coeffs
     p, q, gamma = _cema_coeffs_fwd(alpha, delta, theta, gamma, ndim)
 
-    cema_scan_fwd = xllm_ops.cema_cub_scan_fwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_fwd
     # B x D x L
+    if backend == 'sequential':
+        # On B x L x D memory, with the residual; the backward takes h0.
+        output, h = xllm_ops.cema_sequential_scan_fwd(x.transpose(1, 2), p, q, gamma, bos_mask, hx, True)
+        return output.transpose(1, 2), h, (hx,)
     residual = x
-    output, h, chunk_decay, chunk_gain = cema_scan_fwd(x, p, q, gamma, bos_mask, hx)
+    output, h, chunk_decay, chunk_gain = xllm_ops.cema_cub_scan_fwd(x, p, q, gamma, bos_mask, hx)
+    states = (chunk_decay, chunk_gain)
     # residual
     output = output + residual
-    return output, h, chunk_decay, chunk_gain
+    return output, h, states
 
 
 def cema_bwd(
     y_grad: Tensor,
     h_grad: Optional[Tensor],
     x: Tensor,
-    chunk_decay: Tensor,
-    chunk_gain: Tensor,
+    states: Tuple[Tensor, ...],
     bos_mask: Optional[Tensor],
     alpha: Tensor,
     delta: Tensor,
@@ -198,13 +201,18 @@ def cema_bwd(
     # re-calc coeffs
     p, q, gamma = _cema_coeffs_fwd(alpha, delta, theta, gamma, ndim)
 
-    cema_scan_bwd = xllm_ops.cema_cub_scan_bwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_bwd
     # B x D x L
-    x_grad_residual = y_grad
-    x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_scan_bwd(
-        y_grad, h_grad, chunk_decay, chunk_gain, x, p, q, gamma, bos_mask
-    )
-    x_grad = x_grad + x_grad_residual
+    if backend == 'sequential':
+        x_grad, p_grad, q_grad, gamma_grad, hx_grad = xllm_ops.cema_sequential_scan_bwd(
+            y_grad.transpose(1, 2), h_grad, x.transpose(1, 2), p, q, gamma, bos_mask, states[0], True
+        )
+        x_grad = x_grad.transpose(1, 2)
+    else:
+        x_grad_residual = y_grad
+        x_grad, p_grad, q_grad, gamma_grad, hx_grad = xllm_ops.cema_cub_scan_bwd(
+            y_grad, h_grad, *states, x, p, q, gamma, bos_mask
+        )
+        x_grad = x_grad + x_grad_residual
 
     alpha_grad, delta_grad, theta_grad, gamma_grad = _cema_coeffs_bwd(p_grad, q_grad, gamma_grad, p, q, theta, delta, ndim)
 
