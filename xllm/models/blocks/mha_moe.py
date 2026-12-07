@@ -5,6 +5,7 @@ from torch import nn
 from xllm.modules import (
     MultiheadAttention,
     NormalizedMoE,
+    NormalizedLatentMoE,
 )
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
@@ -34,6 +35,9 @@ class TransformerMoEBlock(nn.Module):
         self.apply_causal_conv = cfg.apply_conv_in_causal_attn
         self.apply_rmsnorm = cfg.apply_rmsnorm
         self.rmsnorm_eps = cfg.rmsnorm_eps
+        self.norm_affine = cfg.norm_affine
+        self.moe_latent_dim = cfg.moe_latent_dim
+        self.moe_latent_post_rmsnorm = cfg.moe_latent_post_rmsnorm
 
         if self.fused_block:
             assert cfg.causal_attn_backend in ['flash', 'xattn'], f"flash or xattn attention backend is required for fused block."
@@ -71,12 +75,17 @@ class TransformerMoEBlock(nn.Module):
             init_std=cfg.init_std,
         )
 
-        self.moe = NormalizedMoE(
+        # the routed experts run in the residual stream, or in a latent space of it
+        moe_cls, latent_kwargs = NormalizedMoE, {}
+        if cfg.moe_latent_alpha is not None:
+            moe_cls = NormalizedLatentMoE
+            latent_kwargs = dict(latent_dim=cfg.moe_latent_dim, latent_post_rmsnorm=cfg.moe_latent_post_rmsnorm)
+        self.moe = moe_cls(
             layer_id=layer_id,
             model_dim=cfg.model_dim,
             expert_inter_dim=cfg.expert_inter_dim,
-            num_experts=cfg.num_experts,
-            num_activated_experts=cfg.num_activated_experts,
+            num_experts=cfg.effective_num_experts,
+            num_activated_experts=cfg.effective_num_activated_experts,
             num_shared_experts=cfg.num_shared_experts,
             expert_backend=cfg.moe_expert_backend,
             permutation_backend=cfg.moe_permutation_backend,
@@ -101,6 +110,7 @@ class TransformerMoEBlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            **latent_kwargs,
         )
 
     def forward(
@@ -213,7 +223,8 @@ class TransformerMoEBlock(nn.Module):
         # MoE
         total_moe_params, activated_moe_params = moe_num_params(
             model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
-            self.apply_rmsnorm, self.residual_func, self.residual_heads
+            self.apply_rmsnorm, self.residual_func, self.residual_heads,
+            self.moe_latent_dim, self.moe_latent_post_rmsnorm and self.norm_affine
         )
 
         activated_params = mha_params + activated_moe_params
@@ -240,18 +251,22 @@ class TransformerMoEBlock(nn.Module):
 
 def moe_num_params(
     model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
-    apply_rmsnorm, residual_func, residual_heads
+    apply_rmsnorm, residual_func, residual_heads, latent_dim=None, latent_norm_affine=False
 ):
     # Norm
     norm_params = model_dim * (1 if apply_rmsnorm else 2)
     # MoE
+    routed_dim = model_dim if latent_dim is None else latent_dim
     shared_expert_params = model_dim * expert_inter_dim * n_shared_experts * 3
-    routed_expert_params = model_dim * expert_inter_dim * n_experts * 3
-    activated_expert_params = model_dim * expert_inter_dim * n_activated_experts * 3
+    routed_expert_params = routed_dim * expert_inter_dim * n_experts * 3
+    activated_expert_params = routed_dim * expert_inter_dim * n_activated_experts * 3
     router_params = model_dim * n_experts
     residual_params = num_params_in_residual(residual_func, model_dim, residual_heads, model_dim)
+    # LatentMoE: down and up projections, and the RMSNorm of the routed mixture
+    latent_params = 0 if latent_dim is None else 2 * model_dim * latent_dim + (latent_dim if latent_norm_affine else 0)
 
-    activated_params = shared_expert_params + activated_expert_params + router_params + residual_params + norm_params
-    total_params = shared_expert_params + routed_expert_params + router_params + residual_params + norm_params
+    common_params = shared_expert_params + router_params + latent_params + residual_params + norm_params
+    activated_params = common_params + activated_expert_params
+    total_params = common_params + routed_expert_params
 
     return total_params, activated_params

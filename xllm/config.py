@@ -201,6 +201,8 @@ class ModelConf(Config):
     num_shared_experts: int = 0  # Num of shared experts for each token, in addition to routed experts
     num_dense_layers: Optional[int] = None  # Number of initial dense layers. If None, defaults to 0 when MoE is enabled, otherwise to all layers.
     expert_inter_dim: int = 0  # Hidden dimension of the FFN in a single expert.
+    moe_latent_alpha: Optional[int] = None  # LatentMoE: routed experts run in a model_dim/alpha latent space, with alpha times the experts and top-k. None disables it.
+    moe_latent_post_rmsnorm: bool = False  # Whether LatentMoE normalizes the routed mixture with RMSNorm before the up-projection.
     moe_router_type: str = 'topk'  # Router of the MoE experts: topk, or dynamic_qb which routes tokens to experts with scores above per-expert quantile thresholds
     moe_router_score_func: str = 'sigmoid'  # sigmoid or softmax
     moe_router_bias: bool = False  # Whether to include the router bias, only affects top-k selection (top-k routers only).
@@ -283,6 +285,19 @@ class ModelConf(Config):
         return self.embed_multiplier * self.embed_multiplier
 
     @property
+    def effective_num_experts(self) -> int:
+        # routed experts instantiated by the model
+        return self.num_experts * (self.moe_latent_alpha or 1)
+
+    @property
+    def effective_num_activated_experts(self) -> int:
+        return self.num_activated_experts * (self.moe_latent_alpha or 1)
+
+    @property
+    def moe_latent_dim(self) -> Optional[int]:
+        return self.model_dim // self.moe_latent_alpha if self.moe_latent_alpha is not None else None
+
+    @property
     def router_types(self) -> List[str]:
         # routers of the MoE experts and of the MoVA values
         types = []
@@ -337,6 +352,14 @@ class ModelConf(Config):
                 assert 0.0 <= self.moe_router_qb_decay < 1.0
         else:
             assert self.num_dense_layers is None
+
+        if self.moe_latent_alpha is not None:
+            assert not self.fused_block, "LatentMoE is not supported by fused blocks."
+            assert self.num_experts > 0, "LatentMoE requires routed experts."
+            assert isinstance(self.moe_latent_alpha, int) and self.moe_latent_alpha > 1
+            assert self.model_dim % self.moe_latent_alpha == 0
+        else:
+            assert not self.moe_latent_post_rmsnorm, "moe_latent_post_rmsnorm requires moe_latent_alpha."
 
         assert self.timenorm_num_groups <= 256
 
@@ -548,7 +571,9 @@ class TrainerConf(Config):
 
         # MoE
         if self.model.num_experts > 0:
-            assert self.model.num_experts % self.model_parallel_size == 0, f"{self.model.num_experts}/{self.model_parallel_size}"
+            assert self.model.effective_num_experts % self.model_parallel_size == 0, f"{self.model.effective_num_experts}/{self.model_parallel_size}"
+        if self.model.moe_latent_dim is not None:
+            assert self.model.moe_latent_dim % self.model_parallel_size == 0, f"{self.model.moe_latent_dim}/{self.model_parallel_size}"
         if self.moe_router_load_balancing_type is not None:
             assert self.moe_router_load_balancing_type in ['dot', 'entropy']
             assert 'topk' in self.model.router_types, "Dynamic QB does not use auxiliary load-balancing loss."

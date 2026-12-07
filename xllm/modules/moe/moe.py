@@ -25,6 +25,7 @@ from xllm.utils import get_init_fn
 from xllm.optim.muon_spec import register_muon
 from .router import build_router
 from .expert import Expert
+from .latent_moe import NormalizedLatentMoE
 
 
 class NormalizedMoE(nn.Module):
@@ -227,4 +228,5 @@ class NormalizedMoE(nn.Module):
 
 def moe_layer_ids(model: nn.Module) -> list[int]:
     """Decoder layers that hold an MoE, read from the built (possibly FSDP-wrapped) model."""
-    return sorted(module.layer_id for module in model.modules() if isinstance(module, NormalizedMoE))
+    moe_cls = (NormalizedMoE, NormalizedLatentMoE)
+    return sorted(module.layer_id for module in model.modules() if isinstance(module, moe_cls))

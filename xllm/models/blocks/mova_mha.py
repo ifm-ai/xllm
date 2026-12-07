@@ -5,6 +5,7 @@ from torch import nn
 from xllm.modules import (
     MoVAttention,
     NormalizedMoE,
+    NormalizedLatentMoE,
 )
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
@@ -34,6 +35,9 @@ class TransformerMoVABlock(nn.Module):
         self.apply_causal_conv = cfg.apply_conv_in_causal_attn
         self.apply_rmsnorm = cfg.apply_rmsnorm
         self.rmsnorm_eps = cfg.rmsnorm_eps
+        self.norm_affine = cfg.norm_affine
+        self.moe_latent_dim = cfg.moe_latent_dim
+        self.moe_latent_post_rmsnorm = cfg.moe_latent_post_rmsnorm
 
         if self.fused_block:
             assert cfg.causal_attn_backend in ['flash', 'xattn'], f"flash or xattn attention backend is required for fused block."
@@ -83,12 +87,17 @@ class TransformerMoVABlock(nn.Module):
             init_std=cfg.init_std,
         )
 
-        self.moe = NormalizedMoE(
+        # the routed experts run in the residual stream, or in a latent space of it
+        moe_cls, latent_kwargs = NormalizedMoE, {}
+        if cfg.moe_latent_alpha is not None:
+            moe_cls = NormalizedLatentMoE
+            latent_kwargs = dict(latent_dim=cfg.moe_latent_dim, latent_post_rmsnorm=cfg.moe_latent_post_rmsnorm)
+        self.moe = moe_cls(
             layer_id=layer_id,
             model_dim=cfg.model_dim,
             expert_inter_dim=cfg.expert_inter_dim,
-            num_experts=cfg.num_experts,
-            num_activated_experts=cfg.num_activated_experts,
+            num_experts=cfg.effective_num_experts,
+            num_activated_experts=cfg.effective_num_activated_experts,
             num_shared_experts=cfg.num_shared_experts,
             expert_backend=cfg.moe_expert_backend,
             permutation_backend=cfg.moe_permutation_backend,
@@ -113,6 +122,7 @@ class TransformerMoVABlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            **latent_kwargs,
         )
 
     def forward(
@@ -237,7 +247,8 @@ class TransformerMoVABlock(nn.Module):
         # MoE
         total_moe_params, activated_moe_params = moe_num_params(
             model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
-            self.apply_rmsnorm, self.residual_func, self.residual_heads
+            self.apply_rmsnorm, self.residual_func, self.residual_heads,
+            self.moe_latent_dim, self.moe_latent_post_rmsnorm and self.norm_affine
         )
 
         activated_params = activated_mova_params + activated_moe_params
