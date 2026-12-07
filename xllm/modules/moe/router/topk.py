@@ -15,6 +15,7 @@ from xllm.distributed import (
     get_hybrid_shard_data_parallel_world_size
 )
 from xllm.distributed.utils import divide_and_check_no_remainder
+from xllm.modules.moe.permute import fused_permute_y
 
 
 def all_reduce(x: torch.Tensor, world_size: int, group: torch.distributed.ProcessGroup, async_op: bool = False):
@@ -228,6 +229,8 @@ class TopKRouter(torch.nn.Module):
                      to zero.
     """
 
+    routing_type = 'topk'
+
     def __init__(
         self,
         in_features: int,
@@ -280,6 +283,19 @@ class TopKRouter(torch.nn.Module):
             self.bias, self.bias_update_rate, self.scaling_factor, load_balancing_type
         )
         return scores, indices, tokens_per_expert, aux_loss
+
+    def dispatch(self, indices: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The token of every route, with the routes grouped by expert, and the state for combine."""
+        # B*L*K
+        sorted_indices = torch.argsort(indices.flatten(), stable=True)
+        return sorted_indices // self.topk, sorted_indices
+
+    def combine(
+        self, routes: torch.Tensor, scores: torch.Tensor, sorted_indices: torch.Tensor,
+        bsz: int, seq_len: int, backend: str = 'torch'
+    ) -> torch.Tensor:
+        """The weighted sum of the expert outputs of every token: (routes, D) -> (bsz, seq_len, D)."""
+        return fused_permute_y(sorted_indices, routes, scores, bsz, seq_len, self.topk, backend)
 
     def extra_repr(self) -> str:
         return 'in_features={} ({}), n_experts={}, topk={}, score_func={}, bias={}, scaling_factor={}'.format(

@@ -1,6 +1,6 @@
 from .mappings import all_to_all_expert_parallel_region
 from .expert import Expert
-from .router import TopKRouter
+from .router import TopKRouter, DynamicQBRouter, build_router
 from .moe import NormalizedMoE
 from .mova_mha import MoVAttention
 from .mova_mega import MovingAverageGatedMoVAttention

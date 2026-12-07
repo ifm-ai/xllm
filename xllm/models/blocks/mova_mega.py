@@ -72,6 +72,10 @@ class GekkoMoVABlock(nn.Module):
             router_bias=cfg.moe_router_bias,
             router_bias_update_rate=cfg.moe_router_bias_update_rate,
             router_scaling_factor=cfg.moe_router_scaling_factor,
+            router_type=cfg.mova_value_router_type,
+            router_qb_estimator=cfg.moe_router_qb_estimator,
+            router_qb_decay=cfg.moe_router_qb_decay,
+            router_qb_globalnorm=cfg.moe_router_qb_globalnorm,
             residual_func=cfg.residual_func,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
@@ -91,6 +95,10 @@ class GekkoMoVABlock(nn.Module):
             router_bias=cfg.moe_router_bias,
             router_bias_update_rate=cfg.moe_router_bias_update_rate,
             router_scaling_factor=cfg.moe_router_scaling_factor,
+            router_type=cfg.moe_router_type,
+            router_qb_estimator=cfg.moe_router_qb_estimator,
+            router_qb_decay=cfg.moe_router_qb_decay,
+            router_qb_globalnorm=cfg.moe_router_qb_globalnorm,
             dropout=cfg.dropout,
             hidden_dropout=cfg.hidden_dropout,
             norm_num_groups=cfg.layernorm_num_groups,
@@ -131,7 +139,11 @@ class GekkoMoVABlock(nn.Module):
 
         # MoE
         out, aux_loss_moe = self.moe(y, moe_router_load_balancing_type)
-        aux_loss = None if aux_loss_mova is None else (aux_loss_mova + aux_loss_moe) * 0.5
+        # the mean over the routers with an auxiliary loss: dynamic QB routers have none
+        if aux_loss_mova is None or aux_loss_moe is None:
+            aux_loss = aux_loss_moe if aux_loss_mova is None else aux_loss_mova
+        else:
+            aux_loss = (aux_loss_mova + aux_loss_moe) * 0.5
 
         return out, aux_loss, cache
 
