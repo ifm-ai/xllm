@@ -105,9 +105,6 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         residual = x
 
         x_ = x
-        handle_moe_norm_w = None
-        handle_moe_norm_b = None
-
         mx, _, _ = layer_or_rmsnorm_fwd(
             x_, attn_norm_w, attn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
         )
@@ -385,12 +382,8 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         residual_grad = out_grad
 
         # recompute xf
-        xo_ = xo
-        x_ = x
-        handle_x = None
-
         xf, xo_mean, xo_invvar = layer_or_rmsnorm_fwd(
-            xo_, moe_norm_w, moe_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
+            xo, moe_norm_w, moe_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
         )
 
         xf_flat = xf.flatten(end_dim=-2)
@@ -401,13 +394,9 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         if aux_loss_grad is not None:
             aux_loss_grad = aux_loss_grad * 0.5
 
-        if handle_x is not None:
-            handle_x.wait()
-            x_ = reshape_gathered_tensor_along_specific_dim(x_, gather_dim=2)
-
         # recompute mx
         mx, x_mean, x_invvar = layer_or_rmsnorm_fwd(
-            x_, attn_norm_w, attn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
+            x, attn_norm_w, attn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
         )
         sx = mx
         mx, handle_mx = all_gather(mx, parallel_region='model', async_op=True)
@@ -422,7 +411,7 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         )
 
         xo_grad, moe_norm_w_grad, moe_norm_b_grad = layer_or_rmsnorm_bwd(
-            xf_grad, xo_, xo_mean, xo_invvar, moe_norm_w, moe_norm_b, norm_local_groups, apply_rmsnorm
+            xf_grad, xo, xo_mean, xo_invvar, moe_norm_w, moe_norm_b, norm_local_groups, apply_rmsnorm
         )
 
         residual_grad = torch.add(xo_grad, residual_grad, out=xo_grad)
@@ -503,7 +492,7 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             sx, permuted_sx, v_original_scores, v_routing_indices, v_org_topk_scores, v_tokens_per_expert,
             v_sorted_indices, v_inverse_indices, v_group_sizes, mova_router_w, mova_router_bias, router_bias_update_rate,
             routing_score_func, routing_scaling_factor, router_load_balancing_type, n_values, mova_topk,
-            value_backend, moe_permutation_backend, x_, x_mean, x_invvar,
+            value_backend, moe_permutation_backend, x, x_mean, x_invvar,
             attn_norm_w, attn_norm_b, norm_local_groups, apply_rmsnorm,
         )
 
