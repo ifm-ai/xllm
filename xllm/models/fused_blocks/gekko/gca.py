@@ -67,6 +67,18 @@ from xllm.models.fused_blocks.distributed import (
 )
 
 
+def _slice_current_bos_mask(
+    bos_mask: Optional[torch.Tensor],
+    seq_len: int,
+    attention_chunk_size: int,
+    recv_from_prev: bool,
+) -> Optional[torch.Tensor]:
+    if recv_from_prev and bos_mask is not None:
+        assert bos_mask.shape[1] == seq_len + attention_chunk_size
+        return bos_mask[:, attention_chunk_size:]
+    return bos_mask
+
+
 class GCABlockFunction(torch.autograd.Function):
     """
 
@@ -243,7 +255,7 @@ class GCABlockFunction(torch.autograd.Function):
 
         if send_to_next:
             _, handle4 = send_prev_conv_state_to_next(final_conv_state_k.contiguous())
-            _, handle5 = send_prev_key_or_value_to_next(xv_[:, (seq_len - attention_chunk_size):])
+            _, handle5 = send_prev_key_or_value_to_next(xv_[:, (seq_len - attention_chunk_size):].contiguous())
         else:
             handle4 = None
             handle5 = None
@@ -599,11 +611,9 @@ class GCABlockFunction(torch.autograd.Function):
         hidden_rng_state = ctx.hidden_rng_state
         out_rng_state = ctx.out_rng_state
 
-        if recv_from_prev and bos_mask is not None:
-            assert bos_mask.shape[1] == 2 * attention_chunk_size
-            bos_mask_curr = bos_mask[:, attention_chunk_size:]
-        else:
-            bos_mask_curr = bos_mask
+        bos_mask_curr = _slice_current_bos_mask(
+            bos_mask, seq_len, attention_chunk_size, recv_from_prev
+        )
 
         # recompute xf
         xf, xo_mean, xo_invvar = layer_or_rmsnorm_fwd(
