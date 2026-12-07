@@ -178,7 +178,6 @@ class TransformerMoVABlock(nn.Module):
                 self.moe.norm.eps,
                 self.rmsnorm_eps,
                 self.apply_rmsnorm,
-                self.mova.norm.gather_input,
                 self.residual_func,
                 self.residual_heads,
                 attn_stability_control,

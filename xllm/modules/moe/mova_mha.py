@@ -118,6 +118,7 @@ class MoVAttention(MultiheadAttention):
         self.init_mode = init_mode
         self.init_std = init_std
 
+        assert norm_num_groups % model_parallel_world_size == 0, f"MoVA requires grouped normalization: {norm_num_groups}/{model_parallel_world_size}"
         norm_cls = GroupRMSNorm if apply_rmsnorm else GroupLayerNorm
         norm_eps = (rmsnorm_eps if apply_rmsnorm else layernorm_eps) * stream_eps_scale
         self.norm = norm_cls(
@@ -295,7 +296,7 @@ class MoVAttention(MultiheadAttention):
         residual = x
 
         x = self.norm(x)
-        sx = scatter_to_model_parallel_region(x) if self.norm.gather_input else x
+        sx = x
         # B x L x K
         routing_scores, routing_indices, tokens_per_expert, aux_loss = self.router(sx, load_balancing_type)
         health_collector = get_active_health_collector()
@@ -328,7 +329,7 @@ class MoVAttention(MultiheadAttention):
         xv = fused_permute_y(sorted_indices, xv, routing_scores, bsz, slen, self.topk, self.permutation_backend)
 
         # gather when grouped norm layer
-        mx = gather_copy_model_parallel_region(x) if not self.norm.gather_input else x
+        mx = gather_copy_model_parallel_region(x)
         # QK
         xq = self.wq(mx)
         xk = self.wk(mx)

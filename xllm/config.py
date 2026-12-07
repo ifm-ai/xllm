@@ -572,9 +572,8 @@ class TrainerConf(Config):
         assert self.valid.seq_len % self.model.chunk_size == 0, f"{self.valid.seq_len}/{self.model.chunk_size}"
 
         assert self.model.num_heads % self.model_parallel_size == 0, f"{self.model.num_heads}/{self.model_parallel_size}"
-        if self.model.arch == 'transformer':
-            assert self.model.layernorm_num_groups == 1 or self.model.layernorm_num_groups % self.model_parallel_size == 0, \
-                f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"
-        elif self.model.arch in ['gekko', 'hybrid']:
+        assert self.model.layernorm_num_groups == 1 or self.model.layernorm_num_groups % self.model_parallel_size == 0, \
+            f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"
+        if self.model.arch in ['gekko', 'hybrid'] or self.model.num_values > 0:
             assert self.model.layernorm_num_groups % self.model_parallel_size == 0, \
                 f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"
