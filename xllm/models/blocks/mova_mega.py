@@ -27,7 +27,7 @@ class GekkoMoVABlock(nn.Module):
         self.recompute_awk = cfg.recompute_awk
         self.recompute_fc1_out = cfg.recompute_fc1_out
         self.recompute_fc3_out = cfg.recompute_fc3_out
-        self.apply_causal_conv = cfg.apply_conv_in_sca,
+        self.apply_causal_conv = cfg.apply_conv_in_sca
         self.apply_rmsnorm = cfg.apply_rmsnorm
         self.rmsnorm_eps = cfg.rmsnorm_eps
 
@@ -196,8 +196,8 @@ def mega_mova_num_params(
     model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
     fgate, conv_width, n_values, n_activated_values, apply_bias_term, residual_func, residual_heads
 ):
-    # MEGA
-    mega_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
+    # MEGA: wq, wk, wr (the value projection is routed and counted below)
+    mega_params = model_dim * (n_heads * (head_dim + v_head_dim) + n_kv_heads * head_dim)
     cema_params = model_dim * cema_ndim * 4 + model_dim
     # AWM forget gate
     if fgate:
