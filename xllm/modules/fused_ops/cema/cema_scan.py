@@ -118,10 +118,12 @@ def cema_scan_fwd(
         y, h = cema_sequential_scan_fwd(x, p, q, gamma, bos_mask, hx, residual)
         states = None
     elif backend == 'cub':
+        # B x D x L
         y, h, chunk_decay, chunk_gain = cema_cub_scan_fwd(x.transpose(1, 2), p, q, gamma, bos_mask, hx)
+        # B x L x D
+        y = y.transpose(1, 2)
         if residual:
             y = y + x
-        y = y.transpose(1, 2)
         states = (chunk_decay, chunk_gain)
     else:
         raise ValueError(f"Unknown backend: {backend}.")
@@ -170,12 +172,14 @@ def cema_scan_bwd(
     elif backend == 'cub':
         if h_grad is None:
             h_grad = torch.zeros(x.size(0), x.size(1), p.size(1), dtype=q.dtype, device=x.device)
+        # B x D x L
         x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_cub_scan_bwd(
             y_grad.transpose(1, 2), h_grad, *states, x.transpose(1, 2), p, q, gamma, bos_mask
         )
+        # B x L x D
+        x_grad = x_grad.transpose(1, 2)
         if residual:
             x_grad = x_grad + y_grad
-        x_grad = x_grad.transpose(1, 2)
     else:
         raise ValueError(f"Unknown backend: {backend}.")
 
