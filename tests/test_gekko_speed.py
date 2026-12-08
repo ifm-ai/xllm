@@ -406,7 +406,7 @@ def test(B: int, L: int, D: int, N: int, W: int, H: int, HKV: int, S: int, V: in
         lnt_grad = torch.zeros(B, HKV, S, requires_grad=False, dtype=pt_dtype, device="cuda")
 
     epochs = 1000
-    print(f"B={B}, L={L}, D={D}, W={W}, H={H} ({HKV}), S={S}, V={V}, chunk={chunk_size}, AvgL={avg_len}, dtype={dtype}:")
+    print(f"B={B}, L={L}, D={D}, N={N}, W={W}, H={H} ({HKV}), S={S}, V={V}, chunk={chunk_size}, AvgL={avg_len}, dtype={dtype}:")
     test_decay_timestep_norm(
         x, bos_mask, prev_count, prev_mean, prev_var, norm_w, norm_b,
         y_grad, mean_grad, var_grad, num_groups, 0.999, 0.9999,
