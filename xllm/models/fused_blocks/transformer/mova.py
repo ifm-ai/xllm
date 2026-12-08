@@ -68,6 +68,10 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         fc1_w: Optional[torch.Tensor],
         fc2_w: Optional[torch.Tensor],
         fc3_w: Optional[torch.Tensor],
+        w_down: Optional[torch.Tensor],  # (z, d/MP)
+        w_up: Optional[torch.Tensor],  # (d, z/MP)
+        latent_norm_w: Optional[torch.Tensor],  # (z/MP)
+        latent_post_rmsnorm: bool,
         moe_router_w: torch.Tensor,
         n_experts: int,
         n_local_experts: int,
@@ -154,9 +158,10 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         )
 
         # MoE forward
-        out, aux_loss_moe, routing_out, shared_hiddens, routing_state, rng_states = moe_fwd(
+        out, aux_loss_moe, routing_out, shared_hiddens, routing_state, rng_states, latent_out = moe_fwd(
             xf, moe_router_w,  moe_router_bias, routing_score_func, routing_scaling_factor, router_load_balancing_type,
-            fc1_w, fc2_w, fc3_w, n_experts, n_local_experts, expert_start_idx, expert_end_idx, moe_topk,
+            fc1_w, fc2_w, fc3_w, w_down, w_up, latent_norm_w, latent_post_rmsnorm, rmsnorm_eps,
+            n_experts, n_local_experts, expert_start_idx, expert_end_idx, moe_topk,
             moe_router_type, router_qb_globalnorm,
             expert_w1, expert_w2, expert_w3, expert_backend, moe_permutation_backend,
             hidden_dropout, recompute_fc1_out, recompute_fc3_out
@@ -202,6 +207,9 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             fc1_w,
             fc2_w,
             fc3_w,
+            w_down,
+            w_up,
+            latent_norm_w,
             moe_router_w,
             moe_router_bias,
             expert_w1,
@@ -225,6 +233,7 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             tokens_per_expert,  # (n_experts)
             h1 if not recompute_fc1_out else None,  # (bsz, slen, v/MP)
             h3 if not recompute_fc3_out else None,  # (bsz, slen, v/MP)
+            latent_out,  # (bsz, slen, z/MP)
         )
         ctx.local_heads = local_heads
         ctx.local_kv_heads = local_kv_heads
@@ -239,6 +248,7 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         ctx.mova_router_type = mova_router_type
         ctx.v_group_sizes = v_group_sizes
         # MoE
+        ctx.latent_post_rmsnorm = latent_post_rmsnorm
         ctx.n_experts = n_experts
         ctx.n_local_experts = n_local_experts
         ctx.expert_start_idx = expert_start_idx
@@ -313,6 +323,9 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             fc1_w,
             fc2_w,
             fc3_w,
+            w_down,
+            w_up,
+            latent_norm_w,
             moe_router_w,
             moe_router_bias,
             expert_w1,
@@ -336,6 +349,7 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             tokens_per_expert,  # (n_experts)
             h1,  # (bsz, slen, v/MP)
             h3,  # (bsz, slen, v/MP)
+            latent_out,  # (bsz, slen, z/MP)
         ) = ctx.saved_tensors
 
         local_heads = ctx.local_heads
@@ -352,6 +366,7 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         v_group_sizes = ctx.v_group_sizes
         value_backend = ctx.value_backend
         # MoE
+        latent_post_rmsnorm = ctx.latent_post_rmsnorm
         n_experts = ctx.n_experts
         n_local_experts = ctx.n_local_experts
         moe_topk = ctx.moe_topk
@@ -424,10 +439,12 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         mx, handle_mx = all_gather(mx, parallel_region='model', async_op=True)
 
         # MoE backward
-        xf_grad, ew1_grad, ew2_grad, ew3_grad, fc1_w_grad, fc2_w_grad, fc3_w_grad, moe_router_w_grad = moe_bwd(
+        xf_grad, ew1_grad, ew2_grad, ew3_grad, fc1_w_grad, fc2_w_grad, fc3_w_grad, moe_router_w_grad, \
+            w_down_grad, w_up_grad, latent_norm_w_grad = moe_bwd(
             out_grad, aux_loss_grad, xf, xf_flat, original_scores, routing_indices, org_topk_scores, tokens_per_expert,
             moe_router_w, moe_router_bias, router_bias_update_rate, routing_score_func, routing_scaling_factor, router_load_balancing_type,
-            h1, h3, fc1_w, fc2_w, fc3_w, n_experts, n_local_experts, moe_topk,
+            h1, h3, latent_out, fc1_w, fc2_w, fc3_w, w_down, w_up, latent_norm_w, latent_post_rmsnorm, rmsnorm_eps,
+            n_experts, n_local_experts, moe_topk,
             moe_router_type, router_qb_estimator, router_qb_decay, router_qb_globalnorm, expert_w1, expert_w2, expert_w3,
             expert_backend, moe_permutation_backend, hidden_dropout, group_sizes, input_splits, output_splits, curr_bsz,
             expert_hidden_rng_state, shared_hidden_rng_state, False,
@@ -559,6 +576,10 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             fc1_w_grad,
             fc2_w_grad,
             fc3_w_grad,
+            w_down_grad,
+            w_up_grad,
+            latent_norm_w_grad,
+            None,  # latent_post_rmsnorm
             moe_router_w_grad,
             None,  # n_experts
             None,  # n_local_experts

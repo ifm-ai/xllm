@@ -29,17 +29,40 @@ from .utils import (
     fused_segment_y_bwd_weights_grad,
     grouped_experts_fwd,
     grouped_experts_bwd,
+    rmsnorm_fwd,
+    rmsnorm_bwd,
 )
 from .distributed import (
     all_gather,
     all_reduce,
     all_to_all,
+    reduce_scatter,
+    scatter,
 )
+
+
+def latent_norm_fwd(latent, weight, eps):
+    # RMSNorm over the full latent width: B x L x Z/TP -> B x L x Z/TP
+    latent, _ = all_gather(latent, parallel_region='model', async_op=False)
+    if weight is not None:
+        weight, _ = all_gather(weight, parallel_region='model', async_op=False)
+    out, rstd = rmsnorm_fwd(latent, weight, 1, eps)
+    return scatter(out, parallel_region='model').contiguous(), (latent, rstd, weight)
+
+
+def latent_norm_bwd(out_grad, latent, rstd, weight):
+    out_grad, _ = all_gather(out_grad, parallel_region='model', async_op=False)
+    latent_grad, weight_grad = rmsnorm_bwd(out_grad, latent, rstd, weight, 1)
+    latent_grad = scatter(latent_grad, parallel_region='model').contiguous()
+    if weight_grad is not None:
+        weight_grad = scatter(weight_grad, parallel_region='model').contiguous()
+    return latent_grad, weight_grad
 
 
 def moe_fwd(
     xf, router_w, router_bias, routing_score_func, routing_scaling_factor, router_load_balancing_type,
-    fc1_w, fc2_w, fc3_w, n_experts, n_local_experts, expert_start_idx, expert_end_idx, topk,
+    fc1_w, fc2_w, fc3_w, w_down, w_up, latent_norm_w, latent_post_rmsnorm, rmsnorm_eps,
+    n_experts, n_local_experts, expert_start_idx, expert_end_idx, topk,
     router_type, router_qb_globalnorm,
     expert_w1, expert_w2, expert_w3, expert_backend, moe_permutation_backend,
     hidden_dropout, recompute_fc1_out, recompute_fc3_out,
@@ -54,6 +77,13 @@ def moe_fwd(
         h1, handle_h1 = all_reduce(F.linear(xf, fc1_w), parallel_region='model', async_op=True)
     else:
         h1, handle_h1 = None, None
+
+    # LatentMoE: the routed experts read the down-projection of the input
+    if w_down is not None:
+        # B x L x Z/TP
+        latent_x, handle_latent_x = reduce_scatter(F.linear(xf, w_down), parallel_region='model', async_op=True)
+    else:
+        latent_x, handle_latent_x = xf, None
 
     # Router indices
     if routing_score_func == 'softmax':
@@ -119,8 +149,11 @@ def moe_fwd(
     curr_bsz = input_splits[rank]
     output_splits = [curr_bsz for _ in range(world_size)]
 
+    if handle_latent_x is not None:
+        handle_latent_x.wait()
+
     # B*L*K x D/TP
-    permuted_x = torch.index_select(xf.view(bsz * seq_len, -1), 0, permute_indices)
+    permuted_x = torch.index_select(latent_x.view(bsz * seq_len, -1), 0, permute_indices)
     xp, handle_xp = all_to_all(permuted_x, input_splits, output_splits, parallel_region='model', async_op=True)
 
     if fc3_w is not None:
@@ -179,25 +212,49 @@ def moe_fwd(
         y2 = fused_segment_y(routing_indices, y2, topk_scores, bsz * seq_len, moe_permutation_backend)
         y2 = y2.view(bsz, seq_len, -1)
 
+    # LatentMoE: project the routed mixture back up
+    if w_up is not None:
+        if latent_post_rmsnorm:
+            # B x L x Z/TP: the input of the norm is kept for the backward
+            latent_out = y2
+            y2, _ = latent_norm_fwd(latent_out, latent_norm_w, rmsnorm_eps)
+        else:
+            latent_out = None
+        # B x L x D/TP
+        y2, _ = reduce_scatter(F.linear(y2, w_up), parallel_region='model', async_op=False)
+    else:
+        latent_out = None
+
     # combine shared expert
     out = torch.add(y1, y2, out=y2) if y1 is not None else y2
 
     return (
         out, aux_loss, (original_scores, routing_indices, org_topk_scores, tokens_per_expert), (h1, h3),
-        (group_sizes, input_splits, output_splits, curr_bsz), (expert_hidden_rng_state, shared_hidden_rng_state)
+        (group_sizes, input_splits, output_splits, curr_bsz), (expert_hidden_rng_state, shared_hidden_rng_state),
+        latent_out
     )
 
 
 def moe_bwd(
     out_grad, aux_loss_grad, xf, xf_flat, original_scores, routing_indices, org_topk_scores, tokens_per_expert,
     router_w, router_bias, router_bias_update_rate, routing_score_func, routing_scaling_factor, router_load_balancing_type,
-    h1, h3, fc1_w, fc2_w, fc3_w, n_experts, n_local_experts, topk,
+    h1, h3, latent_out, fc1_w, fc2_w, fc3_w, w_down, w_up, latent_norm_w, latent_post_rmsnorm, rmsnorm_eps,
+    n_experts, n_local_experts, topk,
     router_type, router_qb_estimator, router_qb_decay, router_qb_globalnorm, expert_w1, expert_w2, expert_w3,
     expert_backend, moe_permutation_backend, hidden_dropout, group_sizes, input_splits, output_splits, curr_bsz,
     expert_hidden_rng_state, shared_hidden_rng_state, gather_before_norm,
 ):
     bsz, seq_len, _ = xf.size()
     world_size = len(output_splits)
+    # LatentMoE: recompute the down-projection, and gather the output grad for the up-projection
+    if w_down is not None:
+        # B x L x Z/TP
+        latent_x, handle_latent_x = reduce_scatter(F.linear(xf, w_down), parallel_region='model', async_op=True)
+        # B x L x D
+        out_grad_full, handle_out_grad = all_gather(out_grad, parallel_region='model', async_op=True)
+    else:
+        latent_x, handle_latent_x = xf, None
+
     # recompute router
     if original_scores is None:
         routing_logits = F.linear(xf, router_w).to(torch.float32)
@@ -247,18 +304,39 @@ def moe_bwd(
         raise ValueError(f"Unknown router type: {router_type}.")
 
     # recompute xp
+    if handle_latent_x is not None:
+        handle_latent_x.wait()
     # B*L*K x D/TP
-    permuted_x = torch.index_select(xf.view(bsz * seq_len, -1), 0, permute_indices)
+    permuted_x = torch.index_select(latent_x.view(bsz * seq_len, -1), 0, permute_indices)
     xp, handle_xp = all_to_all(permuted_x, input_splits, output_splits, parallel_region='model', async_op=True)
+
+    # grad of the routed mixture
+    if w_up is not None:
+        if handle_out_grad is not None:
+            handle_out_grad.wait()
+            out_grad_full = reshape_gathered_tensor_along_specific_dim(out_grad_full, gather_dim=2)
+        # (B x L x D) x (D x Z/TP) -> B x L x Z/TP
+        y2_out_grad = out_grad_full.matmul(w_up)
+        if latent_post_rmsnorm:
+            latent_out, latent_norm_saved = latent_norm_fwd(latent_out, latent_norm_w, rmsnorm_eps)
+            y2_out_grad, latent_norm_w_grad = latent_norm_bwd(y2_out_grad, *latent_norm_saved)
+            # (D x B*L) x (B*L x Z/TP) -> D x Z/TP
+            w_up_grad = out_grad_full.flatten(end_dim=-2).t().matmul(latent_out.flatten(end_dim=-2))
+        else:
+            # w_up_grad needs the mixture, recomputed below from the outputs of the experts
+            latent_norm_w_grad = None
+    else:
+        y2_out_grad = out_grad
+        w_up_grad, latent_norm_w_grad = None, None
 
     # B*L*K x D/TP
     if router_type == 'topk':
         y2_grad, inverse_indices = fused_permute_y_bwd_y_grad(
-            out_grad, sorted_indices, scaled_topk_scores, bsz, seq_len, topk, moe_permutation_backend
+            y2_out_grad, sorted_indices, scaled_topk_scores, bsz, seq_len, topk, moe_permutation_backend
         )
     else:
         y2_grad = fused_segment_y_bwd_y_grad(
-            out_grad.flatten(end_dim=-2), routing_indices, scaled_topk_scores, moe_permutation_backend
+            y2_out_grad.flatten(end_dim=-2), routing_indices, scaled_topk_scores, moe_permutation_backend
         )
     y2_grad, handle_y2_grad = all_to_all(y2_grad, input_splits, output_splits, parallel_region='model', async_op=True)
 
@@ -365,7 +443,7 @@ def moe_bwd(
     # router grad
     if router_type == 'topk':
         topk_scores_grad = fused_permute_y_bwd_scores_grad(
-            out_grad, inverse_indices, y2, bsz, seq_len, topk, moe_permutation_backend
+            y2_out_grad, inverse_indices, y2, bsz, seq_len, topk, moe_permutation_backend
         )
         topk_scores_grad = topk_scores_grad.float()
         if routing_scaling_factor is not None:
@@ -377,7 +455,7 @@ def moe_bwd(
         original_scores_grad = torch.zeros_like(original_scores).scatter(-1, routing_indices, topk_scores_grad)
     else:
         topk_scores_grad = fused_segment_y_bwd_weights_grad(
-            out_grad.flatten(end_dim=-2), routing_indices, y2, moe_permutation_backend
+            y2_out_grad.flatten(end_dim=-2), routing_indices, y2, moe_permutation_backend
         )
         # the routes are grouped by expert
         expert_indices = torch.repeat_interleave(tokens_per_expert)
@@ -389,6 +467,20 @@ def moe_bwd(
             not router_qb_globalnorm and topk > 1, routing_scaling_factor,
         )
     original_scores_grad, handle_scores = all_reduce(original_scores_grad, parallel_region='model', async_op=True)
+
+    # LatentMoE without the norm: recompute the routed mixture
+    if w_up is not None and not latent_post_rmsnorm:
+        # B x L x Z/TP
+        if router_type == 'topk':
+            latent_out, _ = fused_permute_y_fwd(
+                sorted_indices, y2, scaled_topk_scores, bsz, seq_len, topk, moe_permutation_backend
+            )
+        else:
+            latent_out = fused_segment_y(
+                routing_indices, y2, scaled_topk_scores, bsz * seq_len, moe_permutation_backend
+            )
+        # (D x B*L) x (B*L x Z/TP) -> D x Z/TP
+        w_up_grad = out_grad_full.flatten(end_dim=-2).t().matmul(latent_out.flatten(end_dim=-2))
 
     if router_load_balancing_type is None:
         assert aux_loss_grad is None
@@ -433,6 +525,17 @@ def moe_bwd(
         xf_grad = fused_segment_y(
             routing_indices, xp_grad, torch.ones_like(scaled_topk_scores), bsz * seq_len, moe_permutation_backend
         ).view(bsz, seq_len, -1)
+
+    # LatentMoE: back through the down-projection
+    if w_down is not None:
+        # B x L x Z
+        latent_x_grad, _ = all_gather(xf_grad, parallel_region='model', async_op=False)
+        # (B x L x Z) x (Z x D/TP) -> B x L x D/TP
+        xf_grad = latent_x_grad.matmul(w_down)
+        # (Z x B*L) x (B*L x D/TP) -> Z x D/TP
+        w_down_grad = latent_x_grad.flatten(end_dim=-2).t().matmul(xf_flat)
+    else:
+        w_down_grad = None
 
     if xf_grad_shared is not None:
         xf_grad = torch.add(xf_grad, xf_grad_shared, out=xf_grad)
@@ -481,4 +584,7 @@ def moe_bwd(
         handle_xf.wait()
         xf_grad = reshape_gathered_tensor_along_specific_dim(xf_grad, gather_dim=2)
 
-    return xf_grad, ew1_grad, ew2_grad, ew3_grad, fc1_w_grad, fc2_w_grad, fc3_w_grad, router_w_grad
+    return (
+        xf_grad, ew1_grad, ew2_grad, ew3_grad, fc1_w_grad, fc2_w_grad, fc3_w_grad, router_w_grad,
+        w_down_grad, w_up_grad, latent_norm_w_grad
+    )

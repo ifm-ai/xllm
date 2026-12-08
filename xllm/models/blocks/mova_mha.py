@@ -142,6 +142,7 @@ class TransformerMoVABlock(nn.Module):
             # the settings of a router type are shared by the routers of the values and of the experts
             routers = {router.routing_type: router for router in (self.mova.router, self.moe.router)}
             topk_router, qb_router = routers.get('topk'), routers.get('dynamic_qb')
+            latent = self.moe_latent_dim is not None
             return fn.apply(
                 self.layer_id,
                 x,
@@ -178,6 +179,10 @@ class TransformerMoVABlock(nn.Module):
                 self.moe.fc1.weight if self.moe.fc1 is not None else None,
                 self.moe.fc2.weight if self.moe.fc2 is not None else None,
                 self.moe.fc3.weight if self.moe.fc3 is not None else None,
+                self.moe.w_down.weight if latent else None,
+                self.moe.w_up.weight if latent else None,
+                self.moe.latent_norm.weight if self.moe_latent_post_rmsnorm else None,
+                self.moe_latent_post_rmsnorm,
                 self.moe.router.weight,
                 self.moe.n_experts,
                 self.moe.n_local_experts,

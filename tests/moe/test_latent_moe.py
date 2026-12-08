@@ -143,8 +143,8 @@ def test_latent_moe_config_validation():
     with pytest.raises(AssertionError, match='requires moe_latent_alpha'):
         ModelConf(**MOE, moe_latent_post_rmsnorm=True)
 
-    with pytest.raises(AssertionError, match='not supported by fused blocks'):
-        ModelConf(**MOE, moe_latent_alpha=4, fused_block=True, causal_attn_backend='flash')
+    # the fused blocks support it too
+    assert ModelConf(**MOE, moe_latent_alpha=4, fused_block=True, causal_attn_backend='flash').moe_latent_dim == 4
 
 
 def test_latent_moe_keeps_the_router_and_shared_experts_in_the_residual_stream():

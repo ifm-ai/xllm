@@ -43,6 +43,13 @@ CASES = {  # name: (model overrides, load balancing type)
     "mova qb experts dot": (MOVA | dict(moe_router_type="dynamic_qb"), "dot"),
     "mova qb": (MOVA | QB | dict(mova_value_router_type="dynamic_qb"), None),
     "mova qb recompute": (MOVA | QB | RECOMPUTE | dict(mova_value_router_type="dynamic_qb"), None),
+    "moe latent dot": (MOE | dict(moe_latent_alpha=2), "dot"),
+    "moe latent rmsnorm": (MOE | dict(moe_latent_alpha=2, moe_latent_post_rmsnorm=True), None),
+    "moe qb latent": (MOE | QB | dict(moe_latent_alpha=2), None),
+    "mova latent dot": (MOVA | dict(moe_latent_alpha=2), "dot"),
+    "mova qb latent rmsnorm": (MOVA | QB | dict(mova_value_router_type="dynamic_qb", moe_latent_alpha=2,
+                                                moe_latent_post_rmsnorm=True), None),
+    "moe qb latent recompute": (MOE | QB | RECOMPUTE | dict(moe_latent_alpha=2), None),
     "gekko": (dict(arch="gekko", init_mode="he", init_std=None, sca_backend="swift"), None),
 }
 # The fused blocks add the residuals plainly and ignore residual_func="ortho"; drop this once they apply it.

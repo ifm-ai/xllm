@@ -71,25 +71,33 @@ def _run_unfused(moe, x, out_grad, backend):
 
 @torch.no_grad()
 def _run_fused(moe, x, out_grad, backend, recompute=False):
-    # the fused forward and backward of a NormalizedMoE, on its weights; with recompute, the backward recomputes the
-    # router scores and the hidden states of the shared experts instead of getting them
+    # the fused forward and backward of a NormalizedMoE or a NormalizedLatentMoE, on its weights; with recompute, the
+    # backward recomputes the router scores and the hidden states of the shared experts instead of getting them
     router, experts = moe.router, moe.experts
     dynamic_qb = router.routing_type == 'dynamic_qb'
     fcs = [fc.weight if fc is not None else None for fc in (moe.fc1, moe.fc2, moe.fc3)]
-    out, aux_loss, routing_out, shared_hiddens, routing_state, rng_states = moe_fwd(
+    if hasattr(moe, 'w_down'):
+        norm = moe.latent_norm
+        latent = [
+            moe.w_down.weight, moe.w_up.weight, norm.weight if norm is not None else None, norm is not None,
+            norm.eps if norm is not None else 1e-6,
+        ]
+    else:
+        latent = [None, None, None, False, 1e-6]
+    out, aux_loss, routing_out, shared_hiddens, routing_state, rng_states, latent_out = moe_fwd(
         x, router.weight, router.bias, router.score_func, router.scaling_factor, None,
-        *fcs, moe.n_experts, moe.n_local_experts, moe.expert_start_idx, moe.expert_end_idx, moe.topk,
+        *fcs, *latent, moe.n_experts, moe.n_local_experts, moe.expert_start_idx, moe.expert_end_idx, moe.topk,
         router.routing_type, router.globalnorm if dynamic_qb else None,
         experts.weight1, experts.weight2, experts.weight3, experts.backend, backend, 0.0, recompute, recompute,
     )
     assert aux_loss is None
     out = out.clone()
     original_scores, *routes = routing_out
-    x_grad, ew1, ew2, ew3, fc1, fc2, fc3, router_w = moe_bwd(
+    x_grad, ew1, ew2, ew3, fc1, fc2, fc3, router_w, w_down, w_up, latent_norm_w = moe_bwd(
         out_grad.clone(), None, x, x.flatten(end_dim=-2), None if recompute else original_scores, *routes,
         router.weight, router.bias, None if dynamic_qb else router.bias_update_rate,
         router.score_func, router.scaling_factor, None,
-        *shared_hiddens, *fcs, moe.n_experts, moe.n_local_experts, moe.topk,
+        *shared_hiddens, latent_out, *fcs, *latent, moe.n_experts, moe.n_local_experts, moe.topk,
         router.routing_type, *((router.estimator, router.decay, router.globalnorm) if dynamic_qb else (None, None, None)),
         experts.weight1, experts.weight2, experts.weight3, experts.backend, backend, 0.0,
         *routing_state, *rng_states, False,
@@ -97,6 +105,7 @@ def _run_fused(moe, x, out_grad, backend, recompute=False):
     grads = {
         'router.weight': router_w, 'experts.weight1': ew1, 'experts.weight2': ew2, 'experts.weight3': ew3,
         'fc1.weight': fc1, 'fc2.weight': fc2, 'fc3.weight': fc3,
+        'w_down.weight': w_down, 'w_up.weight': w_up, 'latent_norm.weight': latent_norm_w,
     }
     return out, x_grad, {name: grad for name, grad in grads.items() if grad is not None}, routing_out
 

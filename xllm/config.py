@@ -353,7 +353,6 @@ class ModelConf(Config):
             assert self.num_dense_layers is None
 
         if self.moe_latent_alpha is not None:
-            assert not self.fused_block, "LatentMoE is not supported by fused blocks."
             assert self.num_experts > 0, "LatentMoE requires routed experts."
             assert isinstance(self.moe_latent_alpha, int) and self.moe_latent_alpha > 1
             assert self.model_dim % self.moe_latent_alpha == 0
