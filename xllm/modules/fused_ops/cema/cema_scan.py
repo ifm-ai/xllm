@@ -171,8 +171,6 @@ def cema_scan_bwd(
             y_grad, h_grad, x, p, q, gamma, bos_mask, hx, residual
         )
     elif backend == 'cub':
-        if h_grad is None:
-            h_grad = torch.zeros(x.size(0), x.size(1), p.size(1), dtype=q.dtype, device=x.device)
         # B x D x L
         y_grad = y_grad.transpose(1, 2)
         x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_cub_scan_bwd(
