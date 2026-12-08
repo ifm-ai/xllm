@@ -49,6 +49,7 @@ class GekkoMoVABlock(nn.Module):
             awm_orthogonal_update=cfg.awm_orthogonal_update,
             cema_backend=cfg.cema_backend,
             sca_backend=cfg.sca_backend,
+            cema_residual=cfg.cema_residual,
             value_backend=cfg.mova_backend,
             permutation_backend=cfg.moe_permutation_backend,
             apply_causal_conv=cfg.apply_conv_in_sca,

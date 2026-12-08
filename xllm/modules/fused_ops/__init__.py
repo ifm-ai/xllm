@@ -1,8 +1,17 @@
-from .cema_scan import cema_scan
 from .conv.causal_conv1d import (
     causal_conv1d,
     causal_conv1d_fwd,
     causal_conv1d_bwd
+)
+from .cema.cema_scan import (
+    cema_scan,
+    cema_scan_fwd,
+    cema_scan_bwd
+)
+from .cema.cema_coeff import (
+    cema_coeffs,
+    cema_coeffs_fwd,
+    cema_coeffs_bwd
 )
 from .rejection import (
     rejection,

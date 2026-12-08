@@ -43,6 +43,7 @@ class GekkoBlock(nn.Module):
             awm_forget_gate=cfg.apply_awm_gate,
             awm_orthogonal_update=cfg.awm_orthogonal_update,
             cema_backend=cfg.cema_backend,
+            cema_residual=cfg.cema_residual,
             sca_backend=cfg.sca_backend,
             apply_causal_conv=cfg.apply_conv_in_sca,
             causal_conv_width=cfg.causal_conv_width,

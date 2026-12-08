@@ -208,7 +208,8 @@ class ModelConf(Config):
     moe_permutation_backend: str = 'triton'  # Token permutation and unpermutation backend: torch or triton
     # CEMA
     cema_ndim: int = 16
-    cema_backend: str = 'cub'
+    cema_backend: str = 'seq'
+    cema_residual: bool = True
     # Causal conv1d
     causal_conv_width: int = 4  # Width of Q/K/V causal convolution kernel in Gekko. Currently supports 1-4 tokens
     causal_conv_backend: str = 'triton'  # triton or fla
@@ -289,6 +290,7 @@ class ModelConf(Config):
         assert self.moe_permutation_backend in ['torch', 'triton']
         assert self.timenorm_backend in ['cub', 'lookback']
         assert self.causal_conv_backend in ['fla', 'triton']
+        assert self.cema_backend in ['cub', 'seq']
 
         if self.fused_block:
             assert not self.layerwise_ckpt, 'disable layer-wise checkpointing when using fused block'

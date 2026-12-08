@@ -15,6 +15,8 @@ from xllm.modules.fused_ops import (
     adaptive_working_memory_bwd,
     causal_conv1d_fwd,
     causal_conv1d_bwd,
+    cema_scan_fwd,
+    cema_scan_bwd
 )
 import xllm_extension.ops as xllm_ops
 
@@ -141,8 +143,6 @@ def test_decay_timestep_norm(
 def test_scan_cema(
     x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, backend
 ):
-    cema_scan_fwd = xllm_ops.cema_cub_scan_fwd
-    cema_scan_bwd = xllm_ops.cema_cub_scan_bwd
 
     x = x.contiguous()
     y_grad = y_grad.contiguous()
@@ -151,16 +151,16 @@ def test_scan_cema(
         bsz, _, length = x.size()
         # warm up
         for _ in range(100):
-            y, h, chunk_decay, chunk_gain = cema_scan_fwd(x, p, q, gamma, bos_mask, hx)
-            x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_scan_bwd(
-                y_grad, h_grad, chunk_decay, chunk_gain, x, p, q, gamma, bos_mask
+            y, h, states = cema_scan_fwd(x, hx, p, q, gamma, bos_mask, backend, True)
+            cema_scan_bwd(
+                y_grad, h_grad, x, hx, p, q, gamma, bos_mask, states, backend, True
             )
 
         torch.cuda.synchronize()
 
         start = timer()
         for _ in range(epochs):
-            y, h, chunk_decay, chunk_gain = cema_scan_fwd(x, p, q, gamma, bos_mask, hx)
+            y, h, states = cema_scan_fwd(x, hx, p, q, gamma, bos_mask, backend, True)
 
         torch.cuda.synchronize()
 
@@ -169,7 +169,9 @@ def test_scan_cema(
 
         start = timer()
         for _ in range(epochs):
-            cema_scan_bwd(y_grad, h_grad, chunk_decay, chunk_gain, x, p, q, gamma, bos_mask)
+            cema_scan_bwd(
+                y_grad, h_grad, x, hx, p, q, gamma, bos_mask, states, backend, True
+            )
 
         torch.cuda.synchronize()
 
@@ -350,7 +352,7 @@ def test_adaptive_working_memory(
         print(f'awk (ortho={ortho}) bwd: {delta:.2f}s')
 
 
-def test(B: int, L: int, D: int, W: int, H: int, HKV: int, S: int, V: int, chunk_size: int, avg_len: int, dtype: str):
+def test(B: int, L: int, D: int, N: int, W: int, H: int, HKV: int, S: int, V: int, chunk_size: int, avg_len: int, dtype: str):
     assert L % chunk_size == 0
     if avg_len == 0:
         avg_len = L
@@ -366,19 +368,19 @@ def test(B: int, L: int, D: int, W: int, H: int, HKV: int, S: int, V: int, chunk
         norm_w = torch.randn(D, requires_grad=False, dtype=pt_dtype, device="cuda")
         norm_b = torch.randn(D, requires_grad=False, dtype=pt_dtype, device="cuda")
 
-        # hx = torch.randn(B, D, N, requires_grad=False, dtype=torch.complex64, device="cuda")
-        # alpha = torch.randn(D, N, requires_grad=False, dtype=torch.float32, device="cuda")
-        # delta = torch.randn(D, N, requires_grad=False, dtype=torch.float32, device="cuda")
-        # theta = torch.randn(D, N, requires_grad=False, dtype=torch.float32, device="cuda")
-        # gamma = torch.randn(D, N, requires_grad=False, dtype=torch.complex64, device="cuda")
-        # # D x N
-        # alpha = torch.sigmoid(alpha)
-        # delta = torch.sigmoid(delta)
-        # # coeffs
-        # p = alpha
-        # q = torch.polar(1.0 - alpha * delta, theta)
-        # scale = math.sqrt(1.0 / N)
-        # gamma = gamma * scale
+        hx = torch.randn(B, D, N, requires_grad=False, dtype=torch.complex64, device="cuda")
+        alpha = torch.randn(D, N, requires_grad=False, dtype=torch.float32, device="cuda")
+        delta = torch.randn(D, N, requires_grad=False, dtype=torch.float32, device="cuda")
+        theta = torch.randn(D, N, requires_grad=False, dtype=torch.float32, device="cuda")
+        gamma = torch.randn(D, N, requires_grad=False, dtype=torch.complex64, device="cuda")
+        # D x N
+        alpha = torch.sigmoid(alpha)
+        delta = torch.sigmoid(delta)
+        # coeffs
+        p = alpha
+        q = torch.polar(1.0 - alpha * delta, theta)
+        scale = math.sqrt(1.0 / N)
+        gamma = gamma * scale
 
         conv_w = torch.randn(D, W, requires_grad=False, dtype=pt_dtype, device="cuda")
         init_states = torch.randn(B, W - 1, D, requires_grad=False, dtype=pt_dtype, device="cuda")
@@ -398,7 +400,7 @@ def test(B: int, L: int, D: int, W: int, H: int, HKV: int, S: int, V: int, chunk
         mean_grad = torch.zeros(B, num_groups, dtype=pt_dtype).to("cuda")
         var_grad = torch.zeros(B, num_groups, dtype=pt_dtype).to("cuda")
         y_grad = torch.randn(B, L, D, requires_grad=False, dtype=pt_dtype, device="cuda")
-        # h_grad = torch.zeros(B, D, N, requires_grad=False, dtype=torch.complex64, device="cuda")
+        h_grad = torch.zeros(B, D, N, requires_grad=False, dtype=torch.complex64, device="cuda")
         out_grad = torch.randn(B, L, H, V, requires_grad=False, dtype=pt_dtype, device="cuda")
         mem_grad = torch.zeros(B, HKV, S, V, requires_grad=False, dtype=pt_dtype, device="cuda")
         lnt_grad = torch.zeros(B, HKV, S, requires_grad=False, dtype=pt_dtype, device="cuda")
@@ -416,7 +418,8 @@ def test(B: int, L: int, D: int, W: int, H: int, HKV: int, S: int, V: int, chunk
         1e-5, epochs, 'lookback'
     )
     ##################################################
-    # test_scan_cema(x.transpose(1, 2), hx, p, q, gamma, y_grad.transpose(1, 2), h_grad, bos_mask, epochs, 'cub')
+    test_scan_cema(x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, 'cub')
+    test_scan_cema(x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, 'seq')
     ###########################################################
     test_causal_conv1d(x, None, conv_w, None, y_grad, final_state_grad, bos_mask, epochs, 'fla')
     test_causal_conv1d(x, None, conv_w, None, y_grad, final_state_grad, bos_mask, epochs, 'triton')
@@ -439,21 +442,23 @@ def main(seed: int, dtype: str):
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
-    for B, L, D, H, K, S, V, C in [
+    for B, L, D, N, H, K, S, V, C in [
         # [4, 65536, 1536, 8, 8, 128, 256, 4096],
         # [4, 65536, 1536, 32, 16, 64, 64, 4096],
         # [4, 65536, 1536, 24, 12, 96, 96, 4096],
-        [4, 65536, 1536, 16, 8, 128, 128, 4096],
-        [4, 65536, 1536, 12, 6, 192, 192, 4096],
-        [4, 65536, 1536, 8, 4, 256, 256, 4096],
+        [4, 65536, 8, 1536, 16, 8, 128, 128, 4096],
+        [4, 65536, 8, 1536, 12, 6, 192, 192, 4096],
+        [4, 65536, 8, 1536, 8, 4, 256, 256, 4096],
         # [1, 16384, 4096, 16, 4, 256, 2048, 2048],
         # [1, 32768, 4096, 16, 4, 256, 2048, 4096],
         # [1, 32768, 4096, 16, 16, 128, 256, 4096],
-        [1, 131072, 2560, 32, 8, 128, 128, 4096],
+        [1, 131072, 2560, 8, 32, 8, 128, 128, 4096],
+        [1, 131072, 3584, 8, 40, 8, 128, 128, 4096],
+        [1, 131072, 3584, 16, 40, 8, 128, 128, 4096],
     ]:
         for avg_len in [16000, 32000]:
             W = 4
-            test(B, L, D, W, H, K, S, V, C, avg_len, dtype)
+            test(B, L, D, N, W, H, K, S, V, C, avg_len, dtype)
 
 
 if __name__ == "__main__":

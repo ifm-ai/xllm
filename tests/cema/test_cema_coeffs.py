@@ -2,7 +2,10 @@ import math
 import torch
 import fire
 
-import xllm_extension.ops as xllm_ops
+from xllm.modules.fused_ops import (
+    cema_coeffs_fwd,
+    cema_coeffs_bwd
+)
 
 
 def reference(alpha, delta, theta):
@@ -19,11 +22,13 @@ def test(D: int, N: int):
     alpha = torch.randn(D, N, device="cuda")
     delta = torch.randn(D, N, device="cuda")
     theta = torch.randn(D, device="cuda")
+    gamma = torch.randn(D, N, 2, device="cuda")
     p_grad = torch.randn(D, N, device="cuda")
     q_grad = torch.randn(D, N, dtype=torch.complex64, device="cuda")
+    gamma_grad = torch.randn(D, N, dtype=torch.complex64, device="cuda")
 
-    p, q = xllm_ops.cema_coeffs_fwd(alpha, delta, theta)
-    alpha_grad, delta_grad, theta_grad = xllm_ops.cema_coeffs_bwd(p_grad, q_grad, alpha, delta, theta)
+    p, q, _ = cema_coeffs_fwd(alpha, delta, theta, gamma)
+    alpha_grad, delta_grad, theta_grad, _ = cema_coeffs_bwd(p_grad, q_grad, gamma_grad, alpha, delta, theta)
 
     params = [t.double().requires_grad_() for t in (alpha, delta, theta)]
     p_ref, q_ref = reference(*params)

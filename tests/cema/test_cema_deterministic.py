@@ -20,7 +20,7 @@ def scan_cema_fwd(
     backend: str
 ):
     # The sequential backend runs on B x L x D, and its backward takes h0.
-    if backend == 'sequential':
+    if backend == 'seq':
         y, h = xllm_ops.cema_sequential_scan_fwd(x.transpose(1, 2).contiguous(), p, q, gamma, bos_mask, hx)
         return y.transpose(1, 2), h, (hx,)
     y, h, chunk_decay, chunk_gain = xllm_ops.cema_cub_scan_fwd(x, p, q, gamma, bos_mask, hx)
@@ -53,7 +53,7 @@ def scan_cema_bwd(
     bos_mask: Tensor,  # B x L
     backend: str
 ):
-    if backend == 'sequential':
+    if backend == 'seq':
         # x, y_grad and x_grad are B x L x D.
         x_grad, p_grad, q_grad, gamma_grad, hx_grad = xllm_ops.cema_sequential_scan_bwd(
             y_grad.transpose(1, 2).contiguous(), h_grad, x.transpose(1, 2).contiguous(),
@@ -91,7 +91,7 @@ def test(B: int, L: int, D: int, N: int, dtype: str):
         y_grad = torch.randn(B, D, L, requires_grad=False, dtype=pt_dtype, device="cuda")
         h_grad = torch.randn(B, D, N, dtype=torch.complex64, device="cuda")
 
-        for backend in ['cub', 'sequential']:
+        for backend in ['cub', 'seq']:
             # forward-1
             y1_scan, h1_scan, states1 = scan_cema_fwd(x, hx, p, q, gamma, bos_mask, backend)
             h1_scan = _c2r(h1_scan)
