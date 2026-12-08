@@ -207,7 +207,7 @@ def cema_bwd(
     )
 
     alpha_grad, delta_grad, theta_grad, gamma_grad = cema_coeffs_bwd(
-        p_grad, q_grad, gamma_grad, alpha.float(), theta.float(), delta.float()
+        p_grad, q_grad, gamma_grad, alpha.float(), delta.float(), theta.float()
     )
 
     alpha_grad = alpha_grad.to(x)
