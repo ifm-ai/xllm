@@ -232,8 +232,8 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
             flash_rng_state,
             xo,  # (bsz, slen, d/MP)
             original_scores if not recompute_router else None,  # (bsz, slen, n_experts)
-            routing_indices,  # (bsz, slen, topk), or (routes) for dynamic QB
-            org_topk_scores,  # (bsz, slen, topk), or (routes) for dynamic QB
+            routing_indices,  # (bsz, slen, topk) or (routes)
+            org_topk_scores,  # (bsz, slen, topk) or (routes)
             tokens_per_expert,  # (n_experts)
             h1 if not recompute_fc1_out else None,  # (bsz, slen, v/MP)
             h3 if not recompute_fc3_out else None,  # (bsz, slen, v/MP)
@@ -335,8 +335,8 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
             flash_rng_state,
             xo,  # (bsz, slen, d/MP)
             original_scores,  # (bsz, slen, n_experts)
-            routing_indices,  # (bsz, slen, topk), or (routes) for dynamic QB
-            org_topk_scores,  # (bsz, slen, topk), or (routes) for dynamic QB
+            routing_indices,  # (bsz, slen, topk) or (routes)
+            org_topk_scores,  # (bsz, slen, topk) or (routes)
             tokens_per_expert,  # (n_experts)
             h1,  # (bsz, slen, v/MP)
             h3,  # (bsz, slen, v/MP)

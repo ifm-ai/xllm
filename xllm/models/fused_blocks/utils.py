@@ -38,7 +38,7 @@ from xllm.modules.moe.permute import (
     fused_y_segment_bwd_weights_grad
 )
 
-from .distributed import _c2r, _r2c, reduce_scatter
+from .distributed import _c2r, _r2c, all_gather, reduce_scatter, scatter
 
 
 def timenorm_fwd(
@@ -327,6 +327,33 @@ def rmsnorm_bwd(
         return xllm_ops.group_rms_norm_bwd_affine(y_grad, x, xdim, num_groups, rstd, weight + 1.0, False)
     else:
         return xllm_ops.group_rms_norm_bwd(y_grad, x, xdim, num_groups, rstd, False), None
+
+
+def latent_norm_fwd(
+    latent: Tensor,
+    weight: Optional[Tensor],
+    eps: float
+) -> Tuple[Tensor, Tuple[Tensor, Tensor, Optional[Tensor]]]:
+    # B x L x Z/TP -> B x L x Z
+    latent, _ = all_gather(latent, parallel_region='model', async_op=False)
+    if weight is not None:
+        weight, _ = all_gather(weight, parallel_region='model', async_op=False)
+    out, rstd = rmsnorm_fwd(latent, weight, 1, eps)
+    return scatter(out, parallel_region='model').contiguous(), (latent, rstd, weight)
+
+
+def latent_norm_bwd(
+    out_grad: Tensor,
+    latent: Tensor,
+    rstd: Tensor,
+    weight: Optional[Tensor]
+) -> Tuple[Tensor, Optional[Tensor]]:
+    out_grad, _ = all_gather(out_grad, parallel_region='model', async_op=False)
+    latent_grad, weight_grad = rmsnorm_bwd(out_grad, latent, rstd, weight, 1)
+    latent_grad = scatter(latent_grad, parallel_region='model').contiguous()
+    if weight_grad is not None:
+        weight_grad = scatter(weight_grad, parallel_region='model').contiguous()
+    return latent_grad, weight_grad
 
 
 def mem_effn_rmsnorm_bwd(

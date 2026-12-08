@@ -179,7 +179,7 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         out, out_rng_state = memory_efficient_dropout_fwd(out, dropout, True)
         # residual
         out = torch.add(out, residual, out=out)
-        # the mean over the routers with an auxiliary loss: dynamic QB routers have none
+        # mean over the routers with an aux loss
         if aux_loss_mova is None or aux_loss_moe is None:
             aux_loss = aux_loss_moe if aux_loss_mova is None else aux_loss_mova
         else:
@@ -219,8 +219,8 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             xk if not recompute_kv else None,  # (bsz, slen, n_kv_heads, head_dim)
             xv if not recompute_kv else None,  # (bsz, slen, n_kv_heads, head_dim)
             v_original_scores if not recompute_router else None,  # (bsz, slen, n_values)
-            v_routing_indices,  # (bsz, slen, topk), or (routes) for dynamic QB
-            v_org_topk_scores,  # (bsz, slen, topk), or (routes) for dynamic QB
+            v_routing_indices,  # (bsz, slen, topk) or (routes)
+            v_org_topk_scores,  # (bsz, slen, topk) or (routes)
             v_tokens_per_expert,  # (n_experts)
             attn_out if not recompute_attention else None,  # (bsz, slen, n_heads, head_dim)
             attn_readers if not recompute_attention else None,  # (bsz, slen, n_kv_heads, head_dim)
@@ -228,8 +228,8 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             flash_rng_state,
             xo,  # (bsz, slen, d/MP)
             original_scores if not recompute_router else None,  # (bsz, slen, n_experts)
-            routing_indices,  # (bsz, slen, topk), or (routes) for dynamic QB
-            org_topk_scores,  # (bsz, slen, topk), or (routes) for dynamic QB
+            routing_indices,  # (bsz, slen, topk) or (routes)
+            org_topk_scores,  # (bsz, slen, topk) or (routes)
             tokens_per_expert,  # (n_experts)
             h1 if not recompute_fc1_out else None,  # (bsz, slen, v/MP)
             h3 if not recompute_fc3_out else None,  # (bsz, slen, v/MP)
@@ -335,8 +335,8 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             xk,  # (bsz, slen, n_kv_heads, head_dim)
             xv,  # (bsz, slen, n_kv_heads, head_dim)
             v_original_scores,  # (bsz, slen, n_values)
-            v_routing_indices,  # (bsz, slen, topk), or (routes) for dynamic QB
-            v_org_topk_scores,  # (bsz, slen, topk), or (routes) for dynamic QB
+            v_routing_indices,  # (bsz, slen, topk) or (routes)
+            v_org_topk_scores,  # (bsz, slen, topk) or (routes)
             v_tokens_per_expert,  # (n_experts)
             attn_out,  # (bsz, slen, n_heads, head_dim)
             attn_readers,  # (bsz, slen, n_kv_heads, head_dim)
@@ -344,8 +344,8 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             flash_rng_state,
             xo,  # (bsz, slen, d/MP)
             original_scores,  # (bsz, slen, n_experts)
-            routing_indices,  # (bsz, slen, topk), or (routes) for dynamic QB
-            org_topk_scores,  # (bsz, slen, topk), or (routes) for dynamic QB
+            routing_indices,  # (bsz, slen, topk) or (routes)
+            org_topk_scores,  # (bsz, slen, topk) or (routes)
             tokens_per_expert,  # (n_experts)
             h1,  # (bsz, slen, v/MP)
             h3,  # (bsz, slen, v/MP)
@@ -427,7 +427,7 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         out_grad = memory_efficient_dropout_bwd(out_grad, dropout, out_rng_state)
         # Not in place: autograd hands the same aux-loss grad tensor to every layer whose aux losses were summed.
         # None without a load-balancing loss (the forward returns no aux loss).
-        # The aux loss is the mean over the top-k routers: a dynamic QB router has none and ignores the grad.
+        # aux loss grad: mean over the routers with an aux loss
         if aux_loss_grad is not None and mova_router_type == 'topk' and moe_router_type == 'topk':
             aux_loss_grad = aux_loss_grad * 0.5
 

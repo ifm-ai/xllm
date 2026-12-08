@@ -139,7 +139,7 @@ class TransformerMoVABlock(nn.Module):
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             fn = TransformerMoVABlockFunction
-            # the settings of a router type are shared by the routers of the values and of the experts
+            # settings shared by the value and expert routers
             routers = {router.routing_type: router for router in (self.mova.router, self.moe.router)}
             topk_router, qb_router = routers.get('topk'), routers.get('dynamic_qb')
             latent = self.moe_latent_dim is not None

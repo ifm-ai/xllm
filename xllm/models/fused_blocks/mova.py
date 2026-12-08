@@ -98,10 +98,10 @@ def mova_fwd(
         # N
         tokens_per_expert = torch.bincount(routing_indices_flat, minlength=n_values)
     elif router_type == 'dynamic_qb':
-        # The thresholds (router_bias) balance the load, so there is no auxiliary loss, whatever the load balancing type.
+        # no aux loss for dynamic QB
         router_load_balancing_type = None
         routing_scores, _ = dynamic_qb_routing_scores(original_scores, routing_score_func, router_qb_globalnorm)
-        # One entry per route, with the routes grouped by value: routing_indices holds their tokens.
+        # routes grouped by value, routing_indices: their tokens
         value_indices, routing_indices, org_topk_scores = dynamic_qb_select(routing_scores, router_bias)
         # kept in fp32
         topk_scores = dynamic_qb_weights_fwd(
@@ -301,9 +301,9 @@ def mova_bwd(
             topk_scores = org_topk_scores
         scaled_topk_scores = (topk_scores * routing_scaling_factor if routing_scaling_factor else topk_scores).to(mx)
     elif router_type == 'dynamic_qb':
-        # The thresholds (router_bias) balance the load, so there is no auxiliary loss, whatever the load balancing type.
+        # no aux loss for dynamic QB
         router_load_balancing_type, aux_loss_grad = None, None
-        # One entry per route, with the routes grouped by value: routing_indices holds their tokens.
+        # routes grouped by value, routing_indices: their tokens
         scaled_topk_scores = dynamic_qb_weights_fwd(
             org_topk_scores, routing_indices, bsz * seq_len, not router_qb_globalnorm and topk > 1, routing_scaling_factor
         )
@@ -389,7 +389,7 @@ def mova_bwd(
         topk_scores_grad = fused_segment_y_bwd_weights_grad(
             xv_grad_.flatten(end_dim=-2), routing_indices, xvv_, moe_permutation_backend
         )
-        # the routes are grouped by value
+        # routes grouped by value
         value_indices = torch.repeat_interleave(tokens_per_expert)
         routing_scores, routing_scores_denom = dynamic_qb_routing_scores(
             original_scores, routing_score_func, router_qb_globalnorm
@@ -442,7 +442,7 @@ def mova_bwd(
         # B x L x K x D/TP -> B x L x D/TP
         sx_grad = sx_grad.view(bsz, seq_len, topk, -1).sum(2)
     else:
-        # the sum of the routes of every token: routes x D/TP -> B x L x D/TP
+        # routes x D/TP -> B x L x D/TP
         sx_grad = fused_segment_y(
             routing_indices, psx_grad, torch.ones_like(scaled_topk_scores), bsz * seq_len, moe_permutation_backend
         ).view(bsz, seq_len, -1)
@@ -532,7 +532,7 @@ def mova_recompute(
         sorted_indices = torch.argsort(routing_indices.flatten(), stable=True)
         permute_indices = sorted_indices // topk
     elif router_type == 'dynamic_qb':
-        # One entry per route, with the routes grouped by value: routing_indices holds their tokens.
+        # routes grouped by value, routing_indices: their tokens
         topk_scores = dynamic_qb_weights_fwd(
             org_topk_scores, routing_indices, bsz * seq_len, not router_qb_globalnorm and topk > 1, routing_scaling_factor
         )

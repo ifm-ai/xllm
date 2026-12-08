@@ -29,34 +29,15 @@ from .utils import (
     fused_segment_y_bwd_weights_grad,
     grouped_experts_fwd,
     grouped_experts_bwd,
-    rmsnorm_fwd,
-    rmsnorm_bwd,
+    latent_norm_fwd,
+    latent_norm_bwd,
 )
 from .distributed import (
     all_gather,
     all_reduce,
     all_to_all,
     reduce_scatter,
-    scatter,
 )
-
-
-def latent_norm_fwd(latent, weight, eps):
-    # RMSNorm over the full latent width: B x L x Z/TP -> B x L x Z/TP
-    latent, _ = all_gather(latent, parallel_region='model', async_op=False)
-    if weight is not None:
-        weight, _ = all_gather(weight, parallel_region='model', async_op=False)
-    out, rstd = rmsnorm_fwd(latent, weight, 1, eps)
-    return scatter(out, parallel_region='model').contiguous(), (latent, rstd, weight)
-
-
-def latent_norm_bwd(out_grad, latent, rstd, weight):
-    out_grad, _ = all_gather(out_grad, parallel_region='model', async_op=False)
-    latent_grad, weight_grad = rmsnorm_bwd(out_grad, latent, rstd, weight, 1)
-    latent_grad = scatter(latent_grad, parallel_region='model').contiguous()
-    if weight_grad is not None:
-        weight_grad = scatter(weight_grad, parallel_region='model').contiguous()
-    return latent_grad, weight_grad
 
 
 def moe_fwd(
@@ -78,7 +59,7 @@ def moe_fwd(
     else:
         h1, handle_h1 = None, None
 
-    # LatentMoE: the routed experts read the down-projection of the input
+    # latent down-projection
     if w_down is not None:
         # B x L x Z/TP
         latent_x, handle_latent_x = reduce_scatter(F.linear(xf, w_down), parallel_region='model', async_op=True)
@@ -113,10 +94,10 @@ def moe_fwd(
         sorted_indices = torch.argsort(routing_indices_flat, stable=True)
         permute_indices = sorted_indices // topk
     elif router_type == 'dynamic_qb':
-        # The thresholds (router_bias) balance the load, so there is no auxiliary loss, whatever the load balancing type.
+        # no aux loss for dynamic QB
         router_load_balancing_type = None
         routing_scores, _ = dynamic_qb_routing_scores(original_scores, routing_score_func, router_qb_globalnorm)
-        # One entry per route, with the routes grouped by expert: routing_indices holds their tokens.
+        # routes grouped by expert, routing_indices: their tokens
         expert_indices, routing_indices, org_topk_scores = dynamic_qb_select(routing_scores, router_bias)
         # kept in fp32
         topk_scores = dynamic_qb_weights_fwd(
@@ -212,10 +193,10 @@ def moe_fwd(
         y2 = fused_segment_y(routing_indices, y2, topk_scores, bsz * seq_len, moe_permutation_backend)
         y2 = y2.view(bsz, seq_len, -1)
 
-    # LatentMoE: project the routed mixture back up
+    # latent up-projection
     if w_up is not None:
         if latent_post_rmsnorm:
-            # B x L x Z/TP: the input of the norm is kept for the backward
+            # B x L x Z/TP, saved for backward
             latent_out = y2
             y2, _ = latent_norm_fwd(latent_out, latent_norm_w, rmsnorm_eps)
         else:
@@ -246,7 +227,7 @@ def moe_bwd(
 ):
     bsz, seq_len, _ = xf.size()
     world_size = len(output_splits)
-    # LatentMoE: recompute the down-projection, and gather the output grad for the up-projection
+    # recompute latent down-projection
     if w_down is not None:
         # B x L x Z/TP
         latent_x, handle_latent_x = reduce_scatter(F.linear(xf, w_down), parallel_region='model', async_op=True)
@@ -293,9 +274,9 @@ def moe_bwd(
         sorted_indices = torch.argsort(routing_indices.flatten(), stable=True)
         permute_indices = sorted_indices // topk
     elif router_type == 'dynamic_qb':
-        # The thresholds (router_bias) balance the load, so there is no auxiliary loss, whatever the load balancing type.
+        # no aux loss for dynamic QB
         router_load_balancing_type, aux_loss_grad = None, None
-        # One entry per route, with the routes grouped by expert: routing_indices holds their tokens.
+        # routes grouped by expert, routing_indices: their tokens
         scaled_topk_scores = dynamic_qb_weights_fwd(
             org_topk_scores, routing_indices, bsz * seq_len, not router_qb_globalnorm and topk > 1, routing_scaling_factor
         )
@@ -323,7 +304,7 @@ def moe_bwd(
             # (D x B*L) x (B*L x Z/TP) -> D x Z/TP
             w_up_grad = out_grad_full.flatten(end_dim=-2).t().matmul(latent_out.flatten(end_dim=-2))
         else:
-            # w_up_grad needs the mixture, recomputed below from the outputs of the experts
+            # w_up_grad needs the recomputed y2
             latent_norm_w_grad = None
     else:
         y2_out_grad = out_grad
@@ -457,7 +438,7 @@ def moe_bwd(
         topk_scores_grad = fused_segment_y_bwd_weights_grad(
             y2_out_grad.flatten(end_dim=-2), routing_indices, y2, moe_permutation_backend
         )
-        # the routes are grouped by expert
+        # routes grouped by expert
         expert_indices = torch.repeat_interleave(tokens_per_expert)
         routing_scores, routing_scores_denom = dynamic_qb_routing_scores(
             original_scores, routing_score_func, router_qb_globalnorm
@@ -468,7 +449,7 @@ def moe_bwd(
         )
     original_scores_grad, handle_scores = all_reduce(original_scores_grad, parallel_region='model', async_op=True)
 
-    # LatentMoE without the norm: recompute the routed mixture
+    # recompute the routed mixture for w_up_grad
     if w_up is not None and not latent_post_rmsnorm:
         # B x L x Z/TP
         if router_type == 'topk':
@@ -521,12 +502,12 @@ def moe_bwd(
         # B x L x K x D/TP -> B x L x D/TP
         xf_grad = xp_grad.view(bsz, seq_len, topk, -1).sum(dim=2)
     else:
-        # the sum of the routes of every token: routes x D/TP -> B x L x D/TP
+        # routes x D/TP -> B x L x D/TP
         xf_grad = fused_segment_y(
             routing_indices, xp_grad, torch.ones_like(scaled_topk_scores), bsz * seq_len, moe_permutation_backend
         ).view(bsz, seq_len, -1)
 
-    # LatentMoE: back through the down-projection
+    # grad of latent down-projection
     if w_down is not None:
         # B x L x Z
         latent_x_grad, _ = all_gather(xf_grad, parallel_region='model', async_op=False)
