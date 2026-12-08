@@ -162,9 +162,6 @@ def cema_scan_bwd(
     Return:
         y (Tensor): (batch, seqlen, dim)
     """
-    if y_grad is None:
-        y_grad = torch.zeros_like(x)
-
     if backend == 'seq':
         assert states is None
         x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_sequential_scan_bwd(
