@@ -151,16 +151,16 @@ def test_scan_cema(
         bsz, _, length = x.size()
         # warm up
         for _ in range(100):
-            y, h, states = cema_scan_fwd(x, hx, p, q, gamma, bos_mask, backend, True)
+            y, h, states = cema_scan_fwd(x, hx, p, q, gamma, bos_mask, backend, False)
             cema_scan_bwd(
-                y_grad, h_grad, x, hx, p, q, gamma, bos_mask, states, backend, True
+                y_grad, h_grad, x, hx, p, q, gamma, bos_mask, states, backend, False
             )
 
         torch.cuda.synchronize()
 
         start = timer()
         for _ in range(epochs):
-            y, h, states = cema_scan_fwd(x, hx, p, q, gamma, bos_mask, backend, True)
+            y, h, states = cema_scan_fwd(x, hx, p, q, gamma, bos_mask, backend, False)
 
         torch.cuda.synchronize()
 
@@ -170,7 +170,7 @@ def test_scan_cema(
         start = timer()
         for _ in range(epochs):
             cema_scan_bwd(
-                y_grad, h_grad, x, hx, p, q, gamma, bos_mask, states, backend, True
+                y_grad, h_grad, x, hx, p, q, gamma, bos_mask, states, backend, False
             )
 
         torch.cuda.synchronize()
