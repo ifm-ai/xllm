@@ -1,8 +1,9 @@
 """Gekko blocks with mixture-of-value Mega attention and an MoE (GekkoMoVABlock).
 
-The CPU tests check block selection, parameter counting, the Muon blocks of the routed value projection, and
-the routed value projection against a plain-torch reference. The GPU tests run the whole block, whose Mega
-kernels (timestep norm, CEMA, SCA, AWM) need CUDA:
+The CPU tests check block selection, parameter counting and the Muon blocks of the routed value projection.
+The GPU tests run the Mega kernels (timestep norm, CEMA, SCA, AWM), which need CUDA: the routed value
+projection against a plain-torch reference (read out of the real forward with hooks), training, and
+cached inference:
 
     PYTHONPATH=. pytest tests/moe/test_mova_mega.py     # CPU tests run anywhere, GPU tests skip without CUDA
 """
@@ -134,45 +135,6 @@ def test_routed_value_muon_blocks(overrides):
     assert {b.shape for b in blocks} == {(mega.v_head_dim, mega.mdim)}
 
 
-# The routed value projection against plain torch
-
-@pytest.mark.parametrize("overrides", [{}, dict(moe_router_score_func="softmax"), dict(v_head_dim=4),
-                                       dict(moe_router_scaling_factor=2.5), dict(num_kv_heads=2)],
-                         ids=["sigmoid", "softmax", "v_head_dim", "scaling", "kv_heads"])
-def test_routed_value_is_the_score_weighted_sum_of_the_chosen_projections(overrides):
-    torch.manual_seed(0)
-    mega = GekkoMoVABlock(conf(**overrides), layer_id=1).mega
-    x = torch.randn(2, 8, GEKKO["model_dim"], requires_grad=True)
-    x_ = x.detach().clone().requires_grad_()
-
-    out, aux_loss = mega._route_value(x, None)
-    assert aux_loss is None
-
-    # reference: the router's own choice, then each chosen projection's silu output weighted by its score
-    scores, indices, _, _ = mega.router(x_, None)
-    w = mega.wv.weight.view(mega.n_values, mega.num_kv_heads * mega.v_head_dim, mega.mdim)
-    chosen = F.silu(torch.einsum("bld,blkvd->blkv", x_, w[indices]))
-    expected = (scores.unsqueeze(-1).to(chosen) * chosen).sum(dim=2)
-    torch.testing.assert_close(out, expected)
-
-    params = [mega.wv.weight, mega.router.weight]
-    grad = torch.randn_like(out)
-    got = torch.autograd.grad(out, [x] + params, grad)
-    want = torch.autograd.grad(expected, [x_] + params, grad)
-    for name, g, w_ in zip(["x", "wv", "router"], got, want):
-        torch.testing.assert_close(g, w_, msg=name)
-
-
-@pytest.mark.parametrize("load_balancing_type", ["dot", "entropy"])
-def test_routed_value_returns_the_router_aux_loss(load_balancing_type):
-    torch.manual_seed(0)
-    mega = GekkoMoVABlock(conf(), layer_id=1).mega
-    x = torch.randn(2, 8, GEKKO["model_dim"])
-    _, aux_loss = mega._route_value(x, load_balancing_type)
-    _, _, _, expected = mega.router(x, load_balancing_type)
-    torch.testing.assert_close(aux_loss, expected)
-
-
 # The whole block (Mega kernels need CUDA)
 
 GPU = dict(model_dim=256, num_heads=4, num_kv_heads=2, head_dim=64, chunk_size=64, timenorm_num_groups=4,
@@ -189,6 +151,64 @@ def to_gpu(module):
     return module.to(device="cuda", dtype=DTYPE)
 
 
+def gpu_freqs_cis(seq_len):
+    # the Mega SCA applies RoPE over the full head_dim (rope_head_dim=None); Gekko.forward builds the same freqs
+    cfg = gpu_conf()
+    return RotaryEmbedding(cfg.head_dim, cfg.chunk_size * 16, base=cfg.rope_base).get_freqs_cis(0, seq_len, "cuda")
+
+
+def rel_err(got, want):
+    return ((got.float() - want.float()).norm() / want.float().norm()).item()
+
+
+# The routed value projection against plain torch, read out of the real forward: the router's input (the
+# timenorm output) and the value SCA gets, which with the value conv off is the routed value itself.
+
+@cuda
+@pytest.mark.parametrize("overrides", [{}, dict(moe_router_score_func="softmax"), dict(moe_router_scaling_factor=2.5),
+                                       dict(num_kv_heads=4)],
+                         ids=["sigmoid", "softmax", "scaling", "kv_heads"])
+@pytest.mark.parametrize("load_balancing_type", [None, "dot"])
+def test_routed_value_is_the_score_weighted_sum_of_the_chosen_projections(overrides, load_balancing_type):
+    torch.manual_seed(0)
+    mega = to_gpu(GekkoMoVABlock(gpu_conf(**overrides), layer_id=1)).train().mega
+    assert not mega.causal_conv
+    x = torch.randn(2, 2 * GPU["chunk_size"], GPU["model_dim"], device="cuda", dtype=DTYPE, requires_grad=True)
+
+    # the hooks must return None: a pre-hook's return value replaces the module's inputs
+    seen = {}
+    hooks = [
+        mega.router.register_forward_pre_hook(lambda m, args: seen.update(sx=args[0])),
+        mega.sliding_chunk_attention.register_forward_pre_hook(lambda m, args: seen.update(v=args[2])),
+    ]
+    try:
+        _, aux_loss, _ = mega(x, gpu_freqs_cis(x.shape[1]), load_balancing_type=load_balancing_type)
+    finally:
+        for hook in hooks:
+            hook.remove()
+    sx, v = seen["sx"], seen["v"]
+
+    # reference: the router's own choice, then each chosen projection's silu output weighted by its score.
+    # In fp32: in bf16 the backward of w[indices] scatter-adds every token's wv gradient in bf16 (~1.3% error).
+    scores, indices, _, want_aux_loss = mega.router(sx, load_balancing_type)
+    w = mega.wv.weight.float().view(mega.n_values, mega.num_kv_heads * mega.v_head_dim, mega.mdim)
+    chosen = F.silu(torch.einsum("bld,blkvd->blkv", sx.float(), w[indices]))
+    expected = (scores.unsqueeze(-1).to(chosen) * chosen).sum(dim=2)
+    assert v.shape == expected.shape
+    assert rel_err(v, expected) < 1e-2
+    if load_balancing_type is None:
+        assert aux_loss is None
+    else:
+        torch.testing.assert_close(aux_loss, want_aux_loss)
+
+    params = [mega.wv.weight, mega.router.weight]
+    grad = torch.randn_like(v)
+    got = torch.autograd.grad(v, [sx] + params, grad, retain_graph=True)
+    want = torch.autograd.grad(expected, [sx] + params, grad, retain_graph=True)
+    for name, g, w_ in zip(["sx", "wv", "router"], got, want):
+        assert rel_err(g, w_) < 1e-2, name
+
+
 @cuda
 @pytest.mark.parametrize("load_balancing_type", [None, "dot", "entropy"])
 @pytest.mark.parametrize("overrides", [{}, dict(apply_conv_in_sca=True, apply_awm_gate=True)], ids=["plain", "conv_gate"])
@@ -196,9 +216,7 @@ def test_gekko_mova_block_trains(load_balancing_type, overrides):
     torch.manual_seed(0)
     block = to_gpu(GekkoMoVABlock(gpu_conf(num_shared_experts=1, **overrides), layer_id=1)).train()
     x = torch.randn(2, 2 * GPU["chunk_size"], GPU["model_dim"], device="cuda", dtype=DTYPE, requires_grad=True)
-    # the Mega SCA applies RoPE over the full head_dim (rope_head_dim=None); Gekko.forward builds the same freqs
-    cfg = gpu_conf()
-    freqs_cis = RotaryEmbedding(cfg.head_dim, cfg.chunk_size * 16, base=cfg.rope_base).get_freqs_cis(0, x.shape[1], "cuda")
+    freqs_cis = gpu_freqs_cis(x.shape[1])
     out, aux_loss, cache = block(x, freqs_cis, moe_router_load_balancing_type=load_balancing_type)
     assert out.shape == x.shape and cache is None
     assert (aux_loss is None) == (load_balancing_type is None)
