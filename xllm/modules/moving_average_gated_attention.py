@@ -6,7 +6,6 @@ from torch import Tensor, nn
 
 from .rms_norm import GroupRMSNorm
 from .timestep_decay_norm import TimestepDecayNorm
-from .crms_qkv_torch import crms_and_qkv_tanh
 from .complex_exponential_moving_average import MultiHeadComplexEMA
 from xllm.modules.causal_conv import CausalConv1d
 from xllm.modules.sliding_chunk_attention import (
@@ -79,7 +78,6 @@ class MovingAverageGatedAttention(nn.Module):
         timenorm_eps: float = 1e-5,
         timenorm_centered_rms: bool = False,
         timenorm_qkv_surprise_scale: float = 0.0,
-        timenorm_compile: bool = True,
         rmsnorm_eps: float = 1e-6,
         stream_eps_scale: float = 1.0,
         apply_bias_term: bool = False,
@@ -121,9 +119,6 @@ class MovingAverageGatedAttention(nn.Module):
 
         self.chunk_size = chunk_size
         self.timenorm_backend = timenorm_backend
-        self.timenorm_centered_rms = timenorm_centered_rms
-        self.timenorm_qkv_surprise_scale = timenorm_qkv_surprise_scale
-        self.timenorm_compile = timenorm_compile
         self.cema_backend = cema_backend
         self.causal_conv_backend = causal_conv_backend
         self.sca_backend = sca_backend
@@ -137,7 +132,9 @@ class MovingAverageGatedAttention(nn.Module):
         self.timenorm = TimestepDecayNorm(
             mdim, timenorm_num_groups, timenorm_beta1, timenorm_beta2,
             eps=timenorm_eps * stream_eps_scale, backend=timenorm_backend,
-            memory_efficient=memory_efficient_norm
+            memory_efficient=memory_efficient_norm,
+            centered_rms=timenorm_centered_rms,
+            qkv_surprise_scale=timenorm_qkv_surprise_scale,
         )
 
         self.cema = MultiHeadComplexEMA(mdim, ndim, cema_backend)
@@ -426,37 +423,13 @@ class MovingAverageGatedAttention(nn.Module):
             bos_mask_curr = None
 
         # B x L x D
-        if self.timenorm_centered_rms:
-            tn_count = prev_count if prev_count is not None else self.timenorm.prior_count.expand(bsz).contiguous()
-            tn_mean = prev_mean if prev_mean is not None else self.timenorm.prior_mean.expand(bsz, -1).float().contiguous()
-            tn_var = prev_var if prev_var is not None else self.timenorm.prior_var.expand(bsz, -1).float().contiguous()
-            x, prev_count, prev_mean, prev_var, g_qkv = crms_and_qkv_tanh(
-                x,
-                bos_mask_curr,
-                tn_count,
-                tn_mean,
-                tn_var,
-                self.timenorm.weight + 1.0,
-                self.timenorm.bias,
-                self.timenorm.groups_per_partition,
-                padding_mask=None,
-                beta1=self.timenorm.beta1,
-                beta2_slow=self.timenorm.beta2,
-                c_scale=self.timenorm_qkv_surprise_scale,
-                eps=self.timenorm.eps,
-                use_compile=self.timenorm_compile,
-            )
-        else:
-            x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
-            g_qkv = None
+        x, prev_count, prev_mean, prev_var, g_qkv = self.timenorm(
+            x, bos_mask_curr, prev_count, prev_mean, prev_var, return_gain=True,
+        )
         # B x D x L
         cema, hx = self.cema(x.transpose(1, 2), hx, bos_mask_curr)
 
-        if g_qkv is not None:
-            x_qkv = (x.view(bsz, seq_len, self.timenorm.groups_per_partition, -1) * g_qkv).view_as(x)
-            v = self.wv(x_qkv)
-        else:
-            v = self.wv(x)
+        v = self.wv(self.timenorm.apply_gain(x, g_qkv))
         # B x L x V/TP
         if self.causal_conv:
             output_final_state = cache is not None or should_send_to_next()
@@ -477,11 +450,7 @@ class MovingAverageGatedAttention(nn.Module):
 
         # B x L x D
         mx = gather_copy_model_parallel_region(mx)
-        if g_qkv is not None:
-            g_qkv_full = gather_copy_model_parallel_region(g_qkv.squeeze(-1)).unsqueeze(-1)
-            mx_qkv = (mx.view(bsz, seq_len, self.timenorm.num_groups, -1) * g_qkv_full).view_as(mx)
-        else:
-            mx_qkv = mx
+        mx_qkv = self.timenorm.apply_gain(mx, g_qkv)
         xq = self.wq(mx_qkv)
         xk = self.wk(mx_qkv)
 

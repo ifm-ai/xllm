@@ -61,7 +61,6 @@ class GekkoMoEBlock(nn.Module):
             timenorm_eps=cfg.timenorm_eps,
             timenorm_centered_rms=cfg.timenorm_centered_rms,
             timenorm_qkv_surprise_scale=cfg.timenorm_qkv_surprise_scale,
-            timenorm_compile=cfg.timenorm_compile,
             rmsnorm_eps=cfg.rmsnorm_eps,
             stream_eps_scale=cfg.stream_eps_scale,
             apply_bias_term=cfg.apply_bias_term,
