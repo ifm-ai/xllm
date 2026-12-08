@@ -13,6 +13,7 @@ from xllm.distributed.utils import divide_and_check_no_remainder
 from xllm.health_metrics import get_active_health_collector
 from xllm.modules.rms_norm import GroupRMSNorm
 from xllm.modules.timestep_decay_norm import TimestepDecayNorm
+from xllm.modules.crms_qkv_torch import crms_and_qkv_tanh
 from xllm.modules.causal_conv import CausalConv1d
 from xllm.modules.sliding_chunk_attention import (
     SlidingChunkSoftmaxAttention,
@@ -71,6 +72,9 @@ class GatedChunkAttention(nn.Module):
         timenorm_beta2: float = 0.9999,
         timenorm_backend: str = 'lookback',
         timenorm_eps: float = 1e-5,
+        timenorm_centered_rms: bool = False,
+        timenorm_qkv_surprise_scale: float = 0.0,
+        timenorm_compile: bool = True,
         rmsnorm_eps: float = 1e-6,
         stream_eps_scale: float = 1.0,
         apply_bias_term: bool = False,
@@ -109,6 +113,9 @@ class GatedChunkAttention(nn.Module):
 
         self.chunk_size = chunk_size
         self.timenorm_backend = timenorm_backend
+        self.timenorm_centered_rms = timenorm_centered_rms
+        self.timenorm_qkv_surprise_scale = timenorm_qkv_surprise_scale
+        self.timenorm_compile = timenorm_compile
         self.causal_conv_backend = causal_conv_backend
         self.sca_backend = sca_backend
         self.attn_gate_fn = attn_gate_func
@@ -426,7 +433,29 @@ class GatedChunkAttention(nn.Module):
             bos_mask_curr = None
 
         # B x L x D/TP
-        x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
+        if self.timenorm_centered_rms:
+            tn_count = prev_count if prev_count is not None else self.timenorm.prior_count.expand(bsz).contiguous()
+            tn_mean = prev_mean if prev_mean is not None else self.timenorm.prior_mean.expand(bsz, -1).float().contiguous()
+            tn_var = prev_var if prev_var is not None else self.timenorm.prior_var.expand(bsz, -1).float().contiguous()
+            x, prev_count, prev_mean, prev_var, g_qkv = crms_and_qkv_tanh(
+                x,
+                bos_mask_curr,
+                tn_count,
+                tn_mean,
+                tn_var,
+                self.timenorm.weight + 1.0,
+                self.timenorm.bias,
+                self.timenorm.groups_per_partition,
+                padding_mask=None,
+                beta1=self.timenorm.beta1,
+                beta2_slow=self.timenorm.beta2,
+                c_scale=self.timenorm_qkv_surprise_scale,
+                eps=self.timenorm.eps,
+                use_compile=self.timenorm_compile,
+            )
+        else:
+            x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
+            g_qkv = None
 
         # awm gate
         prev_length = prev_akk.shape[2] if prev_akk is not None else 0
@@ -434,19 +463,24 @@ class GatedChunkAttention(nn.Module):
 
         # B x L x D
         mx = gather_copy_model_parallel_region(x)
+        if g_qkv is not None:
+            g_qkv_full = gather_copy_model_parallel_region(g_qkv.squeeze(-1)).unsqueeze(-1)
+            mx_qkv = (mx.view(bsz, seq_len, self.timenorm.num_groups, -1) * g_qkv_full).view_as(mx)
+        else:
+            mx_qkv = mx
 
         output_final_state = cache_conv is not None or should_send_to_next()
         # B x L x Q/TP
         xq, conv_state_q = self.q_conv(
-            self.wq(mx), conv_state_q, bos_mask_curr, output_final_state, deterministic
+            self.wq(mx_qkv), conv_state_q, bos_mask_curr, output_final_state, deterministic
         )
         # B x L x K/TP
         xk, conv_state_k = self.k_conv(
-            self.wk(mx), conv_state_k, bos_mask_curr, output_final_state, deterministic
+            self.wk(mx_qkv), conv_state_k, bos_mask_curr, output_final_state, deterministic
         )
         # B x L x V/TP
         v, conv_state_v = self.v_conv(
-            self.wv(mx), conv_state_v, bos_mask_curr, output_final_state, deterministic
+            self.wv(mx_qkv), conv_state_v, bos_mask_curr, output_final_state, deterministic
         )
 
         # qk-norm
