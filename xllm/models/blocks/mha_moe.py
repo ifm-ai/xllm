@@ -127,6 +127,7 @@ class TransformerMoEBlock(nn.Module):
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             fn = TransformerMoEBlockFunction
+            dynamic_qb = self.moe.router.routing_type == 'dynamic_qb'
             return fn.apply(
                 self.layer_id,
                 x,
@@ -165,8 +166,12 @@ class TransformerMoEBlock(nn.Module):
                 self.moe.topk,
                 self.moe.permutation_backend,
                 self.moe.router.score_func,
+                self.moe.router.routing_type,
                 self.moe.router.bias,
-                self.moe.router.bias_update_rate,
+                self.moe.router.bias_update_rate if not dynamic_qb else None,
+                self.moe.router.estimator if dynamic_qb else None,
+                self.moe.router.decay if dynamic_qb else None,
+                self.moe.router.globalnorm if dynamic_qb else None,
                 self.moe.router.scaling_factor,
                 moe_router_load_balancing_type,
                 self.moe.experts.weight1,

@@ -17,7 +17,9 @@ from .permute_kernels import (
     _scores_grad_bwd_kernel,
     _fused_y_perm_bwd_kernel,
     _fused_y_segment_fwd_kernel,
-    _fused_y_segment_bwd_kernel
+    _fused_y_segment_bwd_kernel,
+    _y_grad_segment_bwd_kernel,
+    _weights_grad_segment_bwd_kernel
 )
 
 
@@ -377,6 +379,80 @@ def fused_y_segment_bwd(
     )
 
     return grad_y, grad_weights.to(weights.dtype)
+
+
+def fused_y_segment_bwd_y_grad(
+    grad_out: Tensor,
+    token_indices: Tensor,
+    weights: Tensor
+) -> Tensor:
+    """
+    Backward pass of fused gather + weighted reduction for MoE output.
+    Args:
+        grad_out (Tensor):
+            grad tensor of output (shape [num_tokens, dim])
+        token_indices (LongTensor):
+            token of every route (shape [routes])
+        weights (Tensor):
+            tensor for the weights of the routes (shape [routes])
+
+    Returns:
+        grad_y (Tensor):
+            grad tensor of y (shape [routes, dim])
+    """
+    num_routes, D = token_indices.shape[0], grad_out.shape[1]
+
+    grad_y = torch.empty(num_routes, D, device=grad_out.device, dtype=grad_out.dtype)
+    if num_routes == 0:
+        return grad_y
+
+    BLOCK_D = min(triton.next_power_of_2(D), 1024)
+    grid = (num_routes,)
+
+    _y_grad_segment_bwd_kernel[grid](
+        grad_y, grad_out.contiguous(),
+        token_indices.contiguous(), weights.contiguous(),
+        D=D, BLOCK_D=BLOCK_D,
+    )
+
+    return grad_y
+
+
+def fused_y_segment_bwd_weights_grad(
+    grad_out: Tensor,
+    token_indices: Tensor,
+    y: Tensor
+) -> Tensor:
+    """
+    Backward pass of fused gather + weighted reduction for MoE output.
+    Args:
+        grad_out (Tensor):
+            grad tensor of output (shape [num_tokens, dim])
+        token_indices (LongTensor):
+            token of every route (shape [routes])
+        y (Tensor):
+            y tensor of the routes (shape [routes, dim])
+
+    Returns:
+        grad_weights (Tensor):
+            fp32 grad tensor of the weights (shape [routes])
+    """
+    num_routes, D = y.shape
+
+    grad_weights = torch.empty(num_routes, device=y.device, dtype=torch.float32)
+    if num_routes == 0:
+        return grad_weights
+
+    BLOCK_D = min(triton.next_power_of_2(D), 1024)
+    grid = (num_routes,)
+
+    _weights_grad_segment_bwd_kernel[grid](
+        grad_weights, grad_out.contiguous(),
+        y.contiguous(), token_indices.contiguous(),
+        D=D, BLOCK_D=BLOCK_D,
+    )
+
+    return grad_weights
 
 
 class FusedYSegment(torch.autograd.Function):

@@ -12,11 +12,21 @@ from xllm.modules.fused_ops import (
     memory_efficient_dropout_fwd,
     memory_efficient_dropout_bwd,
 )
-from xllm.modules.moe.router import calc_probs
+from xllm.modules.moe.permute import fused_segment_y
+from xllm.modules.moe.router import (
+    calc_probs,
+    dynamic_qb_routing_scores,
+    dynamic_qb_select,
+    dynamic_qb_weights_fwd,
+    dynamic_qb_weights_bwd,
+    update_dynamic_qb_bias,
+)
 from .utils import (
     fused_permute_y_fwd,
     fused_permute_y_bwd_y_grad,
     fused_permute_y_bwd_scores_grad,
+    fused_segment_y_bwd_y_grad,
+    fused_segment_y_bwd_weights_grad,
     grouped_experts_fwd,
     grouped_experts_bwd,
 )
@@ -30,6 +40,7 @@ from .distributed import (
 def moe_fwd(
     xf, router_w, router_bias, routing_score_func, routing_scaling_factor, router_load_balancing_type,
     fc1_w, fc2_w, fc3_w, n_experts, n_local_experts, expert_start_idx, expert_end_idx, topk,
+    router_type, router_qb_globalnorm,
     expert_w1, expert_w2, expert_w3, expert_backend, moe_permutation_backend,
     hidden_dropout, recompute_fc1_out, recompute_fc3_out,
 ):
@@ -57,19 +68,35 @@ def moe_fwd(
     # B x L x N
     routing_scores = routing_score_fn(routing_logits)
     original_scores = routing_scores
-    if router_bias is not None:
-        routing_scores = routing_scores + router_bias.to(routing_scores)
-    # B x L x K
-    routing_indices = torch.topk(routing_scores, topk, dim=-1)[1]
-    org_topk_scores = torch.gather(original_scores, dim=-1, index=routing_indices)
-    topk_scores = org_topk_scores / org_topk_scores.sum(dim=-1, keepdim=True) if topk > 1 else org_topk_scores
-    topk_scores = (topk_scores * routing_scaling_factor if routing_scaling_factor else topk_scores).to(xf)
-    # B*L*K
-    routing_indices_flat = routing_indices.flatten()
-    # N
-    tokens_per_expert = torch.bincount(routing_indices_flat, minlength=n_experts)
-    sorted_indices = torch.argsort(routing_indices_flat, stable=True)
-    permute_indices = sorted_indices // topk
+    if router_type == 'topk':
+        if router_bias is not None:
+            routing_scores = routing_scores + router_bias.to(routing_scores)
+        # B x L x K
+        routing_indices = torch.topk(routing_scores, topk, dim=-1)[1]
+        org_topk_scores = torch.gather(original_scores, dim=-1, index=routing_indices)
+        topk_scores = org_topk_scores / org_topk_scores.sum(dim=-1, keepdim=True) if topk > 1 else org_topk_scores
+        topk_scores = (topk_scores * routing_scaling_factor if routing_scaling_factor else topk_scores).to(xf)
+        # B*L*K
+        routing_indices_flat = routing_indices.flatten()
+        # N
+        tokens_per_expert = torch.bincount(routing_indices_flat, minlength=n_experts)
+        sorted_indices = torch.argsort(routing_indices_flat, stable=True)
+        permute_indices = sorted_indices // topk
+    elif router_type == 'dynamic_qb':
+        # The thresholds (router_bias) balance the load, so there is no auxiliary loss, whatever the load balancing type.
+        router_load_balancing_type = None
+        routing_scores, _ = dynamic_qb_routing_scores(original_scores, routing_score_func, router_qb_globalnorm)
+        # One entry per route, with the routes grouped by expert: routing_indices holds their tokens.
+        expert_indices, routing_indices, org_topk_scores = dynamic_qb_select(routing_scores, router_bias)
+        # kept in fp32
+        topk_scores = dynamic_qb_weights_fwd(
+            org_topk_scores, routing_indices, bsz * seq_len, not router_qb_globalnorm and topk > 1, routing_scaling_factor
+        )
+        # N
+        tokens_per_expert = torch.bincount(expert_indices, minlength=n_experts)
+        permute_indices = routing_indices
+    else:
+        raise ValueError(f"Unknown router type: {router_type}.")
 
     if router_load_balancing_type is None:
         aux_loss = None
@@ -146,7 +173,11 @@ def moe_fwd(
         handle_y2.wait()
 
     # permute y2
-    y2, _ = fused_permute_y_fwd(sorted_indices, y2, topk_scores, bsz, seq_len, topk, moe_permutation_backend)
+    if router_type == 'topk':
+        y2, _ = fused_permute_y_fwd(sorted_indices, y2, topk_scores, bsz, seq_len, topk, moe_permutation_backend)
+    else:
+        y2 = fused_segment_y(routing_indices, y2, topk_scores, bsz * seq_len, moe_permutation_backend)
+        y2 = y2.view(bsz, seq_len, -1)
 
     # combine shared expert
     out = torch.add(y1, y2, out=y2) if y1 is not None else y2
@@ -160,7 +191,8 @@ def moe_fwd(
 def moe_bwd(
     out_grad, aux_loss_grad, xf, xf_flat, original_scores, routing_indices, org_topk_scores, tokens_per_expert,
     router_w, router_bias, router_bias_update_rate, routing_score_func, routing_scaling_factor, router_load_balancing_type,
-    h1, h3, fc1_w, fc2_w, fc3_w, n_experts, n_local_experts, topk, expert_w1, expert_w2, expert_w3,
+    h1, h3, fc1_w, fc2_w, fc3_w, n_experts, n_local_experts, topk,
+    router_type, router_qb_estimator, router_qb_decay, router_qb_globalnorm, expert_w1, expert_w2, expert_w3,
     expert_backend, moe_permutation_backend, hidden_dropout, group_sizes, input_splits, output_splits, curr_bsz,
     expert_hidden_rng_state, shared_hidden_rng_state, gather_before_norm,
 ):
@@ -191,27 +223,43 @@ def moe_bwd(
     else:
         handle_h3 = None
 
-    if topk > 1:
-        topk_scores_denom = org_topk_scores.sum(dim=-1, keepdim=True)
-        topk_scores = org_topk_scores / topk_scores_denom
-    else:
-        topk_scores_denom = None
-        topk_scores = org_topk_scores
-    scaled_topk_scores = (topk_scores * routing_scaling_factor if routing_scaling_factor else topk_scores).to(xf)
+    if router_type == 'topk':
+        if topk > 1:
+            topk_scores_denom = org_topk_scores.sum(dim=-1, keepdim=True)
+            topk_scores = org_topk_scores / topk_scores_denom
+        else:
+            topk_scores_denom = None
+            topk_scores = org_topk_scores
+        scaled_topk_scores = (topk_scores * routing_scaling_factor if routing_scaling_factor else topk_scores).to(xf)
 
-    # B*L*K
-    sorted_indices = torch.argsort(routing_indices.flatten(), stable=True)
+        # B*L*K
+        sorted_indices = torch.argsort(routing_indices.flatten(), stable=True)
+        permute_indices = sorted_indices // topk
+    elif router_type == 'dynamic_qb':
+        # The thresholds (router_bias) balance the load, so there is no auxiliary loss, whatever the load balancing type.
+        router_load_balancing_type, aux_loss_grad = None, None
+        # One entry per route, with the routes grouped by expert: routing_indices holds their tokens.
+        scaled_topk_scores = dynamic_qb_weights_fwd(
+            org_topk_scores, routing_indices, bsz * seq_len, not router_qb_globalnorm and topk > 1, routing_scaling_factor
+        )
+        permute_indices = routing_indices
+    else:
+        raise ValueError(f"Unknown router type: {router_type}.")
 
     # recompute xp
     # B*L*K x D/TP
-    permute_indices = sorted_indices // topk
     permuted_x = torch.index_select(xf.view(bsz * seq_len, -1), 0, permute_indices)
     xp, handle_xp = all_to_all(permuted_x, input_splits, output_splits, parallel_region='model', async_op=True)
 
     # B*L*K x D/TP
-    y2_grad, inverse_indices = fused_permute_y_bwd_y_grad(
-        out_grad, sorted_indices, scaled_topk_scores, bsz, seq_len, topk, moe_permutation_backend
-    )
+    if router_type == 'topk':
+        y2_grad, inverse_indices = fused_permute_y_bwd_y_grad(
+            out_grad, sorted_indices, scaled_topk_scores, bsz, seq_len, topk, moe_permutation_backend
+        )
+    else:
+        y2_grad = fused_segment_y_bwd_y_grad(
+            out_grad.flatten(end_dim=-2), routing_indices, scaled_topk_scores, moe_permutation_backend
+        )
     y2_grad, handle_y2_grad = all_to_all(y2_grad, input_splits, output_splits, parallel_region='model', async_op=True)
 
     if original_scores is None:
@@ -315,17 +363,31 @@ def moe_bwd(
         handle_y2.wait()
 
     # router grad
-    topk_scores_grad = fused_permute_y_bwd_scores_grad(
-        out_grad, inverse_indices, y2, bsz, seq_len, topk, moe_permutation_backend
-    )
-    topk_scores_grad = topk_scores_grad.float()
-    if routing_scaling_factor is not None:
-        topk_scores_grad = topk_scores_grad * routing_scaling_factor
+    if router_type == 'topk':
+        topk_scores_grad = fused_permute_y_bwd_scores_grad(
+            out_grad, inverse_indices, y2, bsz, seq_len, topk, moe_permutation_backend
+        )
+        topk_scores_grad = topk_scores_grad.float()
+        if routing_scaling_factor is not None:
+            topk_scores_grad = topk_scores_grad * routing_scaling_factor
 
-    if topk > 1:
-        topk_scores_grad = (topk_scores_grad - (topk_scores_grad * topk_scores).sum(dim=-1, keepdim=True)) / topk_scores_denom
+        if topk > 1:
+            topk_scores_grad = (topk_scores_grad - (topk_scores_grad * topk_scores).sum(dim=-1, keepdim=True)) / topk_scores_denom
 
-    original_scores_grad = torch.zeros_like(original_scores).scatter(-1, routing_indices, topk_scores_grad)
+        original_scores_grad = torch.zeros_like(original_scores).scatter(-1, routing_indices, topk_scores_grad)
+    else:
+        topk_scores_grad = fused_segment_y_bwd_weights_grad(
+            out_grad.flatten(end_dim=-2), routing_indices, y2, moe_permutation_backend
+        )
+        # the routes are grouped by expert
+        expert_indices = torch.repeat_interleave(tokens_per_expert)
+        routing_scores, routing_scores_denom = dynamic_qb_routing_scores(
+            original_scores, routing_score_func, router_qb_globalnorm
+        )
+        original_scores_grad = dynamic_qb_weights_bwd(
+            topk_scores_grad, routing_scores, routing_scores_denom, org_topk_scores, expert_indices, routing_indices,
+            not router_qb_globalnorm and topk > 1, routing_scaling_factor,
+        )
     original_scores_grad, handle_scores = all_reduce(original_scores_grad, parallel_region='model', async_op=True)
 
     if router_load_balancing_type is None:
@@ -353,7 +415,7 @@ def moe_bwd(
             raise ValueError(f"Unknown score function: {routing_score_func}.")
 
     # reduce tokens/expert for router bias updating
-    if router_bias is not None:
+    if router_bias is not None and router_type == 'topk':
         tokens_per_expert, handle_bias = all_reduce(tokens_per_expert, parallel_region='hybrid_shard', async_op=True)
     else:
         handle_bias = None
@@ -361,10 +423,16 @@ def moe_bwd(
     # xf grad from expert
     if handle_xp_grad is not None:
         handle_xp_grad.wait()
-    # re-order
-    xp_grad = torch.index_select(xp_grad, 0, inverse_indices)
-    # B x L x K x D/TP -> B x L x D/TP
-    xf_grad = xp_grad.view(bsz, seq_len, topk, -1).sum(dim=2)
+    if router_type == 'topk':
+        # re-order
+        xp_grad = torch.index_select(xp_grad, 0, inverse_indices)
+        # B x L x K x D/TP -> B x L x D/TP
+        xf_grad = xp_grad.view(bsz, seq_len, topk, -1).sum(dim=2)
+    else:
+        # the sum of the routes of every token: routes x D/TP -> B x L x D/TP
+        xf_grad = fused_segment_y(
+            routing_indices, xp_grad, torch.ones_like(scaled_topk_scores), bsz * seq_len, moe_permutation_backend
+        ).view(bsz, seq_len, -1)
 
     if xf_grad_shared is not None:
         xf_grad = torch.add(xf_grad, xf_grad_shared, out=xf_grad)
@@ -400,7 +468,9 @@ def moe_bwd(
     router_w_grad = routing_logits_grad.t().matmul(xf_flat)
 
     # update router bias
-    if router_bias is not None:
+    if router_type == 'dynamic_qb':
+        update_dynamic_qb_bias(router_bias, routing_scores, topk, router_qb_estimator, router_qb_decay)
+    elif router_bias is not None:
         if handle_bias is not None:
             handle_bias.wait()
         average_tokens = tokens_per_expert.sum() / n_experts

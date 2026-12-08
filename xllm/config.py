@@ -347,7 +347,6 @@ class ModelConf(Config):
                 assert self.moe_router_bias_update_rate > 0.0, f"Invalid MoE router bias update rate: {self.moe_router_bias_update_rate}"
                 assert 'topk' in self.router_types, "The router bias is top-k's: dynamic QB keeps its thresholds there."
             if 'dynamic_qb' in self.router_types:
-                assert not self.fused_block, "Dynamic QB is not supported by fused blocks."
                 assert self.moe_router_qb_estimator in ['average', 'histogram', 'binary_search']
                 assert 0.0 <= self.moe_router_qb_decay < 1.0
         else:

@@ -139,6 +139,9 @@ class TransformerMoVABlock(nn.Module):
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             fn = TransformerMoVABlockFunction
+            # the settings of a router type are shared by the routers of the values and of the experts
+            routers = {router.routing_type: router for router in (self.mova.router, self.moe.router)}
+            topk_router, qb_router = routers.get('topk'), routers.get('dynamic_qb')
             return fn.apply(
                 self.layer_id,
                 x,
@@ -162,6 +165,7 @@ class TransformerMoVABlock(nn.Module):
                 self.mova.router.weight,
                 self.mova.n_values,
                 self.mova.topk,
+                self.mova.router.routing_type,
                 self.mova.router.bias,
                 self.mova.value_backend,
                 self.mova.attn_act_func,
@@ -182,8 +186,12 @@ class TransformerMoVABlock(nn.Module):
                 self.moe.topk,
                 self.moe.permutation_backend,
                 self.moe.router.score_func,
+                self.moe.router.routing_type,
                 self.moe.router.bias,
-                self.moe.router.bias_update_rate,
+                topk_router.bias_update_rate if topk_router is not None else None,
+                qb_router.estimator if qb_router is not None else None,
+                qb_router.decay if qb_router is not None else None,
+                qb_router.globalnorm if qb_router is not None else None,
                 self.moe.router.scaling_factor,
                 moe_router_load_balancing_type,
                 self.moe.experts.weight1,

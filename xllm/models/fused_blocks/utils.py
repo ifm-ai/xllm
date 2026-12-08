@@ -33,7 +33,9 @@ from xllm.modules.fused_ops import (
 from xllm.modules.moe.permute import (
     fused_y_perm_fwd,
     fused_y_perm_bwd_y_grad,
-    fused_y_perm_bwd_scores_grad
+    fused_y_perm_bwd_scores_grad,
+    fused_y_segment_bwd_y_grad,
+    fused_y_segment_bwd_weights_grad
 )
 
 from .distributed import _c2r, _r2c, reduce_scatter
@@ -907,6 +909,42 @@ def fused_permute_y_bwd_scores_grad(
         raise ValueError(f"Unknown backend: {backend}.")
 
     return scores_grad
+
+
+def fused_segment_y_bwd_y_grad(
+    out_grad: Tensor,
+    token_indices: Tensor,
+    weights: Tensor,
+    backend: str
+) -> Tensor:
+    if backend == 'torch':
+        # routes x D/TP
+        y_grad = torch.index_select(out_grad, 0, token_indices)
+        y_grad = torch.mul(y_grad, weights.to(y_grad).unsqueeze(1), out=y_grad)
+    elif backend == 'triton':
+        y_grad = fused_y_segment_bwd_y_grad(out_grad, token_indices, weights)
+    else:
+        raise ValueError(f"Unknown backend: {backend}.")
+
+    return y_grad
+
+
+def fused_segment_y_bwd_weights_grad(
+    out_grad: Tensor,
+    token_indices: Tensor,
+    y: Tensor,
+    backend: str
+) -> Tensor:
+    if backend == 'torch':
+        # routes x D/TP
+        out_grad = torch.index_select(out_grad, 0, token_indices)
+        weights_grad = torch.mul(out_grad, y, out=out_grad).sum(dim=1, dtype=torch.float32)
+    elif backend == 'triton':
+        weights_grad = fused_y_segment_bwd_weights_grad(out_grad, token_indices, y)
+    else:
+        raise ValueError(f"Unknown backend: {backend}.")
+
+    return weights_grad
 
 
 def grouped_experts_fwd(
