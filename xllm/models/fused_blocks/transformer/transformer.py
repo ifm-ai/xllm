@@ -491,6 +491,7 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
         gather_before_norm: bool,
         recompute_logits: bool,
         wo_b: Optional[torch.Tensor] = None,  # (voc/MP,)
+        z_loss_coeff: float = 0.0,
     ):
         bsz, seq_len, _ = x.size()
 
@@ -510,6 +511,7 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
                 collector is not None and collector.enable_logits_stats
             ),
             bias=wo_b,
+            z_loss_coeff=z_loss_coeff,
         )
         if output.logits_stats is not None:
             assert collector is not None
@@ -539,6 +541,7 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
         ctx.rmsnorm_eps = rmsnorm_eps
         ctx.apply_rmsnorm = apply_rmsnorm
         ctx.gather_before_norm = gather_before_norm
+        ctx.z_loss_coeff = z_loss_coeff
 
         return loss
 
@@ -570,7 +573,7 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
 
         mx_grad, wo_grad, wo_b_grad = fused_linear_cross_entropy_bwd(
             loss_grad, grad_mx, grad_wo, mx, wo, y, mask, gather_input=(not gather_before_norm),
-            bias=wo_b, grad_bias=grad_wo_b,
+            bias=wo_b, grad_bias=grad_wo_b, z_loss_coeff=ctx.z_loss_coeff,
         )
 
         x_grad, final_norm_w_grad, final_norm_b_grad = layer_or_rmsnorm_bwd(
@@ -598,4 +601,5 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
             None,  # gather before norm
             None,  # recompute logits
             wo_b_grad,
+            None,  # z_loss_coeff
         )

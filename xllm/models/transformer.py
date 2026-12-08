@@ -564,6 +564,7 @@ class TransformerOutputLayer(nn.Module):
         x: Tensor,
         y: Optional[Tensor],
         mask: Optional[Tensor] = None,
+        logit_z_loss_coeff: float = 0.0,
     ):
         if self.training:
             assert y is not None
@@ -582,6 +583,7 @@ class TransformerOutputLayer(nn.Module):
                 self.final_norm.gather_input,
                 self.recompute_logits,
                 self.output.bias,
+                logit_z_loss_coeff,
             )
 
         x = self.final_norm(x)
@@ -667,6 +669,7 @@ class Transformer(XLLModel):
         attn_stability_control: int = 0,
         deterministic: bool = True,
         cache: Optional[List[Tuple[Tensor, Tensor, int]]] = None,
+        logit_z_loss_coeff: float = 0.0,
     ):
         bsz, seq_len = tokens.shape
 
@@ -730,7 +733,7 @@ class Transformer(XLLModel):
             if cache is not None:
                 cache[i] = layer_cache
 
-        logits_or_loss = self.output(x, targets, token_mask)
+        logits_or_loss = self.output(x, targets, token_mask, logit_z_loss_coeff=logit_z_loss_coeff)
         if targets is not None and self.context_parallel_size > 1:
             logits_or_loss = gather_from_context_parallel_region(logits_or_loss)
 

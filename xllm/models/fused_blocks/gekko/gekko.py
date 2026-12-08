@@ -1098,6 +1098,7 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
         eps: float,
         recompute_logits: bool,
         wo_b: Optional[torch.Tensor] = None,  # (voc/MP,)
+        z_loss_coeff: float = 0.0,
     ):
         assert timenorm_local_groups is not None
         bsz, seq_len, _ = x.size()
@@ -1138,6 +1139,7 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
                 collector is not None and collector.enable_logits_stats
             ),
             bias=wo_b,
+            z_loss_coeff=z_loss_coeff,
         )
         if output.logits_stats is not None:
             assert collector is not None
@@ -1177,6 +1179,7 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
         ctx.timenorm_beta2 = timenorm_beta2
         ctx.timenorm_backend = timenorm_backend
         ctx.eps = eps
+        ctx.z_loss_coeff = z_loss_coeff
 
         return loss, None
 
@@ -1223,7 +1226,8 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
             handle1 = None
 
         tsn_grad, wo_grad, wo_b_grad = fused_linear_cross_entropy_bwd(
-            loss_grad, grad_tsn, grad_wo, out_tsn, wo, y, mask, bias=wo_b, grad_bias=grad_wo_b
+            loss_grad, grad_tsn, grad_wo, out_tsn, wo, y, mask, bias=wo_b, grad_bias=grad_wo_b,
+            z_loss_coeff=ctx.z_loss_coeff,
         )
 
         if handle1 is not None:
@@ -1263,4 +1267,5 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
             None,  # eps
             None,  # recompute logits
             wo_b_grad,
+            None,  # z_loss_coeff
         )

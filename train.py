@@ -433,7 +433,8 @@ def main(cfg: TrainerConf):
         tok_loss, aux_loss, _ = model(
             tokens=x, targets=y, token_mask=mask, multi_segments=cfg.multi_segments,
             moe_router_load_balancing_type=cfg.moe_router_load_balancing_type,
-            attn_stability_control=cfg.attn_stability_control, deterministic=cfg.deterministic
+            attn_stability_control=cfg.attn_stability_control, deterministic=cfg.deterministic,
+            logit_z_loss_coeff=cfg.logit_z_loss_coeff,
         )
         if enable_health:
             health_collector.end_forward()

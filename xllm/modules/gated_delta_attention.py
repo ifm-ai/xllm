@@ -70,6 +70,8 @@ class GatedDeltaAttention(nn.Module):
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
+        qkv_bias: bool = False,
+        num_attn_sink_tokens: int = 0,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -120,7 +122,7 @@ class GatedDeltaAttention(nn.Module):
         self.wq = ColumnParallelLinear(
             mdim,
             qdim * nq,
-            bias=False,
+            bias=qkv_bias,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
@@ -129,7 +131,7 @@ class GatedDeltaAttention(nn.Module):
         self.wk = ColumnParallelLinear(
             mdim,
             kdim,
-            bias=False,
+            bias=qkv_bias,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
@@ -213,7 +215,8 @@ class GatedDeltaAttention(nn.Module):
             self.chunk_size,
             None,
             self.attention_dropout,
-            sca_backend
+            sca_backend,
+            num_attn_sink_tokens=num_attn_sink_tokens,
         )
         self.adaptive_working_memory = AdaptiveWorkingMemory(
             self.layer_id,

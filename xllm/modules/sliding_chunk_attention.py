@@ -2,11 +2,13 @@ import math
 from typing import Optional
 import torch
 from torch import Tensor, nn
+import torch.nn.functional as F
 from einops import rearrange
 
 from .rotary_positional_embedding import apply_rotary_embeddings
 from .fused_ops import (
     sliding_chunk_attention,
+    sliding_chunk_sink_attention,
     swift_efficient_attention,
 )
 from .causal_attention import repeat_kv
@@ -28,6 +30,7 @@ class SlidingChunkAttention(nn.Module):
         scale: Optional[float],
         dropout: float,
         backend: Optional[str],
+        num_attn_sink_tokens: int = 0,
     ):
         super().__init__()
         self.n_heads = n_heads
@@ -39,6 +42,20 @@ class SlidingChunkAttention(nn.Module):
         self.scale = 1.0 / math.sqrt(self.head_dim) if scale is None else scale
         self.dropout = dropout
         self.backend = backend
+        self.num_attn_sink_tokens = num_attn_sink_tokens
+
+        if num_attn_sink_tokens > 0:
+            if backend not in ("xattn", "flash"):
+                raise ValueError(
+                    f"SlidingChunkAttention sink tokens require backend in ('xattn', 'flash'), got {backend!r}"
+                )
+            # Stored as 2D (n_heads * num_sink_tokens, dim) for FSDP2 & Dion Muon compatibility.
+            self.sink_k = nn.Parameter(torch.empty(self.n_heads * num_attn_sink_tokens, self.head_dim))
+            nn.init.normal_(self.sink_k, mean=0.0, std=1.0 / math.sqrt(self.head_dim))
+            self.sink_v = nn.Parameter(torch.zeros(self.n_heads * num_attn_sink_tokens, self.v_head_dim))
+        else:
+            self.register_parameter("sink_k", None)
+            self.register_parameter("sink_v", None)
 
     def forward(
         self,
@@ -67,12 +84,28 @@ class SlidingChunkAttention(nn.Module):
             xq = torch.cat([xq_rope, xq_nope], dim=-1)
             xk = torch.cat([xk_rope, xk_nope], dim=-1)
 
+        sink_k = (
+            self.sink_k.view(self.n_heads, self.num_attn_sink_tokens, self.head_dim)
+            if self.sink_k is not None else None
+        )
+        sink_v = (
+            self.sink_v.view(self.n_heads, self.num_attn_sink_tokens, self.v_head_dim)
+            if self.sink_v is not None else None
+        )
+
         if slen >= self.chunk_size:
             assert slen % self.chunk_size == 0
-            output = sliding_chunk_attention(
-                xq, xk, xv, self.chunk_size, self.scale, prev_k, prev_v, bos_mask,
-                segment_idx, self.dropout, stability_control, deterministic, self.backend, self.training
-            )
+            if sink_k is not None:
+                output = sliding_chunk_sink_attention(
+                    xq, xk, xv, None, sink_k, sink_v, self.chunk_size, self.scale,
+                    prev_k, prev_v, bos_mask, segment_idx, self.dropout,
+                    stability_control, deterministic, self.backend, self.training,
+                )
+            else:
+                output = sliding_chunk_attention(
+                    xq, xk, xv, self.chunk_size, self.scale, prev_k, prev_v, bos_mask,
+                    segment_idx, self.dropout, stability_control, deterministic, self.backend, self.training
+                )
             prev_k = xk[:, (slen - self.chunk_size):]
             prev_v = xv[:, (slen - self.chunk_size):]
         else:
@@ -92,9 +125,30 @@ class SlidingChunkAttention(nn.Module):
                 k_segment_idx = None
 
             use_causal_mask = slen > 1
-            output = swift_efficient_attention(
-                xq, xk_, xv_, q_segment_idx, k_segment_idx, self.scale, self.dropout, use_causal_mask, self.training
-            )
+            if sink_k is not None:
+                kv_len = xk_.shape[1]
+                q_t = rearrange(xq, 'b l h d -> b h l d')
+                k_t = rearrange(xk_, 'b s h d -> b h d s')
+                v_t = rearrange(xv_, 'b s h d -> b h s d')
+                scores = torch.matmul(q_t, k_t) * self.scale
+                if use_causal_mask:
+                    causal = torch.triu(
+                        torch.full((slen, kv_len), float("-inf"), device=xq.device, dtype=scores.dtype),
+                        diagonal=kv_len - slen + 1,
+                    )
+                    scores = scores + causal.view(1, 1, slen, kv_len)
+                if q_segment_idx is not None and k_segment_idx is not None:
+                    seg_mask = torch.ne(q_segment_idx.unsqueeze(2), k_segment_idx.unsqueeze(1))
+                    scores = scores.masked_fill(seg_mask.unsqueeze(1), float("-inf"))
+                sink_scores = torch.einsum('bhld,hmd->bhlm', q_t, sink_k.to(q_t)) * self.scale
+                probs = F.softmax(torch.cat([scores, sink_scores], dim=-1), dim=-1, dtype=torch.float32).to(xq)
+                out_real = torch.matmul(probs[..., :-self.num_attn_sink_tokens], v_t)
+                out_sink = torch.einsum('bhlm,hmd->bhld', probs[..., -self.num_attn_sink_tokens:], sink_v.to(v_t))
+                output = rearrange(out_real + out_sink, 'b h l d -> b l h d')
+            else:
+                output = swift_efficient_attention(
+                    xq, xk_, xv_, q_segment_idx, k_segment_idx, self.scale, self.dropout, use_causal_mask, self.training
+                )
             prev_k = xk
             prev_v = xv
 

@@ -6,6 +6,7 @@ from torch.autograd.function import FunctionCtx
 
 from .flash import flash_attention_fwd, flash_attention_bwd
 from .xattn import xattn_causal_flash_attn_fwd, xattn_causal_flash_attn_bwd
+from .sca import sliding_chunk_attention_fwd, sliding_chunk_attention_bwd
 
 
 def _lse_to_blh(lse: Tensor, bs: int, slen: int, n_heads: int) -> Tensor:
@@ -211,5 +212,76 @@ class XAttnSinkAttentionFunc(torch.autograd.Function):
         )
 
 
+class SlidingChunkSinkAttentionFunc(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: FunctionCtx,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        sink_logit: Optional[Tensor],
+        sink_k: Optional[Tensor],
+        sink_v: Optional[Tensor],
+        chunk_size: int,
+        scale: float,
+        prev_k: Optional[Tensor] = None,
+        prev_v: Optional[Tensor] = None,
+        bos_mask: Optional[Tensor] = None,
+        segment_idx: Optional[Tensor] = None,
+        dropout: float = 0.0,
+        high_precision_level: int = 0,
+        deterministic: bool = True,
+        backend: str = "xattn",
+        training: bool = True,
+    ) -> Tensor:
+        assert scale is not None
+        if backend not in ("xattn", "flash"):
+            raise ValueError(
+                f"SlidingChunkSinkAttentionFunc requires backend in ('xattn', 'flash'), got {backend!r}"
+            )
+        p = dropout if training else 0.0
+        # requires_grad=True ensures lse is returned even during eval/no_grad
+        y_real, y_real_bwd, lse = sliding_chunk_attention_fwd(
+            q, k, v, chunk_size, scale, prev_k, prev_v, bos_mask,
+            segment_idx, p, high_precision_level, backend, requires_grad=True,
+        )
+        keep_fp32 = high_precision_level != 0
+        y_out, y_tot_for_bwd, p_real, p_sink, w_sink, y_tot_fp32 = _merge_sink_fwd(
+            q, y_real, y_real_bwd, lse, scale, sink_logit, sink_k, sink_v, keep_fp32_bwd=keep_fp32
+        )
+        ctx.save_for_backward(
+            q, k, v, y_tot_for_bwd, y_tot_fp32, lse, prev_k, prev_v, bos_mask, segment_idx,
+            sink_logit, sink_k, sink_v, p_real, p_sink, w_sink,
+        )
+        ctx.chunk_size = chunk_size
+        ctx.scale = scale
+        ctx.high_precision_level = high_precision_level
+        ctx.deterministic = deterministic
+        ctx.backend = backend
+        return y_out
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, dy_out: Tensor):
+        (
+            q, k, v, y_tot_for_bwd, y_tot_fp32, lse, prev_k, prev_v, bos_mask, segment_idx,
+            sink_logit, sink_k, sink_v, p_real, p_sink, w_sink,
+        ) = ctx.saved_tensors
+        dy_real_eff, dq_sink, d_sink_logit, d_sk, d_sv = _merge_sink_bwd(
+            dy_out, q, y_tot_fp32, p_real, p_sink, w_sink, ctx.scale, sink_logit, sink_k, sink_v
+        )
+        q_grad, k_grad, v_grad, prev_k_grad, prev_v_grad = sliding_chunk_attention_bwd(
+            dy_real_eff, q, k, v, y_tot_for_bwd, lse, ctx.chunk_size, ctx.scale,
+            prev_k, prev_v, bos_mask, segment_idx, ctx.high_precision_level,
+            ctx.deterministic, ctx.backend,
+        )
+        if dq_sink is not None:
+            q_grad = (q_grad.float() + dq_sink).to(q.dtype)
+        return (
+            q_grad, k_grad, v_grad, d_sink_logit, d_sk, d_sv,
+            None, None, prev_k_grad, prev_v_grad, None, None, None, None, None, None, None,
+        )
+
+
 flash_sink_attention = FlashSinkAttentionFunc.apply
 xattn_causal_flash_sink_attn = XAttnSinkAttentionFunc.apply
+sliding_chunk_sink_attention = SlidingChunkSinkAttentionFunc.apply

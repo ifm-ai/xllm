@@ -94,6 +94,8 @@ class GekkoBlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            qkv_bias=cfg.gekko_qkv_bias,
+            num_attn_sink_tokens=cfg.gekko_num_attn_sink_tokens,
         )
 
         self.nffn = NormalizedFeedForwardNetwork(
@@ -267,6 +269,7 @@ class GekkoOutputLayer(nn.Module):
         mask: Optional[Tensor] = None,
         bos_mask: Optional[Tensor] = None,
         cache: Optional[Tuple[Tensor, Tensor, Tensor]] = None,
+        logit_z_loss_coeff: float = 0.0,
     ):
         bsz, seq_len, _ = x.size()
         if bos_mask is not None:
@@ -293,6 +296,7 @@ class GekkoOutputLayer(nn.Module):
                 self.final_norm.eps,
                 self.recompute_logits,
                 self.output.bias,
+                logit_z_loss_coeff,
             )
 
         if cache is not None:
@@ -357,6 +361,8 @@ class Gekko(XLLModel):
         self.output_bias = cfg.output_bias
         self.attn_sink = cfg.attn_sink
         self.num_attn_sink_tokens = cfg.num_attn_sink_tokens
+        self.gekko_qkv_bias = cfg.gekko_qkv_bias
+        self.gekko_num_attn_sink_tokens = cfg.gekko_num_attn_sink_tokens
 
         if self.rope_head_dim > 0:
             self.rope = RotaryEmbedding(self.rope_head_dim, cfg.chunk_size * 16, base=cfg.rope_base)
@@ -387,6 +393,7 @@ class Gekko(XLLModel):
                                          Tuple[Tensor, Tensor, Tensor]]],
                               Tuple[Tensor, Tensor, Tensor],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
+        logit_z_loss_coeff: float = 0.0,
     ):
 
         bsz, seq_len = tokens.shape
@@ -491,9 +498,11 @@ class Gekko(XLLModel):
                 cache_layers[i] = layer_cache
 
         if self.full_attention_layers:
-            logits_or_loss = self.output(x, targets, token_mask)
+            logits_or_loss = self.output(x, targets, token_mask, logit_z_loss_coeff=logit_z_loss_coeff)
         else:
-            logits_or_loss, cache_output = self.output(x, targets, token_mask, bos_mask, cache_output)
+            logits_or_loss, cache_output = self.output(
+                x, targets, token_mask, bos_mask, cache_output, logit_z_loss_coeff=logit_z_loss_coeff
+            )
         if targets is not None and self.context_parallel_size > 1:
             logits_or_loss = gather_from_context_parallel_region(logits_or_loss)
 
@@ -529,6 +538,11 @@ class Gekko(XLLModel):
             gda_params_per_block += (self.num_kv_heads + self.num_heads) * self.v_head_dim
         else:
             gda_params_per_block += self.num_kv_heads * self.v_head_dim
+        if getattr(self, 'gekko_qkv_bias', False):
+            nq = 2 if self.attn_act_func == 'softdelta' else 1
+            gda_params_per_block += (self.num_heads * nq + self.num_kv_heads) * self.head_dim
+        if getattr(self, 'gekko_num_attn_sink_tokens', 0) > 0:
+            gda_params_per_block += self.num_heads * self.gekko_num_attn_sink_tokens * (self.head_dim + self.v_head_dim)
         gda_params_per_block += num_params_in_residual(self.residual_func, self.model_dim, self.residual_heads, self.num_heads * self.v_head_dim)
         # conv params
         conv_params_per_block = self.causal_conv_width * (self.num_heads * self.head_dim + self.num_kv_heads * (self.head_dim + self.v_head_dim))

@@ -55,6 +55,7 @@ def _fused_linear_cross_entropy(
     gather_input: bool,
     collect_logits_stats: bool = False,
     bias: Optional[Tensor] = None,  # [vocab_size]
+    z_loss_coeff: float = 0.0,
 ) -> Tuple[
     Optional[Tensor], Optional[Tensor], Optional[Tensor], Optional[Tensor],
     Optional[LogitsStats],
@@ -198,13 +199,20 @@ def _fused_linear_cross_entropy(
             handle_pred.wait()
 
         sum_exp_logits, _ = all_reduce(sum_exp_logits, parallel_region='model', async_op=False)
+        log_sum_exp = torch.log(sum_exp_logits) if (compute_loss or z_loss_coeff > 0.0) else None
+        log_z = (log_sum_exp + logits_max) if z_loss_coeff > 0.0 else None
 
         if compute_loss:
-            loss_flat[start_idx:end_idx] = torch.log(sum_exp_logits) - predicted_logits
+            tok_loss = log_sum_exp - predicted_logits
+            if z_loss_coeff > 0.0:
+                tok_loss = tok_loss + z_loss_coeff * log_z.square()
+            loss_flat[start_idx:end_idx] = tok_loss
 
         if compute_grad:
             # softmax scores C x V
             scores = torch.div(exp_logits, sum_exp_logits.unsqueeze(dim=-1), out=exp_logits)
+            if z_loss_coeff > 0.0:
+                scores.mul_((1.0 + (2.0 * z_loss_coeff) * log_z).unsqueeze(dim=-1))
             score_update = 1.0 - target_mask_chunk.float()
             scores[arange_1d, target_1d_chunk] -= score_update
             # zero out ignored index
@@ -267,6 +275,7 @@ def _fused_linear_cross_entropy_bwd(
     gather_input: bool,
     bias: Optional[Tensor] = None,
     grad_bias: Optional[Tensor] = None,
+    z_loss_coeff: float = 0.0,
 ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
     # TODO: enable when debugging
     # assert torch.all(loss_grad == loss_grad[0, 0])
@@ -274,7 +283,7 @@ def _fused_linear_cross_entropy_bwd(
     if grad_input is None:
         _, grad_input, grad_weight, grad_bias, _ = _fused_linear_cross_entropy(
             input_, weight, target, mask, class_weight, ignore_index, label_smoothing, False, True, gather_input,
-            bias=bias,
+            bias=bias, z_loss_coeff=z_loss_coeff,
         )
 
     grad_input = torch.mul(grad_input, loss_grad[0, 0], out=grad_input)
@@ -297,6 +306,7 @@ def fused_linear_cross_entropy_fwd(
     gather_input: bool = True,
     collect_logits_stats: bool = False,
     bias: Optional[Tensor] = None,
+    z_loss_coeff: float = 0.0,
 ) -> FusedCrossEntropyOutput:
     loss, grad_input, grad_weight, grad_bias, logits_stats = _fused_linear_cross_entropy(
         input_=input_,
@@ -311,6 +321,7 @@ def fused_linear_cross_entropy_fwd(
         gather_input=gather_input,
         collect_logits_stats=collect_logits_stats,
         bias=bias,
+        z_loss_coeff=z_loss_coeff,
     )
     assert loss is not None
     return FusedCrossEntropyOutput(loss, grad_input, grad_weight, logits_stats, grad_bias)
@@ -330,8 +341,9 @@ def fused_linear_cross_entropy_bwd(
     gather_input: bool = True,
     bias: Optional[Tensor] = None,
     grad_bias: Optional[Tensor] = None,
+    z_loss_coeff: float = 0.0,
 ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
     return _fused_linear_cross_entropy_bwd(
         loss_grad, grad_input, grad_weight, input_, weight, target, mask, class_weight, ignore_index, label_smoothing, gather_input,
-        bias=bias, grad_bias=grad_bias,
+        bias=bias, grad_bias=grad_bias, z_loss_coeff=z_loss_coeff,
     )

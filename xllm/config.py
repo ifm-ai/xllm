@@ -147,6 +147,8 @@ class ModelConf(Config):
     qkv_bias: bool = False  # Whether to include learnable bias terms in Q/K/V projections in MultiheadAttention
     attn_sink: bool = False  # Whether to add a learnable per-head zero-value attention sink logit
     num_attn_sink_tokens: int = 0  # Number of learnable virtual sink K/V tokens per head in MultiheadAttention (0 disables)
+    gekko_qkv_bias: bool = False  # Whether to include learnable bias terms in Q/K projections in Gekko (wv already has bias=True)
+    gekko_num_attn_sink_tokens: int = 0  # Number of learnable virtual sink K/V tokens per head in Gekko SCA (0 disables)
     attn_act_func: str = 'softmax'  # softmax or softdelta
     apply_attn_gate: bool = False  # Whether to apply gating to attention output in Transformer
     attn_gate_func: str = 'softplus'  # silu or softplus
@@ -266,8 +268,20 @@ class ModelConf(Config):
                 raise ValueError("Attention sinks require attn_act_func='softmax'")
             if self.causal_attn_backend not in (None, 'flash', 'xattn'):
                 raise ValueError("Attention sinks require causal_attn_backend in (None, 'flash', 'xattn')")
-        if self.fused_block and (self.qkv_bias or self.ffn_bias or self.attn_sink or self.num_attn_sink_tokens > 0):
-            raise ValueError("qkv_bias, ffn_bias, attn_sink, and num_attn_sink_tokens are not supported with fused_block=True")
+        if self.fused_block and (
+            self.qkv_bias or self.ffn_bias or self.attn_sink or self.num_attn_sink_tokens > 0
+            or self.gekko_qkv_bias or self.gekko_num_attn_sink_tokens > 0
+        ):
+            raise ValueError(
+                "qkv_bias, ffn_bias, attn_sink, num_attn_sink_tokens, gekko_qkv_bias, "
+                "and gekko_num_attn_sink_tokens are not supported with fused_block=True"
+            )
+        if self.gekko_num_attn_sink_tokens < 0:
+            raise ValueError(
+                f"gekko_num_attn_sink_tokens must be >= 0, got {self.gekko_num_attn_sink_tokens}"
+            )
+        if self.gekko_num_attn_sink_tokens > 0 and self.sca_backend not in ('flash', 'xattn'):
+            raise ValueError("gekko_num_attn_sink_tokens > 0 requires sca_backend in ('flash', 'xattn')")
 
         if self.num_values > 0:
             assert 0 < self.num_activated_values <= self.num_values
@@ -415,6 +429,7 @@ class TrainerConf(Config):
     moe_router_load_balancing_type: Optional[str] = None  # Router load balancing aux loss: dot or entropy. None disables it.
     moe_aux_loss_coeff: float = 0.0  # Coeff of router load balancing aux loss in the total training loss.
     moe_z_loss_coeff: float = 0.0  # Coeff for router z-loss.
+    logit_z_loss_coeff: float = 0.0  # Coeff for output logit z-loss: coeff * (logsumexp(logits))^2.
 
     # FSDP parameters
     fp32_reduce_scatter: bool = True  # Whether to use fp32 for FSDP gradient reduction. Otherwise uses the training compute dtype.
@@ -500,6 +515,7 @@ class TrainerConf(Config):
         if self.moe_router_load_balancing_type is not None:
             assert self.moe_router_load_balancing_type in ['dot', 'entropy']
             assert self.moe_aux_loss_coeff >= 0.0
+        assert self.logit_z_loss_coeff >= 0.0
         # freq checks
         assert self.dump_freq % self.log_freq == 0
         assert self.eval_freq < 0 or (self.eval_freq % self.log_freq == 0)

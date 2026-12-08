@@ -30,6 +30,7 @@ from .attention.xattn import (
 from .attention.sink import (
     flash_sink_attention,
     xattn_causal_flash_sink_attn,
+    sliding_chunk_sink_attention,
 )
 from .attention.sca import (
     sliding_chunk_attention,
