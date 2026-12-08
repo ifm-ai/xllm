@@ -4,7 +4,10 @@ import torch
 from torch import nn
 import torch.distributed as dist
 
-from .fused_ops import cema_blelloch_scan
+from .fused_ops import (
+    cema_scan,
+    cema_coeffs
+)
 from xllm.distributed import (
     get_model_parallel_rank,
     get_model_parallel_world_size,
@@ -48,12 +51,16 @@ class MultiHeadComplexEMA(nn.Module):
         self,
         embed_dim: int,
         ndim: int = 16,
-        backend: str = 'cub'
+        backend: str = 'seq',
+        residual: bool = True
     ):
         super().__init__()
+        # 'sequential' runs on x given as a B x D x L view of B x L x D memory.
+        assert backend in ['cub', 'seq'], backend
         self.embed_dim = embed_dim
         self.ndim = ndim
         self.backend = backend
+        self.residual = residual
 
         # Divide the weight matrix along the last dimension.
         world_size = get_model_parallel_world_size()
@@ -63,7 +70,6 @@ class MultiHeadComplexEMA(nn.Module):
         self.delta = nn.Parameter(torch.empty(self.dim_per_partition, ndim))
         self.theta = nn.Parameter(torch.empty(self.dim_per_partition))
         self.gamma = nn.Parameter(torch.empty(self.dim_per_partition, ndim, 2))
-        self._coeffs = None
         # init parameters
         self._init_parameters()
 
@@ -97,33 +103,6 @@ class MultiHeadComplexEMA(nn.Module):
         del master_gamma
         return None
 
-    def _calc_coeffs(self):
-        self._coeffs = None
-        # D
-        theta = torch.sigmoid(self.theta.float()) * (2 * math.pi / self.ndim)
-        # N
-        wavelets = torch.arange(1, self.ndim + 1, dtype=theta.dtype, device=theta.device)
-        # D x N
-        theta = wavelets * theta.unsqueeze(1)
-
-        # D x N
-        alpha = torch.sigmoid(self.alpha.float())
-        delta = torch.sigmoid(self.delta.float())
-        # coeffs
-        p = alpha
-        q = torch.polar(1.0 - alpha * delta, theta)
-        # D x N
-        gamma = _r2c(self.gamma.float())
-        return p, q, gamma
-
-    def coeffs(self):
-        if self.training:
-            return self._calc_coeffs()
-        else:
-            if self._coeffs is None:
-                self._coeffs = self._calc_coeffs()
-            return self._coeffs
-
     def forward(
         self,
         x: torch.Tensor,
@@ -131,16 +110,17 @@ class MultiHeadComplexEMA(nn.Module):
         bos_mask: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         # calc coeffs
-        p, q, gamma = self.coeffs()
+        # D x N: p = sigmoid(alpha), q = polar(1 - p * sigmoid(delta), wavelets * angle),
+        # angle = sigmoid(theta) * 2 pi / N.
+        p, q, gamma = cema_coeffs(
+            self.alpha.float(), self.delta.float(), self.theta.float(), self.gamma.float()
+        )
 
-        # B x D x L
-        residual = x
-        output, h = cema_blelloch_scan(x, hx, p, q, gamma, bos_mask, self.backend)
-        # residual
-        output = output + residual
+        # B x L x D
+        output, h = cema_scan(x, hx, p, q, gamma, bos_mask, self.backend, self.residual)
         return output, h
 
     def extra_repr(self) -> str:
-        return 'edim={} ({}), ndim={}, backend={}'.format(
-            self.embed_dim, self.dim_per_partition, self.ndim, self.backend
+        return 'edim={} ({}), ndim={}, backend={}, residual={}'.format(
+            self.embed_dim, self.dim_per_partition, self.ndim, self.backend, self.residual
         )

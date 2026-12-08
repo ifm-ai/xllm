@@ -19,6 +19,10 @@ from xllm.modules.fused_ops import (
     xattn_causal_flash_attn_bwd as xattn_bwd,
     xattn_softdelta_attn_fwd,
     xattn_softdelta_attn_bwd,
+    cema_coeffs_fwd,
+    cema_coeffs_bwd,
+    cema_scan_fwd,
+    cema_scan_bwd,
     causal_conv1d_fwd as conv1d_fwd,
     causal_conv1d_bwd as conv1d_bwd,
     sliding_chunk_softmax_attention_fwd as sca_fwd,
@@ -166,48 +170,50 @@ def cema_fwd(
     theta: Tensor,
     gamma: Tensor,
     bos_mask: Optional[Tensor],
-    ndim: int,
     backend: str,
-) -> Tuple[Tensor, Optional[Tensor], Tensor, Tensor]:
+    residual: bool,
+) -> Tuple[Tensor, Optional[Tensor], Optional[Tuple[Tensor, ...]],
+           Tensor, Tensor, Tensor]:
     # calc coeffs
-    p, q, gamma = _cema_coeffs_fwd(alpha, delta, theta, gamma, ndim)
+    p, q, gamma = cema_coeffs_fwd(
+        alpha.float(), delta.float(), theta.float(), gamma.float()
+    )
 
-    cema_scan_fwd = xllm_ops.cema_cub_scan_fwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_fwd
-    # B x D x L
-    residual = x
-    output, h, chunk_decay, chunk_gain = cema_scan_fwd(x, p, q, gamma, bos_mask, hx)
-    # residual
-    output = output + residual
-    return output, h, chunk_decay, chunk_gain
+    # B x L x D
+    output, h, states = cema_scan_fwd(x, hx, p, q, gamma, bos_mask, backend, residual)
+
+    return output, h, states, p, q, gamma
 
 
 def cema_bwd(
     y_grad: Tensor,
     h_grad: Optional[Tensor],
     x: Tensor,
-    chunk_decay: Tensor,
-    chunk_gain: Tensor,
+    hx: Optional[torch.Tensor],
+    states: Optional[Tuple[Tensor, ...]],
+    p: Tensor,
+    q: Tensor,
+    gamma: Tensor,
     bos_mask: Optional[Tensor],
     alpha: Tensor,
     delta: Tensor,
     theta: Tensor,
-    gamma: Tensor,
-    ndim: int,
     backend: str,
+    residual: bool
 ) -> Tuple[Tensor, Optional[Tensor], Tensor, Tensor, Tensor, Tensor]:
-    # re-calc coeffs
-    p, q, gamma = _cema_coeffs_fwd(alpha, delta, theta, gamma, ndim)
-
-    cema_scan_bwd = xllm_ops.cema_cub_scan_bwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_bwd
-    # B x D x L
-    x_grad_residual = y_grad
-    x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_scan_bwd(
-        y_grad, h_grad, chunk_decay, chunk_gain, x, p, q, gamma, bos_mask
+    # B x L x D
+    x_grad, hx_grad, p_grad, q_grad, gamma_grad = cema_scan_bwd(
+        y_grad, h_grad, x, hx, p, q, gamma, bos_mask, states, backend, residual
     )
-    x_grad = x_grad + x_grad_residual
 
-    alpha_grad, delta_grad, theta_grad, gamma_grad = _cema_coeffs_bwd(p_grad, q_grad, gamma_grad, p, q, theta, delta, ndim)
+    alpha_grad, delta_grad, theta_grad, gamma_grad = cema_coeffs_bwd(
+        p_grad, q_grad, gamma_grad, alpha.float(), delta.float(), theta.float()
+    )
 
+    alpha_grad = alpha_grad.to(x)
+    delta_grad = delta_grad.to(x)
+    theta_grad = theta_grad.to(x)
+    gamma_grad = gamma_grad.to(x)
     return x_grad, hx_grad, alpha_grad, delta_grad, theta_grad, gamma_grad
 
 

@@ -41,9 +41,8 @@ from .distributed import (
 
 
 def mova_fwd(
-    layer_id, mx, freqs_cis, bos_mask, segments,
-    wq, wk, wv, wr, wo, q_norm_w, k_norm_w,
-    head_dim, rope_head_dim, apply_nope, local_heads, local_kv_heads, eps, gather_before_norm,
+    layer_id, mx, freqs_cis, bos_mask, segments, wq, wk, wv, wr, wo, q_norm_w, k_norm_w,
+    head_dim, rope_head_dim, apply_nope, local_heads, local_kv_heads, eps,
     router_w, router_bias, routing_score_func, routing_scaling_factor, router_load_balancing_type,
     n_values, topk, value_backend, moe_permutation_backend,
     attn_act_func, apply_attn_gate, attn_gate_func,
@@ -55,12 +54,8 @@ def mova_fwd(
     attn_gate_fn = {"silu": F.silu, "softplus": partial(F.softplus, beta=math.log(2))}[attn_gate_func]
     assert nk is not None and attn_gate_fn is not None
 
-    if gather_before_norm:
-        sx = scatter(mx, parallel_region='model')
-        handle_mx = None
-    else:
-        sx = mx
-        mx, handle_mx = all_gather(mx, parallel_region='model', async_op=True)
+    sx = mx
+    mx, handle_mx = all_gather(mx, parallel_region='model', async_op=True)
 
     # router
     # B x L x N
@@ -231,7 +226,7 @@ def mova_bwd(
     sorted_indices, inverse_indices, group_sizes, router_w, router_bias, router_bias_update_rate,
     routing_score_func, routing_scaling_factor, router_load_balancing_type, n_values, topk,
     value_backend, moe_permutation_backend, x_, x_mean, x_invvar,
-    attn_norm_w, attn_norm_b, norm_groups, apply_rmsnorm, gather_before_norm,
+    attn_norm_w, attn_norm_b, norm_groups, apply_rmsnorm,
 ):
     # B x L x D -> B x L x H x D/H
     bsz, seq_len, local_heads, head_dim = attn_grad.shape
@@ -407,12 +402,7 @@ def mova_bwd(
 
     # B x L x D
     mx_grad = mx_grad.view(bsz, seq_len, -1)
-    handle_norm_w = None
-    handle_norm_b = None
-    if gather_before_norm:
-        sx_grad, handle_smx = all_gather(sx_grad, parallel_region='model', async_op=True)
-    else:
-        mx_grad, handle_smx = reduce_scatter(mx_grad, parallel_region='model', async_op=True)
+    mx_grad, handle_smx = reduce_scatter(mx_grad, parallel_region='model', async_op=True)
 
     mx_flat = mx.flatten(end_dim=-2)
     wq_grad = xq_grad.t().matmul(mx_flat)
@@ -428,35 +418,17 @@ def mova_bwd(
 
     if handle_smx is not None:
         handle_smx.wait()
-        if gather_before_norm:
-            sx_grad = reshape_gathered_tensor_along_specific_dim(sx_grad, gather_dim=2)
 
     mx_grad = torch.add(mx_grad, sx_grad, out=mx_grad)
     x_grad, attn_norm_w_grad, attn_norm_b_grad = layer_or_rmsnorm_bwd(
         mx_grad, x_, x_mean, x_invvar, attn_norm_w, attn_norm_b, norm_groups, apply_rmsnorm
     )
 
-    if gather_before_norm:
-        x_grad, handle_x = reduce_scatter(x_grad, parallel_region='model', async_op=True)
-        if attn_norm_w_grad is not None:
-            attn_norm_w_grad, handle_norm_w = reduce_scatter(attn_norm_w_grad, parallel_region='model', async_op=True)
-        if attn_norm_b_grad is not None:
-            attn_norm_b_grad, handle_norm_b = reduce_scatter(attn_norm_b_grad, parallel_region='model', async_op=True)
-    else:
-        handle_x, handle_norm_w, handle_norm_b = None, None, None
-
     wk_grad = xk_grad.t().matmul(mx_flat)
     # B*L x N
     routing_logits_grad = routing_logits_grad.view(bsz * seq_len, -1)
     # (N x B*L) x (B*L x D/TP) -> N x D/TP
     router_w_grad = routing_logits_grad.t().matmul(sx.flatten(end_dim=-2))
-
-    if handle_x is not None:
-        handle_x.wait()
-    if handle_norm_w is not None:
-        handle_norm_w.wait()
-    if handle_norm_b is not None:
-        handle_norm_b.wait()
 
     return x_grad, wq_grad, wk_grad, wv_grad, wr_grad, q_norm_w_grad, k_norm_w_grad, attn_norm_w_grad, attn_norm_b_grad, router_w_grad
 

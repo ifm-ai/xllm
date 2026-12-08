@@ -67,6 +67,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         attention_dropout: float = 0.0,
         hidden_dropout: float = 0.0,
         cema_backend: str = 'cub',
+        cema_residual: bool = True,
         apply_causal_conv: bool = False,
         causal_conv_width: int = 4,
         causal_conv_backend: str = 'triton',
@@ -120,6 +121,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         self.chunk_size = chunk_size
         self.timenorm_backend = timenorm_backend
         self.cema_backend = cema_backend
+        self.cema_residual = cema_residual
         self.causal_conv_backend = causal_conv_backend
         self.sca_backend = sca_backend
         self.attn_gate_fn = attn_gate_func
@@ -144,7 +146,9 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             memory_efficient=memory_efficient_norm
         )
 
-        self.cema = MultiHeadComplexEMA(mdim, ndim, cema_backend)
+        self.cema = MultiHeadComplexEMA(
+            mdim, ndim, cema_backend, cema_residual
+        )
         self.cema_norm = GroupRMSNorm(
             mdim,
             num_groups=self.num_kv_heads,
@@ -368,8 +372,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
 
         # B x L x D
         x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
-        # B x D x L
-        cema, hx = self.cema(x.transpose(1, 2), hx, bos_mask_curr)
+        cema, hx = self.cema(x, hx, bos_mask_curr)
 
         sx = x
         # B x L x K
@@ -398,8 +401,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
                 v, conv_state_v, bos_mask_curr, output_final_state, deterministic
             )
 
-        # B x D x L -> B x L x D
-        cema = cema.transpose(1, 2)
+        # B x L x D
         mx = self.cema_norm(cema)
         mx = memory_efficient_dropout(mx, self.hidden_dropout, self.training)
 

@@ -1326,6 +1326,59 @@ void CEMAScanCUDABwdImpl(const torch::Tensor& y_grad,
         x_grad_data, p_grad_data, q_grad_data, gamma_grad_data, h0_grad_data);
 }
 
+void CheckInputs(const torch::Tensor& x,
+                 const torch::Tensor& p,
+                 const torch::Tensor& q,
+                 const torch::Tensor& gamma,
+                 const c10::optional<torch::Tensor>& bos_mask) {
+    TORCH_CHECK(x.is_cuda() && x.dim() == 3, "x must be a CUDA tensor with shape [B, D, L]");
+    const int64_t B = x.size(0);
+    const int64_t D = x.size(1);
+    const int64_t L = x.size(2);
+    TORCH_CHECK(p.dim() == 2 && p.size(0) == D, "p must have shape [D, N]");
+    const int64_t N = p.size(1);
+    // The kernels keep per-state arrays of N_MAX entries.
+    TORCH_CHECK(N >= 1 && N <= N_MAX, "N must be in [1, ", N_MAX, "], but got N=", N);
+    const at::ScalarType acc_type = at::toAccumulateType(x.scalar_type(), c10::DeviceType::CUDA);
+    const at::ScalarType complex_type = c10::toComplexType(acc_type);
+    TORCH_CHECK(p.scalar_type() == acc_type, "p must be ", acc_type, ", but got ", p.scalar_type());
+    TORCH_CHECK(q.sizes() == p.sizes() && q.scalar_type() == complex_type,
+                "q must be ", complex_type, " with shape [D, N]");
+    TORCH_CHECK(gamma.sizes() == p.sizes() && gamma.scalar_type() == complex_type,
+                "gamma must be ", complex_type, " with shape [D, N]");
+    if (bos_mask.has_value()) {
+        TORCH_CHECK(bos_mask->scalar_type() == at::kBool && bos_mask->dim() == 2 &&
+                        bos_mask->size(0) == B && bos_mask->size(1) == L,
+                    "bos_mask must be bool with shape [B, L]");
+    }
+}
+
+void CheckStates(const c10::optional<torch::Tensor>& h,
+                 const torch::Tensor& x,
+                 const torch::Tensor& q,
+                 const char* name) {
+    if (h.has_value()) {
+        TORCH_CHECK(h->scalar_type() == q.scalar_type() && h->dim() == 3 &&
+                        h->size(0) == x.size(0) && h->size(1) == x.size(1) &&
+                        h->size(2) == q.size(1),
+                    name, " must be ", q.scalar_type(), " with shape [B, D, N]");
+    }
+}
+
+void CheckChunks(const torch::Tensor& chunk_decay,
+                 const torch::Tensor& chunk_gain,
+                 const torch::Tensor& x,
+                 const torch::Tensor& q) {
+    const int64_t B = x.size(0);
+    const int64_t N = q.size(1);
+    const int64_t chunk_size = getChunkNum(B, N);
+    const int64_t num_chunks = (x.size(2) + chunk_size - 1) / chunk_size;
+    const std::vector<int64_t> sizes = {B, x.size(1), N, num_chunks};
+    TORCH_CHECK(chunk_decay.scalar_type() == q.scalar_type() && chunk_decay.sizes() == sizes &&
+                    chunk_gain.scalar_type() == q.scalar_type() && chunk_gain.sizes() == sizes,
+                "chunk_decay and chunk_gain must come from cema_cub_scan_fwd");
+}
+
 #undef DISPATCH_FWD_KERNEL
 #undef DISPATCH_BWD_KERNEL
 #undef DISPATCH_RECALC_KERNEL
@@ -1339,6 +1392,8 @@ std::tuple<torch::Tensor, torch::Tensor,
                                                             const torch::Tensor& gamma,
                                                             const c10::optional<torch::Tensor>& bos_mask,
                                                             const c10::optional<torch::Tensor>& h0) {
+    CheckInputs(x, p, q, gamma, bos_mask);
+    CheckStates(h0, x, q, "h0");
     const int64_t B = x.size(0);
     const int64_t D = x.size(1);
     const int64_t L = x.size(2);
@@ -1379,6 +1434,8 @@ std::tuple<torch::Tensor, torch::Tensor> CEMACUBScanCUDAFwdRecalc(const torch::T
                                                             const c10::optional<torch::Tensor>& bos_mask,
                                                             const torch::Tensor& chunk_decay,
                                                             const torch::Tensor& chunk_gain) {
+    CheckInputs(x, p, q, gamma, bos_mask);
+    CheckChunks(chunk_decay, chunk_gain, x, q);
     const int64_t B = x.size(0);
     const int64_t D = x.size(1);
     const int64_t L = x.size(2);
@@ -1413,6 +1470,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor,
                                                             const torch::Tensor& q,
                                                             const torch::Tensor& gamma,
                                                             const c10::optional<torch::Tensor>& bos_mask){
+    CheckInputs(x, p, q, gamma, bos_mask);
+    CheckStates(h_last_grad, x, q, "h_last_grad");
+    CheckChunks(chunk_decay, chunk_gain, x, q);
+    TORCH_CHECK(y_grad.sizes() == x.sizes() && y_grad.scalar_type() == x.scalar_type(),
+                "y_grad must match x");
     const int64_t B = x.size(0);
     const int64_t D = x.size(1);
     const int64_t L = x.size(2);
