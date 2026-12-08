@@ -163,7 +163,6 @@ def cema_scan_bwd(
         y (Tensor): (batch, seqlen, dim)
     """
     if backend == 'seq':
-        assert states is None
         x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_sequential_scan_bwd(
             y_grad, h_grad, x, p, q, gamma, bos_mask, hx, residual
         )
