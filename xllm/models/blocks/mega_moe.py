@@ -27,7 +27,7 @@ class GekkoMoEBlock(nn.Module):
         self.recompute_awk = cfg.recompute_awk
         self.recompute_fc1_out = cfg.recompute_fc1_out
         self.recompute_fc3_out = cfg.recompute_fc3_out
-        self.apply_causal_conv = cfg.apply_conv_in_sca,
+        self.apply_causal_conv = cfg.apply_conv_in_sca
         self.apply_rmsnorm = cfg.apply_rmsnorm
         self.rmsnorm_eps = cfg.rmsnorm_eps
 
