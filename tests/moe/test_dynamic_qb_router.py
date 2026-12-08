@@ -282,49 +282,6 @@ def test_dynamic_qb_scaling_preserves_normalized_score_sum():
     torch.testing.assert_close(per_token, torch.full((2,), scaling_factor))
 
 
-def _combine_inputs(num_experts, num_tokens, dim, device):
-    # routes grouped by expert, as dynamic_qb_select returns them; token 7 gets no route
-    generator = torch.Generator(device=device).manual_seed(0)
-    mask = torch.rand(num_experts, num_tokens, generator=generator, device=device) < 0.5
-    mask[:, 7] = False
-    _, token_indices = torch.nonzero(mask, as_tuple=True)
-    num_routes = token_indices.numel()
-    values = torch.randn(num_routes, dim, generator=generator, device=device).to(torch.bfloat16)
-    weights = torch.rand(num_routes, generator=generator, device=device)
-    return token_indices, values, weights
-
-
-@pytest.mark.parametrize('weighted', [False, True])
-def test_dynamic_qb_combine_sums_routes_in_fp32(monkeypatch, weighted):
-    num_tokens, dim = 200, 8
-    token_indices, values, weights = _combine_inputs(8, num_tokens, dim, 'cpu')
-    # 300 routes per chunk, so the ~800 routes are split at token boundaries
-    monkeypatch.setattr(router, '_COMBINE_CHUNK_NUMEL', 300 * dim)
-    lengths = torch.bincount(token_indices, minlength=num_tokens)
-    chunks = router._token_chunks(lengths, token_indices.numel(), 300)
-    assert len(chunks) > 1
-    assert [c[0] for c in chunks[1:]] == [c[1] for c in chunks[:-1]]
-    assert [c[2] for c in chunks[1:]] == [c[3] for c in chunks[:-1]]
-    assert (chunks[0][0], chunks[-1][1], chunks[0][2], chunks[-1][3]) == (0, num_tokens, 0, token_indices.numel())
-
-    out = router.dynamic_qb_combine(values, token_indices, num_tokens, weights if weighted else None)
-    reference = torch.zeros(num_tokens, dim, dtype=torch.float64).index_add_(
-        0, token_indices, values.double() * (weights.double().unsqueeze(1) if weighted else 1.0)
-    )
-    assert out.dtype == torch.bfloat16
-    # fp32 accumulation: only the final bf16 rounding remains
-    assert torch.all((out.double() - reference).abs() <= reference.abs() * 2 ** -8 + 1e-6)
-    assert torch.all(out[7] == 0)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
-def test_dynamic_qb_combine_is_deterministic():
-    # index_add_ accumulates with atomics, in a different order every run
-    token_indices, values, weights = _combine_inputs(64, 4096, 256, 'cuda')
-    outs = [router.dynamic_qb_combine(values, token_indices, 4096, weights) for _ in range(5)]
-    assert all(torch.equal(outs[0], out) for out in outs[1:])
-
-
 def test_dynamic_qb_router_has_no_auxiliary_loss():
     # the thresholds balance the load: a load balancing type meant for the top-k routers of the model is ignored
     dynamic_router = DynamicQBRouter(4, 8, 2)

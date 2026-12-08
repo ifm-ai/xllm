@@ -15,6 +15,7 @@ from xllm.distributed import (
     get_hybrid_shard_data_parallel_world_size
 )
 from xllm.distributed.utils import divide_and_check_no_remainder
+from xllm.modules.moe.permute import fused_segment_y
 from .topk import all_reduce, calc_probs
 
 
@@ -260,57 +261,6 @@ def dynamic_qb_weights_bwd(
     ) / routing_scores_denom
 
 
-# elements per chunk in dynamic_qb_combine: 1 GiB of fp32 routes, plus 0.5 GiB for their bf16 gather
-_COMBINE_CHUNK_NUMEL = 268_435_456
-
-
-def _token_chunks(lengths: torch.Tensor, num_routes: int, max_routes: int):
-    # (first token, end token, first route, end route) of consecutive token ranges, each holding
-    # fewer than max_routes routes plus the routes of one token
-    num_tokens = lengths.numel()
-    if num_routes <= max_routes:
-        return [(0, num_tokens, 0, num_routes)]
-    offsets = torch.cumsum(lengths, 0)
-    targets = torch.arange(max_routes, num_routes, max_routes, device=lengths.device)
-    token_ends = torch.searchsorted(offsets, targets, right=True).clamp_(1, num_tokens)
-    # one host sync for both ends
-    token_ends, route_ends = torch.stack([token_ends, offsets[token_ends - 1]]).tolist()
-    chunks, t0, r0 = [], 0, 0
-    for t1, r1 in zip(token_ends, route_ends):
-        if t1 > t0:
-            chunks.append((t0, t1, r0, r1))
-            t0, r0 = t1, r1
-    if t0 < num_tokens:
-        chunks.append((t0, num_tokens, r0, num_routes))
-    return chunks
-
-
-def dynamic_qb_combine(
-    route_out: torch.Tensor,
-    token_indices: torch.Tensor,
-    num_tokens: int,
-    weights: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    # Sums the (weighted) routes of each token in fp32, since summing into bf16 rounds after every route.
-    # The routes come grouped by expert; segment_reduce sums them in token order, so the result is
-    # deterministic (index_add_ accumulates with atomics, in a different order every run).
-    num_routes, dim = route_out.shape
-    order = torch.argsort(token_indices, stable=True)
-    lengths = torch.bincount(token_indices, minlength=num_tokens)
-    combined = torch.empty(num_tokens, dim, device=route_out.device, dtype=route_out.dtype)
-    max_routes = max(1, _COMBINE_CHUNK_NUMEL // max(dim, 1))
-    for t0, t1, r0, r1 in _token_chunks(lengths, num_routes, max_routes):
-        idx = order[r0:r1]
-        if weights is None:
-            routes = route_out[idx].float()
-        else:
-            routes = route_out[idx] * weights[idx].float().unsqueeze(1)
-        combined[t0:t1] = torch.segment_reduce(routes, 'sum', lengths=lengths[t0:t1], axis=0, unsafe=True)
-        # free each fp32 chunk before allocating the next
-        del routes
-    return combined
-
-
 class DynamicQBRouting(torch.autograd.Function):
 
     @staticmethod
@@ -517,7 +467,7 @@ class DynamicQBRouter(torch.nn.Module):
         self, routes: torch.Tensor, scores: torch.Tensor, token_indices: torch.Tensor,
         bsz: int, seq_len: int, backend: str = 'torch'
     ) -> torch.Tensor:
-        return dynamic_qb_combine(routes, token_indices, bsz * seq_len, scores).view(bsz, seq_len, -1)
+        return fused_segment_y(token_indices, routes, scores, bsz * seq_len, backend).view(bsz, seq_len, -1)
 
     def extra_repr(self) -> str:
         return 'in_features={} ({}), n_experts={}, target_k={}, score_func={}, estimator={}, decay={}, globalnorm={}, scaling_factor={}'.format(
