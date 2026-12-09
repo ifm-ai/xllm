@@ -113,6 +113,8 @@ def get_init_fn(mode, dim=None, std=None) -> Callable[[torch.Tensor], torch.Tens
         assert (dim is not None) or (std is not None), 'dim or std need to be specified'
         if std is None:
             std = 1.0 / math.sqrt(dim)
+        if std == 0.0:
+            return nn.init.zeros_
         a = -3 * std
         b = 3 * std
         init_fn = partial(nn.init.trunc_normal_, mean=0.0, std=std, a=a, b=b)
