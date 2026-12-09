@@ -31,8 +31,7 @@ from xllm.modules.causal_attention import (
     CausalSoftmaxAttention,
     CausalSoftdeltaAttention
 )
-from xllm.modules.moe.router import TopKRouter
-from xllm.modules.moe.permute.permute_ops import fused_permute_y
+from xllm.modules.moe.router import build_router
 from xllm.modules.multihead_attention import MultiheadAttention
 from xllm.modules.fused_ops import memory_efficient_dropout
 from xllm.optim.muon_spec import register_muon
@@ -79,6 +78,10 @@ class MoVAttention(MultiheadAttention):
         router_bias: bool = False,
         router_bias_update_rate: Optional[float] = None,
         router_scaling_factor: Optional[float] = None,
+        router_type: str = 'topk',
+        router_qb_estimator: str = 'average',
+        router_qb_decay: float = 0.3,
+        router_qb_globalnorm: bool = True,
         residual_func: str = 'base',
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
@@ -131,12 +134,16 @@ class MoVAttention(MultiheadAttention):
 
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
         # router
-        self.router = TopKRouter(
+        self.router = build_router(
+            router_type,
             mdim,
             self.n_values,
             self.topk,
             bias=router_bias,
             bias_update_rate=router_bias_update_rate,
+            qb_estimator=router_qb_estimator,
+            qb_decay=router_qb_decay,
+            qb_globalnorm=router_qb_globalnorm,
             score_func=router_score_func,
             scaling_factor=router_scaling_factor,
             init_method=init_fn
@@ -297,7 +304,7 @@ class MoVAttention(MultiheadAttention):
 
         x = self.norm(x)
         sx = x
-        # B x L x K
+        # B x L x K for top-k, or one entry per route for dynamic QB
         routing_scores, routing_indices, tokens_per_expert, aux_loss = self.router(sx, load_balancing_type)
         health_collector = get_active_health_collector()
         if health_collector is not None:
@@ -316,9 +323,8 @@ class MoVAttention(MultiheadAttention):
             conv_state_q, conv_state_k, conv_state_v = None, None, None
             cache_attn, cache_conv = None, None
 
-        # B*L*K
-        sorted_indices = torch.argsort(routing_indices.flatten(), stable=True)
-        permute_indices = sorted_indices // self.topk
+        # the token of every route, grouped by value
+        permute_indices, combine_state = self.router.dispatch(routing_indices)
         # N
         group_sizes = tokens_per_expert.tolist()
         # B*L*K x D/TP
@@ -326,7 +332,7 @@ class MoVAttention(MultiheadAttention):
         # B*L*K x V/TP
         xv = F.silu(self.wv(permuted_sx, group_sizes))
         # permute xv
-        xv = fused_permute_y(sorted_indices, xv, routing_scores, bsz, slen, self.topk, self.permutation_backend)
+        xv = self.router.combine(xv, routing_scores, combine_state, bsz, slen, self.permutation_backend)
 
         # gather when grouped norm layer
         mx = gather_copy_model_parallel_region(x)
