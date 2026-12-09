@@ -145,28 +145,36 @@ def check_registration(mesh):
 
 def check_model_blocks():
     """register_muon in the real blocks gives the Blocks of the marks it replaced: wq / wr one row
-    block per head, wk / wv one per KV head (softdelta: each of a KV head's two keys its own block),
-    wo / FFN whole; experts one per expert, shared experts whole."""
+    block per head, wk / wv one per KV head,
+    wo / FFN whole; experts one per expert, shared experts whole; MoVA's wv one per value and KV head."""
     import dataclasses
     from xllm.configuration import ConfStore
-    from xllm.models.gekko import GCABlock
+    from xllm.models.blocks import GCABlock, GekkoBlock, GekkoMoEBlock, GekkoMoVABlock
     from xllm.models.transformer import TransformerBlock, TransformerMoEBlock
 
     def expected(parent, attr, shape):
         heads = getattr(parent, "n_heads", None) or getattr(parent, "num_heads", None)
         kv_heads = getattr(parent, "n_kv_heads", None) or getattr(parent, "num_kv_heads", None)
         n = {"wq": heads, "wr": heads, "wk": kv_heads, "wv": kv_heads}.get(attr, 1)
-        if attr == "wk" and getattr(parent, "attn_act_func", "softmax") == "softdelta":
-            n *= 2
         if type(parent).__name__ == "Expert":
             n = parent.n_experts
+        if attr == "wv" and hasattr(parent, "n_values"):  # MoVA: one block per value projection and kv head
+            n *= parent.n_values
         return row_boxes(shape, n)
 
+    gekko_moe = dict(num_experts=8, num_activated_experts=2, num_shared_experts=1, expert_inter_dim=512)
+
     # (config, block, overrides, registered weights: the marked ones, plus experts and shared experts)
-    # softdelta (ifm #58): no wg; the transformer gets a wr (the per-head forget logits)
-    cases = [("k2-horizon-0.9B", TransformerBlock, {}, 7), ("k2-horizon-0.9B", TransformerBlock, {"attn_act_func": "softdelta"}, 8),
+    # softdelta: since 3570f08 its forward raises NotImplementedError and it has no second key (wk not doubled)
+    # and no forget logit (no wr unless apply_attn_gate), so it registers the same weights as softmax
+    cases = [("k2-horizon-0.9B", TransformerBlock, {}, 7), ("k2-horizon-0.9B", TransformerBlock, {"attn_act_func": "softdelta"}, 7),
              ("gekko-0.9B", GCABlock, {}, 8), ("gekko-0.9B", GCABlock, {"attn_act_func": "softdelta"}, 8),
-             ("gekko-4B", GCABlock, {}, 8), ("k2-horizon-moe-36B-a4B", TransformerMoEBlock, {}, 11)]
+             ("gekko-4B", GCABlock, {}, 8), ("k2-horizon-moe-36B-a4B", TransformerMoEBlock, {}, 11),
+             ("gekko-0.9B", GekkoBlock, {}, 8), ("gekko-0.9B", GekkoMoEBlock, gekko_moe, 11),
+             ("gekko-0.9B", GekkoMoVABlock, gekko_moe | dict(num_values=4, num_activated_values=2), 11),
+             # v_head_dim != head_dim: wv's blocks must use v_head_dim (wrong on main before d0a7fbd)
+             ("gekko-0.9B", GekkoMoVABlock, gekko_moe | dict(num_values=4, num_activated_values=2, v_head_dim=128),
+              11)]
     for name, cls, overrides, n_registered in cases:
         block = cls(dataclasses.replace(ConfStore[name], **overrides), layer_id=0)
         checked = []
