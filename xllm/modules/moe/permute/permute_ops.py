@@ -15,7 +15,9 @@ from .permute_kernels import (
     _fused_y_perm_fwd_kernel,
     _y_grad_bwd_kernel,
     _scores_grad_bwd_kernel,
-    _fused_y_perm_bwd_kernel
+    _fused_y_perm_bwd_kernel,
+    _fused_y_segment_fwd_kernel,
+    _fused_y_segment_bwd_kernel
 )
 
 
@@ -281,5 +283,188 @@ def fused_permute_y(
     elif backend == 'triton':
         # fused inverse-perm + weighted reduction
         return FusedYPerm.apply(sorted_indices, y, routing_scores, bsz, slen, topk)
+    else:
+        raise ValueError(f"Unknown backend: {backend}.")
+
+
+def _compute_segments(token_indices: Tensor, num_tokens: int) -> Tuple[Tensor, Tensor]:
+    # token t owns the routes order[offsets[t]:offsets[t + 1]], kept in their original order
+    order = torch.argsort(token_indices, stable=True)
+    offsets = torch.zeros(num_tokens + 1, device=token_indices.device, dtype=torch.int64)
+    offsets[1:] = torch.cumsum(torch.bincount(token_indices, minlength=num_tokens), 0)
+    return order, offsets
+
+
+def fused_y_segment_fwd(
+    token_indices: Tensor,
+    y: Tensor,
+    weights: Tensor,
+    num_tokens: int
+) -> Tensor:
+    """
+    Forward pass of fused gather + weighted reduction for MoE output.
+    Args:
+        token_indices (LongTensor):
+            token of every route (shape [routes])
+        y (Tensor):
+            y tensor of the routes (shape [routes, dim])
+        weights (Tensor):
+            tensor for the weights of the routes (shape [routes])
+        num_tokens (int): number of tokens
+
+    Returns:
+        output (Tensor):
+            weighted sum of the routes of every token (shape [num_tokens, dim]).
+            Tokens without a route get zeros.
+    """
+    D = y.shape[1]
+    if y.shape[0] == 0:
+        return torch.zeros(num_tokens, D, device=y.device, dtype=y.dtype)
+    output = torch.empty(num_tokens, D, device=y.device, dtype=y.dtype)
+
+    order, offsets = _compute_segments(token_indices, num_tokens)
+
+    BLOCK_D = min(triton.next_power_of_2(D), 1024)
+    grid = (num_tokens, triton.cdiv(D, BLOCK_D))
+
+    _fused_y_segment_fwd_kernel[grid](
+        output, y.contiguous(), order, offsets, weights.contiguous(),
+        D=D, BLOCK_D=BLOCK_D,
+    )
+
+    return output
+
+
+def fused_y_segment_bwd(
+    grad_out: Tensor,
+    token_indices: Tensor,
+    y: Tensor,
+    weights: Tensor
+) -> Tuple[Tensor, Tensor]:
+    """
+    Backward pass of fused gather + weighted reduction for MoE output.
+    Args:
+        grad_out (Tensor):
+            grad tensor of output (shape [num_tokens, dim])
+        token_indices (LongTensor):
+            token of every route (shape [routes])
+        y (Tensor):
+            y tensor of the routes (shape [routes, dim])
+        weights (Tensor):
+            tensor for the weights of the routes (shape [routes])
+
+    Returns:
+        grad_y (Tensor):
+            grad tensor of y (shape [routes, dim])
+        grad_weights (Tensor):
+            grad tensor of the weights (shape [routes])
+
+    """
+    num_routes, D = y.shape
+
+    grad_y = torch.empty(num_routes, D, device=y.device, dtype=grad_out.dtype)
+    grad_weights = torch.empty(num_routes, device=y.device, dtype=torch.float32)
+    if num_routes == 0:
+        return grad_y, grad_weights.to(weights.dtype)
+
+    BLOCK_D = min(triton.next_power_of_2(D), 1024)
+    grid = (num_routes,)
+
+    _fused_y_segment_bwd_kernel[grid](
+        grad_y, grad_weights, grad_out.contiguous(),
+        y.contiguous(), token_indices.contiguous(), weights.contiguous(),
+        D=D, BLOCK_D=BLOCK_D,
+    )
+
+    return grad_y, grad_weights.to(weights.dtype)
+
+
+class FusedYSegment(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, token_indices, y, weights, num_tokens):
+        output = fused_y_segment_fwd(token_indices, y, weights, num_tokens)
+
+        ctx.save_for_backward(token_indices, y, weights)
+
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        token_indices, y, weights = ctx.saved_tensors
+        grad_y, grad_weights = fused_y_segment_bwd(grad_output, token_indices, y, weights)
+
+        # token_indices and num_tokens are not differentiable
+        return None, grad_y, grad_weights, None
+
+
+# elements per chunk of the torch backend of fused_segment_y: 1 GiB of fp32 routes, plus 0.5 GiB for their bf16 gather
+_SEGMENT_CHUNK_NUMEL = 268_435_456
+
+
+def _token_chunks(lengths: Tensor, num_routes: int, max_routes: int):
+    # (first token, end token, first route, end route) of consecutive token ranges, each holding
+    # fewer than max_routes routes plus the routes of one token
+    num_tokens = lengths.numel()
+    if num_routes <= max_routes:
+        return [(0, num_tokens, 0, num_routes)]
+    offsets = torch.cumsum(lengths, 0)
+    targets = torch.arange(max_routes, num_routes, max_routes, device=lengths.device)
+    token_ends = torch.searchsorted(offsets, targets, right=True).clamp_(1, num_tokens)
+    # one host sync for both ends
+    token_ends, route_ends = torch.stack([token_ends, offsets[token_ends - 1]]).tolist()
+    chunks, t0, r0 = [], 0, 0
+    for t1, r1 in zip(token_ends, route_ends):
+        if t1 > t0:
+            chunks.append((t0, t1, r0, r1))
+            t0, r0 = t1, r1
+    if t0 < num_tokens:
+        chunks.append((t0, num_tokens, r0, num_routes))
+    return chunks
+
+
+def fused_segment_y(
+    token_indices: Tensor,
+    y: Tensor,
+    weights: Tensor,
+    num_tokens: int,
+    backend: str
+) -> Tensor:
+    """
+    Forward pass of fused gather + weighted reduction for MoE output.
+    Args:
+        token_indices (LongTensor):
+            token of every route (shape [routes])
+        y (Tensor):
+            y tensor of the routes (shape [routes, dim])
+        weights (Tensor):
+            tensor for the weights of the routes (shape [routes])
+        num_tokens (int): number of tokens
+        backend (str): the backend implementation
+
+    Returns:
+        output (Tensor):
+            weighted sum of the routes of every token (shape [num_tokens, dim])
+    """
+
+    if backend == 'torch':
+        # Sums the weighted routes of each token in fp32, since summing into bf16 rounds after every route.
+        # segment_reduce sums them in token order, so the result is deterministic
+        # (index_add_ accumulates with atomics, in a different order every run).
+        num_routes, D = y.shape
+        order = torch.argsort(token_indices, stable=True)
+        lengths = torch.bincount(token_indices, minlength=num_tokens)
+        output = torch.empty(num_tokens, D, device=y.device, dtype=y.dtype)
+        max_routes = max(1, _SEGMENT_CHUNK_NUMEL // max(D, 1))
+        for t0, t1, r0, r1 in _token_chunks(lengths, num_routes, max_routes):
+            idx = order[r0:r1]
+            routes = y[idx] * weights[idx].float().unsqueeze(1)
+            output[t0:t1] = torch.segment_reduce(routes, 'sum', lengths=lengths[t0:t1], axis=0, unsafe=True)
+            # free each fp32 chunk before allocating the next
+            del routes
+        return output
+    elif backend == 'triton':
+        # fused gather + weighted reduction
+        return FusedYSegment.apply(token_indices, y, weights, num_tokens)
     else:
         raise ValueError(f"Unknown backend: {backend}.")

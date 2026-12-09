@@ -195,15 +195,22 @@ class ModelConf(Config):
     num_values: int = 0  # Num of value projections available for routing to in MoVA. 0 means MoVA off. Requires using MoE as well when using MoVA.
     num_activated_values: int = 0  # Num of activated value projections per token (top-k) in MoVA
     mova_backend: str = 'torch'  # sequential, nested, torch, or te
+    mova_value_router_type: str = 'topk'  # Router of the MoVA values: topk or dynamic_qb (see moe_router_type). The other moe_router_* settings are shared.
     num_experts: int = 0  # Num of experts to be routed in each MoE layer (not counting shared experts). 0 means using dense FFN
     num_activated_experts: int = 0  # Num of activated experts per token (top-k)
     num_shared_experts: int = 0  # Num of shared experts for each token, in addition to routed experts
     num_dense_layers: Optional[int] = None  # Number of initial dense layers. If None, defaults to 0 when MoE is enabled, otherwise to all layers.
     expert_inter_dim: int = 0  # Hidden dimension of the FFN in a single expert.
+    moe_latent_alpha: Optional[int] = None  # LatentMoE: routed experts run in a model_dim/alpha latent space, with alpha times the experts and top-k. None disables it.
+    moe_latent_post_rmsnorm: bool = False  # Whether LatentMoE normalizes the routed mixture with RMSNorm before the up-projection.
+    moe_router_type: str = 'topk'  # Router of the MoE experts: topk, or dynamic_qb which routes tokens to experts with scores above per-expert quantile thresholds
     moe_router_score_func: str = 'sigmoid'  # sigmoid or softmax
-    moe_router_bias: bool = False  # Whether to include the router bias, only affects top-k selection.
+    moe_router_bias: bool = False  # Whether to include the router bias, only affects top-k selection (top-k routers only).
     moe_router_bias_update_rate: Optional[float] = None  # Update rate for the router bias during backprop
     moe_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected experts. None means no scaling
+    moe_router_qb_estimator: str = 'average'  # Quantile estimator of the dynamic QB thresholds: average, histogram, or binary_search
+    moe_router_qb_decay: float = 0.3  # EMA decay of the dynamic QB thresholds
+    moe_router_qb_globalnorm: bool = True  # Whether dynamic QB thresholds apply to globally normalized scores
     moe_expert_backend: str = 'torch'  # sequential, nested, torch, or te
     moe_permutation_backend: str = 'triton'  # Token permutation and unpermutation backend: torch or triton
     # CEMA
@@ -277,6 +284,29 @@ class ModelConf(Config):
     def stream_eps_scale(self) -> float:
         return self.embed_multiplier * self.embed_multiplier
 
+    @property
+    def effective_num_experts(self) -> int:
+        # routed experts instantiated by the model
+        return self.num_experts * (self.moe_latent_alpha or 1)
+
+    @property
+    def effective_num_activated_experts(self) -> int:
+        return self.num_activated_experts * (self.moe_latent_alpha or 1)
+
+    @property
+    def moe_latent_dim(self) -> Optional[int]:
+        return self.model_dim // self.moe_latent_alpha if self.moe_latent_alpha is not None else None
+
+    @property
+    def router_types(self) -> List[str]:
+        # routers of the MoE experts and of the MoVA values
+        types = []
+        if self.num_experts > 0:
+            types.append(self.moe_router_type)
+        if self.num_values > 0:
+            types.append(self.mova_value_router_type)
+        return types
+
     def __post_init__(self):
         assert self.arch in ['transformer', 'gekko', 'hybrid']
         assert self.ddp_backend in ['fsdp1', 'fsdp2']
@@ -305,16 +335,31 @@ class ModelConf(Config):
         if self.num_values > 0:
             assert 0 < self.num_activated_values <= self.num_values
             assert self.num_experts > 0, "MoVA requires MoE."
+            assert self.mova_value_router_type in ['topk', 'dynamic_qb']
 
         if self.num_experts > 0:
             assert 0 < self.num_activated_experts <= self.num_experts
             assert self.num_dense_layers is None or self.num_dense_layers <= self.num_layers
             assert self.expert_inter_dim > 0
             assert self.moe_router_score_func in ['softmax', 'sigmoid']
+            assert self.moe_router_type in ['topk', 'dynamic_qb']
             if self.moe_router_bias:
                 assert self.moe_router_bias_update_rate > 0.0, f"Invalid MoE router bias update rate: {self.moe_router_bias_update_rate}"
+                assert 'topk' in self.router_types, "The router bias is top-k's: dynamic QB keeps its thresholds there."
+            if 'dynamic_qb' in self.router_types:
+                assert not self.fused_block, "Dynamic QB is not supported by fused blocks."
+                assert self.moe_router_qb_estimator in ['average', 'histogram', 'binary_search']
+                assert 0.0 <= self.moe_router_qb_decay < 1.0
         else:
             assert self.num_dense_layers is None
+
+        if self.moe_latent_alpha is not None:
+            assert not self.fused_block, "LatentMoE is not supported by fused blocks."
+            assert self.num_experts > 0, "LatentMoE requires routed experts."
+            assert isinstance(self.moe_latent_alpha, int) and self.moe_latent_alpha > 1
+            assert self.model_dim % self.moe_latent_alpha == 0
+        else:
+            assert not self.moe_latent_post_rmsnorm, "moe_latent_post_rmsnorm requires moe_latent_alpha."
 
         assert self.timenorm_num_groups <= 256
 
@@ -526,9 +571,12 @@ class TrainerConf(Config):
 
         # MoE
         if self.model.num_experts > 0:
-            assert self.model.num_experts % self.model_parallel_size == 0, f"{self.model.num_experts}/{self.model_parallel_size}"
+            assert self.model.effective_num_experts % self.model_parallel_size == 0, f"{self.model.effective_num_experts}/{self.model_parallel_size}"
+        if self.model.moe_latent_dim is not None:
+            assert self.model.moe_latent_dim % self.model_parallel_size == 0, f"{self.model.moe_latent_dim}/{self.model_parallel_size}"
         if self.moe_router_load_balancing_type is not None:
             assert self.moe_router_load_balancing_type in ['dot', 'entropy']
+            assert 'topk' in self.model.router_types, "Dynamic QB does not use auxiliary load-balancing loss."
             assert self.moe_aux_loss_coeff >= 0.0
         # freq checks
         assert self.dump_freq % self.log_freq == 0
@@ -547,9 +595,11 @@ class TrainerConf(Config):
         if self.health_moe_stats:
             assert self.health_metrics, "MoE statistics require health_metrics=true"
             assert self.model.num_experts > 0, "MoE statistics require model.num_experts > 0"
+            assert self.model.moe_router_type == "topk", "MoE statistics currently require moe_router_type=topk"
         if self.health_mova_stats:
             assert self.health_metrics, "MoVA statistics require health_metrics=true"
             assert self.model.num_values > 0, "MoVA statistics require model.num_values > 0"
+            assert self.model.mova_value_router_type == "topk", "MoVA statistics currently require mova_value_router_type=topk"
         if self.health_logits_stats:
             assert self.health_metrics, "Logit statistics require health_metrics=true"
         if self.health_weight_norms or self.health_gradient_norms:

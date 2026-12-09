@@ -32,8 +32,7 @@ from xllm.modules.sliding_chunk_attention import (
 from xllm.modules.adaptive_working_memory import AdaptiveWorkingMemory
 from xllm.modules.gates import ForgetGate
 from xllm.modules.residual import build_residual
-from xllm.modules.moe.router import TopKRouter
-from xllm.modules.moe.permute.permute_ops import fused_permute_y
+from xllm.modules.moe.router import build_router
 from xllm.modules.moving_average_gated_attention import MovingAverageGatedAttention
 from xllm.modules.fused_ops import memory_efficient_dropout
 from xllm.optim.muon_spec import register_muon
@@ -88,6 +87,10 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         router_bias: bool = False,
         router_bias_update_rate: Optional[float] = None,
         router_scaling_factor: Optional[float] = None,
+        router_type: str = 'topk',
+        router_qb_estimator: str = 'average',
+        router_qb_decay: float = 0.3,
+        router_qb_globalnorm: bool = True,
         residual_func: str = 'base',
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
@@ -159,12 +162,16 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
 
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
         # router
-        self.router = TopKRouter(
+        self.router = build_router(
+            router_type,
             mdim,
             self.n_values,
             self.topk,
             bias=router_bias,
             bias_update_rate=router_bias_update_rate,
+            qb_estimator=router_qb_estimator,
+            qb_decay=router_qb_decay,
+            qb_globalnorm=router_qb_globalnorm,
             score_func=router_score_func,
             scaling_factor=router_scaling_factor,
             init_method=init_fn
@@ -375,7 +382,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         cema, hx = self.cema(x, hx, bos_mask_curr)
 
         sx = x
-        # B x L x K
+        # B x L x K for top-k, or one entry per route for dynamic QB
         routing_scores, routing_indices, tokens_per_expert, aux_loss = self.router(sx, load_balancing_type)
         health_collector = get_active_health_collector()
         if health_collector is not None:
@@ -383,9 +390,8 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
                 "mova", self.layer_id, tokens_per_expert, routing_scores, self.router.bias, aux_loss,
             )
 
-        # B*L*K
-        sorted_indices = torch.argsort(routing_indices.flatten(), stable=True)
-        permute_indices = sorted_indices // self.topk
+        # the token of every route, grouped by value
+        permute_indices, combine_state = self.router.dispatch(routing_indices)
         # N
         group_sizes = tokens_per_expert.tolist()
         # B*L*K x D/TP
@@ -393,7 +399,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         # B*L*K x V/TP
         v = F.silu(self.wv(permuted_sx, group_sizes))
         # permute xv
-        v = fused_permute_y(sorted_indices, v, routing_scores, bsz, seq_len, self.topk, self.permutation_backend)
+        v = self.router.combine(v, routing_scores, combine_state, bsz, seq_len, self.permutation_backend)
         # B x L x V/TP
         if self.causal_conv:
             output_final_state = cache is not None or should_send_to_next()
