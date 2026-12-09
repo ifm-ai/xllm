@@ -26,6 +26,9 @@ MOE = dict(apply_rmsnorm=True, num_dense_layers=1, num_experts=4, num_activated_
            expert_inter_dim=128, moe_router_score_func="sigmoid", moe_router_bias=True,
            moe_router_bias_update_rate=1e-3, moe_router_scaling_factor=2.5)
 MOVA = MOE | dict(num_values=4, num_activated_values=2, apply_attn_gate=True)
+QB = dict(moe_router_type="dynamic_qb", moe_router_bias=False)  # the selection bias is top-k's
+RECOMPUTE = dict(recompute_q=True, recompute_v=True, recompute_fc1_out=True, recompute_fc3_out=True,
+                 recompute_router=True)  # only the fused blocks read these
 CASES = {  # name: (model overrides, load balancing type)
     "dense layernorm": (dict(), None),
     "dense rmsnorm qknorm gate": (dict(apply_rmsnorm=True, qknorm=True, apply_attn_gate=True, layernorm_num_groups=2), None),
@@ -34,6 +37,19 @@ CASES = {  # name: (model overrides, load balancing type)
     "moe no aux loss": (MOE, None),
     "mova dot": (MOVA, "dot"),
     "mova no aux loss": (MOVA, None),
+    "moe qb": (MOE | QB, None),
+    "moe qb local norm": (MOE | QB | dict(moe_router_qb_globalnorm=False), None),
+    "mova qb values dot": (MOVA | dict(mova_value_router_type="dynamic_qb"), "dot"),
+    "mova qb experts dot": (MOVA | dict(moe_router_type="dynamic_qb"), "dot"),
+    "mova qb": (MOVA | QB | dict(mova_value_router_type="dynamic_qb"), None),
+    "mova qb recompute": (MOVA | QB | RECOMPUTE | dict(mova_value_router_type="dynamic_qb"), None),
+    "moe latent dot": (MOE | dict(moe_latent_alpha=2), "dot"),
+    "moe latent rmsnorm": (MOE | dict(moe_latent_alpha=2, moe_latent_post_rmsnorm=True), None),
+    "moe qb latent": (MOE | QB | dict(moe_latent_alpha=2), None),
+    "mova latent dot": (MOVA | dict(moe_latent_alpha=2), "dot"),
+    "mova qb latent rmsnorm": (MOVA | QB | dict(mova_value_router_type="dynamic_qb", moe_latent_alpha=2,
+                                                moe_latent_post_rmsnorm=True), None),
+    "moe qb latent recompute": (MOE | QB | RECOMPUTE | dict(moe_latent_alpha=2), None),
     "gekko": (dict(arch="gekko", init_mode="he", init_std=None, sca_backend="swift"), None),
 }
 # The fused blocks add the residuals plainly and ignore residual_func="ortho"; drop this once they apply it.

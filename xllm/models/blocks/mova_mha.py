@@ -139,6 +139,10 @@ class TransformerMoVABlock(nn.Module):
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             fn = TransformerMoVABlockFunction
+            # settings shared by the value and expert routers
+            routers = {router.routing_type: router for router in (self.mova.router, self.moe.router)}
+            topk_router, qb_router = routers.get('topk'), routers.get('dynamic_qb')
+            latent = self.moe_latent_dim is not None
             return fn.apply(
                 self.layer_id,
                 x,
@@ -162,6 +166,7 @@ class TransformerMoVABlock(nn.Module):
                 self.mova.router.weight,
                 self.mova.n_values,
                 self.mova.topk,
+                self.mova.router.routing_type,
                 self.mova.router.bias,
                 self.mova.value_backend,
                 self.mova.attn_act_func,
@@ -174,6 +179,10 @@ class TransformerMoVABlock(nn.Module):
                 self.moe.fc1.weight if self.moe.fc1 is not None else None,
                 self.moe.fc2.weight if self.moe.fc2 is not None else None,
                 self.moe.fc3.weight if self.moe.fc3 is not None else None,
+                self.moe.w_down.weight if latent else None,
+                self.moe.w_up.weight if latent else None,
+                self.moe.latent_norm.weight if self.moe_latent_post_rmsnorm else None,
+                self.moe_latent_post_rmsnorm,
                 self.moe.router.weight,
                 self.moe.n_experts,
                 self.moe.n_local_experts,
@@ -182,8 +191,12 @@ class TransformerMoVABlock(nn.Module):
                 self.moe.topk,
                 self.moe.permutation_backend,
                 self.moe.router.score_func,
+                self.moe.router.routing_type,
                 self.moe.router.bias,
-                self.moe.router.bias_update_rate,
+                topk_router.bias_update_rate if topk_router is not None else None,
+                qb_router.estimator if qb_router is not None else None,
+                qb_router.decay if qb_router is not None else None,
+                qb_router.globalnorm if qb_router is not None else None,
                 self.moe.router.scaling_factor,
                 moe_router_load_balancing_type,
                 self.moe.experts.weight1,

@@ -33,10 +33,12 @@ from xllm.modules.fused_ops import (
 from xllm.modules.moe.permute import (
     fused_y_perm_fwd,
     fused_y_perm_bwd_y_grad,
-    fused_y_perm_bwd_scores_grad
+    fused_y_perm_bwd_scores_grad,
+    fused_y_segment_bwd_y_grad,
+    fused_y_segment_bwd_weights_grad
 )
 
-from .distributed import _c2r, _r2c, reduce_scatter
+from .distributed import _c2r, _r2c, all_gather, reduce_scatter, scatter
 
 
 def timenorm_fwd(
@@ -325,6 +327,33 @@ def rmsnorm_bwd(
         return xllm_ops.group_rms_norm_bwd_affine(y_grad, x, xdim, num_groups, rstd, weight + 1.0, False)
     else:
         return xllm_ops.group_rms_norm_bwd(y_grad, x, xdim, num_groups, rstd, False), None
+
+
+def latent_norm_fwd(
+    latent: Tensor,
+    weight: Optional[Tensor],
+    eps: float
+) -> Tuple[Tensor, Tuple[Tensor, Tensor, Optional[Tensor]]]:
+    # B x L x Z/TP -> B x L x Z
+    latent, _ = all_gather(latent, parallel_region='model', async_op=False)
+    if weight is not None:
+        weight, _ = all_gather(weight, parallel_region='model', async_op=False)
+    out, rstd = rmsnorm_fwd(latent, weight, 1, eps)
+    return scatter(out, parallel_region='model').contiguous(), (latent, rstd, weight)
+
+
+def latent_norm_bwd(
+    out_grad: Tensor,
+    latent: Tensor,
+    rstd: Tensor,
+    weight: Optional[Tensor]
+) -> Tuple[Tensor, Optional[Tensor]]:
+    out_grad, _ = all_gather(out_grad, parallel_region='model', async_op=False)
+    latent_grad, weight_grad = rmsnorm_bwd(out_grad, latent, rstd, weight, 1)
+    latent_grad = scatter(latent_grad, parallel_region='model').contiguous()
+    if weight_grad is not None:
+        weight_grad = scatter(weight_grad, parallel_region='model').contiguous()
+    return latent_grad, weight_grad
 
 
 def mem_effn_rmsnorm_bwd(
@@ -907,6 +936,42 @@ def fused_permute_y_bwd_scores_grad(
         raise ValueError(f"Unknown backend: {backend}.")
 
     return scores_grad
+
+
+def fused_segment_y_bwd_y_grad(
+    out_grad: Tensor,
+    token_indices: Tensor,
+    weights: Tensor,
+    backend: str
+) -> Tensor:
+    if backend == 'torch':
+        # routes x D/TP
+        y_grad = torch.index_select(out_grad, 0, token_indices)
+        y_grad = torch.mul(y_grad, weights.to(y_grad).unsqueeze(1), out=y_grad)
+    elif backend == 'triton':
+        y_grad = fused_y_segment_bwd_y_grad(out_grad, token_indices, weights)
+    else:
+        raise ValueError(f"Unknown backend: {backend}.")
+
+    return y_grad
+
+
+def fused_segment_y_bwd_weights_grad(
+    out_grad: Tensor,
+    token_indices: Tensor,
+    y: Tensor,
+    backend: str
+) -> Tensor:
+    if backend == 'torch':
+        # routes x D/TP
+        out_grad = torch.index_select(out_grad, 0, token_indices)
+        weights_grad = torch.mul(out_grad, y, out=out_grad).sum(dim=1, dtype=torch.float32)
+    elif backend == 'triton':
+        weights_grad = fused_y_segment_bwd_weights_grad(out_grad, token_indices, y)
+    else:
+        raise ValueError(f"Unknown backend: {backend}.")
+
+    return weights_grad
 
 
 def grouped_experts_fwd(

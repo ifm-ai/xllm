@@ -56,15 +56,16 @@ def gather_cols(t):
 
 def run_fused(xf, og, w, aux_type, aux_grad, n_experts, n_local, topk, backend):
     rank = get_model_parallel_rank()
-    out, aux, routing_out, _, routing_state, rng_states = moe_fwd(
-        xf, w['router_w'], None, 'sigmoid', SCALING_FACTOR, aux_type, None, None, None,
-        n_experts, n_local, rank * n_local, (rank + 1) * n_local, topk, w['w1'], w['w2'], w['w3'],
+    out, aux, routing_out, _, routing_state, rng_states, _ = moe_fwd(
+        xf, w['router_w'], None, 'sigmoid', SCALING_FACTOR, aux_type, None, None, None, None, None, None, False, 1e-6,
+        n_experts, n_local, rank * n_local, (rank + 1) * n_local, topk, 'topk', None, w['w1'], w['w2'], w['w3'],
         'sequential', backend, 0.0, False, False,
     )
     grads = moe_bwd(
         og, torch.tensor(aux_grad, device=xf.device), xf, xf.view(-1, xf.size(-1)), *routing_out,
-        w['router_w'], None, None, 'sigmoid', SCALING_FACTOR, aux_type, None, None, None, None, None,
-        n_experts, n_local, topk, w['w1'], w['w2'], w['w3'], 'sequential', backend, 0.0,
+        w['router_w'], None, None, 'sigmoid', SCALING_FACTOR, aux_type,
+        None, None, None, None, None, None, None, None, None, False, 1e-6,
+        n_experts, n_local, topk, 'topk', None, None, None, w['w1'], w['w2'], w['w3'], 'sequential', backend, 0.0,
         *routing_state, *rng_states, False,
     )
     return grads[7], routing_out[1]

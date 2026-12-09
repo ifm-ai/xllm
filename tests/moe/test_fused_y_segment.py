@@ -5,6 +5,8 @@ from xllm.modules.moe.permute import (
     permute_ops,
     fused_y_segment_fwd,
     fused_y_segment_bwd,
+    fused_y_segment_bwd_y_grad,
+    fused_y_segment_bwd_weights_grad,
     fused_segment_y,
 )
 from xllm.modules.moe.router import DynamicQBRouter
@@ -92,6 +94,9 @@ def test_fused_y_segment_backward(dtype, T, N, D, density, seed, backend):
         # the functional form returns the same gradients
         grad_y, grad_weights = fused_y_segment_bwd(grad_out, token_indices, y, weights)
         assert torch.equal(grad_y, y_fused.grad) and torch.equal(grad_weights, w_fused.grad)
+        # and so do its two halves, which the fused blocks call at different points of their backward
+        assert torch.equal(fused_y_segment_bwd_y_grad(grad_out, token_indices, weights), grad_y)
+        assert torch.equal(fused_y_segment_bwd_weights_grad(grad_out, token_indices, y), grad_weights)
 
 
 @requires_cuda

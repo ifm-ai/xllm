@@ -229,3 +229,64 @@ def _fused_y_segment_bwd_kernel(
         dot += tl.sum(go_vals * y_vals, axis=0)
 
     tl.store(grad_weights_ptr + pid_route, dot)
+
+
+@triton.jit
+def _y_grad_segment_bwd_kernel(
+    grad_y_ptr,
+    grad_output_ptr,
+    token_indices_ptr,
+    weights_ptr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid_route = tl.program_id(0).to(tl.int64)
+
+    token = tl.load(token_indices_ptr + pid_route)
+    weight = tl.load(weights_ptr + pid_route).to(tl.float32)
+
+    for d_start in tl.static_range(0, D, BLOCK_D):
+        d_offsets = d_start + tl.arange(0, BLOCK_D)
+        d_mask = d_offsets < D
+
+        go_vals = tl.load(
+            grad_output_ptr + token * D + d_offsets, mask=d_mask, other=0.0
+        ).to(tl.float32)
+
+        # grad_y[route] = grad_output[token] * weight
+        tl.store(
+            grad_y_ptr + pid_route * D + d_offsets,
+            (go_vals * weight).to(grad_y_ptr.dtype.element_ty),
+            mask=d_mask,
+        )
+
+
+@triton.jit
+def _weights_grad_segment_bwd_kernel(
+    grad_weights_ptr,
+    grad_output_ptr,
+    y_ptr,
+    token_indices_ptr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid_route = tl.program_id(0).to(tl.int64)
+
+    token = tl.load(token_indices_ptr + pid_route)
+
+    dot = 0.0
+    for d_start in tl.static_range(0, D, BLOCK_D):
+        d_offsets = d_start + tl.arange(0, BLOCK_D)
+        d_mask = d_offsets < D
+
+        go_vals = tl.load(
+            grad_output_ptr + token * D + d_offsets, mask=d_mask, other=0.0
+        ).to(tl.float32)
+
+        # grad_weight[route] = dot(grad_output[token], y[route]), over all D-blocks in this program
+        y_vals = tl.load(y_ptr + pid_route * D + d_offsets, mask=d_mask, other=0.0).to(
+            tl.float32
+        )
+        dot += tl.sum(go_vals * y_vals, axis=0)
+
+    tl.store(grad_weights_ptr + pid_route, dot)

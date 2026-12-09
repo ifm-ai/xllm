@@ -291,16 +291,16 @@ def test_dynamic_qb_router_has_no_auxiliary_loss():
         assert dynamic_router(x, load_balancing_type)[3] is None
 
 
-def test_dynamic_qb_config_rejects_fused_blocks():
-    with pytest.raises(AssertionError, match='not supported by fused blocks'):
-        ModelConf(
-            num_experts=4,
-            num_activated_experts=2,
-            expert_inter_dim=8,
-            moe_router_type='dynamic_qb',
-            fused_block=True,
-            causal_attn_backend='flash',
-        )
+def test_dynamic_qb_config_accepts_fused_blocks():
+    cfg = ModelConf(
+        num_experts=4,
+        num_activated_experts=2,
+        expert_inter_dim=8,
+        moe_router_type='dynamic_qb',
+        fused_block=True,
+        causal_attn_backend='flash',
+    )
+    assert cfg.router_types == ['dynamic_qb']
 
 
 def test_routers_of_the_experts_and_of_the_values_are_configured_separately():
@@ -315,10 +315,9 @@ def test_routers_of_the_experts_and_of_the_values_are_configured_separately():
     with pytest.raises(AssertionError):
         ModelConf(**mova, mova_value_router_type='expert_choice')
 
-    # dynamic QB on either router keeps the fused blocks off
+    # either router can be dynamic QB in the fused blocks too
     for router in ['moe_router_type', 'mova_value_router_type']:
-        with pytest.raises(AssertionError, match='not supported by fused blocks'):
-            ModelConf(**mova, **{router: 'dynamic_qb'}, fused_block=True, causal_attn_backend='flash')
+        ModelConf(**mova, **{router: 'dynamic_qb'}, fused_block=True, causal_attn_backend='flash')
 
     # the selection bias needs a top-k router to act on
     bias = dict(moe_router_bias=True, moe_router_bias_update_rate=1e-3)
