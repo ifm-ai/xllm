@@ -62,6 +62,8 @@ CFG_PLAIN_RMS = optim_conf(optimizer="muon", lr=1e-3, muon_lr=0.02, muon_momentu
                           beta1=0.9, beta2=0.95, epsilon=1e-8, muon_nesterov=False, muon_adjust_lr="rms_norm")
 CFG_MATRIX_SCALE = optim_conf(optimizer="muon", lr=1e-3, muon_lr=0.02, muon_momentum=0.95, weight_decay=0.0,
                              beta1=0.9, beta2=0.95, epsilon=1e-8, muon_scale_shape="whole")
+CFG_WHOLE_HEADS = optim_conf(optimizer="muon", lr=1e-3, muon_lr=0.02, muon_momentum=0.95, weight_decay=0.0,
+                             beta1=0.9, beta2=0.95, epsilon=1e-8, muon_per_head=False)
 CFG_ADAMW = optim_conf(optimizer="muon", lr=1e-3, muon_lr=0.02, weight_decay=0.1, beta1=0.9, beta2=0.95,
                       epsilon=1e-8)
 STEPS = 3
@@ -189,6 +191,10 @@ def check_model_blocks():
                 blocks = spec.blocks(shape)
                 assert [(b.r0, b.r1, b.c0, b.c1) for b in blocks] == expected(parent, attr, shape), (name, overrides, attr, spec)
                 assert spec.fans(shape, per_block=True) == blocks[0].shape, (name, attr, spec)  # all stored [out, in]
+                merged_n = parent.n_experts if type(parent).__name__ == "Expert" else (
+                    parent.n_values if attr == "wv" and hasattr(parent, "n_values") else 1)
+                assert [(b.r0, b.r1, b.c0, b.c1) for b in spec.merge_axis("h").blocks(shape)] == row_boxes(shape, merged_n), (
+                    name, overrides, attr, spec)
                 checked.append(attr)
         n_specs = sum(len(getattr(m, "muon_specs", None) or {}) for m in block.modules())
         assert len(checked) == n_specs == n_registered, (name, overrides, checked, n_specs)
@@ -488,6 +494,13 @@ def main():
             assert err_whole > 0.3, "per-head blocks are indistinguishable from whole matrices"
             assert err_scale > 0.3, "block and matrix scales are indistinguishable"
             assert err_fan > 0.3, "the fan_out dim does not change the update scale"
+
+    specs = [spec for _, spec in MATRICES]
+    full, vecs, grads, params = make(mesh, seed=0)
+    got = run_sharded(Muon, mesh, params[:n], [g[:n] for g in grads], muon_params=params[:n],
+                      specs=specs, adamw_params=[], mesh=mesh, cfg=CFG_WHOLE_HEADS)
+    want = dense_muon([x.clone() for x in full], [s.merge_axis("h") for s in specs], [g[:n] for g in grads], CFG_WHOLE_HEADS)
+    check("muon per_head=False vs dense reference", got, want, full, 3e-2)
 
     full, vecs, grads, params = make(mesh, seed=0)
     got = run_sharded(Muon, mesh, params, grads, muon_params=params[:n], specs=[WHOLE] * n,

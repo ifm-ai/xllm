@@ -130,3 +130,35 @@ def test_tensor_parallel_needs_tp_dim(tp2):
     assert m.muon_specs["weight"].tp_dim is None
     with pytest.raises(AssertionError, match="not a multiple"):  # layout is checked on the whole weight
         register_muon(Holder((6, 6)), "weight", "(h d) m", fan_out="d", fan_in="m", d=8, tp_dim=0)
+
+
+def test_merge_axis_heads():
+    wq = muon_spec("(h d) m", fan_out="d", fan_in="m", d=4, tp_dim=0).merge_axis("h")
+    assert boxes(wq.blocks((12, 6))) == [(0, 12, 0, 6)]
+    assert wq.fans((12, 6), per_block=True) == (12, 6) and wq.tp_dim == 0
+    assert wq.merge_axis("h") == wq
+
+    fg = muon_spec("m (h d)", fan_out="d", fan_in="m", d=4, tp_dim=0).merge_axis("h")
+    assert boxes(fg.blocks((6, 12))) == [(0, 6, 0, 12)]
+    assert fg.fans((6, 12), per_block=True) == (12, 6)
+
+    mova_wv = muon_spec("(n h d) m", fan_out="d", fan_in="m", h=2, d=4, tp_dim=1).merge_axis("h")
+    assert boxes(mova_wv.blocks((24, 6))) == [(0, 8, 0, 6), (8, 16, 0, 6), (16, 24, 0, 6)]
+    assert mova_wv.fans((24, 6), per_block=True) == (8, 6) and mova_wv.fans((24, 6), per_block=False) == (24, 6)
+
+    expert = muon_spec("(n s) d", fan_out="s", fan_in="d", s=5, tp_dim=0)
+    assert expert.merge_axis("h") == expert
+    assert len(expert.merge_axis("h").blocks((15, 6))) == 3
+
+    linear = muon_spec()
+    assert linear.merge_axis("h") == linear
+
+    wo_heads = muon_spec("o (h i)", fan_out="o", fan_in="i", i=4, tp_dim=1).merge_axis("h")
+    assert boxes(wo_heads.blocks((6, 12))) == [(0, 6, 0, 12)] and wo_heads.fans((6, 12), per_block=True) == (6, 12)
+
+    in_out = muon_spec("(h i) o", fan_out="o", fan_in="i", i=4).merge_axis("h")
+    assert boxes(in_out.blocks((12, 6))) == [(0, 12, 0, 6)] and in_out.fans((12, 6), per_block=True) == (6, 12)
+
+    softdelta_q = muon_spec("(h k d) m", fan_out="d", fan_in="m", k=2, d=4).merge_axis("h")
+    assert softdelta_q.fan_out == ("h", "k", "d")
+    assert boxes(softdelta_q.blocks((24, 6))) == [(0, 24, 0, 6)]

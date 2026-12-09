@@ -120,6 +120,21 @@ class MuonSpec:
             ranges.append([(s * span, (s + 1) * span) for s in starts])
         return [Block(r0, r1, c0, c1, param) for r0, r1 in ranges[0] for c0, c1 in ranges[1]]
 
+    def merge_axis(self, axis: str) -> "MuonSpec":
+        """Merge a block axis (and any axes inside it) into its dim's fan axis so Newton-Schulz runs on the combined
+        matrix (e.g. merge_axis('h') turns per-head attention specs into whole-matrix specs while keeping outer
+        axes such as MoE experts 'n' separate). No-op if `axis` is absent or already part of fan_out / fan_in."""
+        if axis in self.fan_out or axis in self.fan_in:
+            return self
+        for dim in self.dims:
+            if axis not in dim:
+                continue
+            merged = dim[dim.index(axis):]
+            if self.fan_out[0] in dim:
+                return MuonSpec(self.dims, merged, self.fan_in, dict(self.sizes), self.tp_dim)
+            return MuonSpec(self.dims, self.fan_out, merged, dict(self.sizes), self.tp_dim)
+        return self
+
 
 def _parse_layout(layout: str) -> tuple[tuple[str, ...], ...]:
     """"(h d) m" -> (("h", "d"), ("m",))"""

@@ -198,3 +198,44 @@ def test_dcp_checkpoint_roundtrip(cpu_transport, tmp_path):
     assert [group["weight_decay"] for group in new.param_groups] == [0.2, 0.2]
     torch.testing.assert_close(new.state[model.weight]["momentum"], opt.state[model.weight]["momentum"])
     torch.testing.assert_close(new.state[model.bias]["exp_avg"], opt.state[model.bias]["exp_avg"])
+
+
+def test_per_head_false_merges_heads_and_preserves_experts(cpu_transport):
+    wq = nn.Parameter(torch.ones(4, 3))
+    expert = nn.Parameter(torch.ones(4, 3))
+    wo = nn.Parameter(torch.ones(3, 4))
+    specs = [
+        muon_spec("(h d) m", fan_out="d", fan_in="m", d=2),
+        muon_spec("(n s) d", fan_out="s", fan_in="d", s=2),
+        muon_spec(),
+    ]
+    cfg = optim_conf(optimizer="muon", muon_per_head=False, muon_adjust_lr="rms_norm")
+    opt = muon.Muon([wq, expert, wo], specs, [], LocalMesh(), cfg)
+    cpu_transport(opt)
+
+    assert [(b.r0, b.r1, b.c0, b.c1) for b in opt.blocks if b.param == 0] == [(0, 4, 0, 3)]
+    assert opt.fans["block"][0] == (4, 3)
+    assert [(b.r0, b.r1, b.c0, b.c1) for b in opt.blocks if b.param == 1] == [(0, 2, 0, 3), (2, 4, 0, 3)]
+    assert opt.fans["block"][1] == (2, 3)
+    assert [(b.r0, b.r1, b.c0, b.c1) for b in opt.blocks if b.param == 2] == [(0, 3, 0, 4)]
+
+    torch.manual_seed(0)
+    grad = torch.randn(4, 3)
+    w_merged = nn.Parameter(torch.ones(4, 3))
+    w_whole = nn.Parameter(torch.ones(4, 3))
+    w_heads = nn.Parameter(torch.ones(4, 3))
+    w_merged.grad = grad.clone()
+    w_whole.grad = grad.clone()
+    w_heads.grad = grad.clone()
+
+    opt_merged = muon.Muon([w_merged], [specs[0]], [], LocalMesh(), cfg)
+    opt_whole = muon.Muon([w_whole], [muon_spec()], [], LocalMesh(),
+                          optim_conf(optimizer="muon", muon_per_head=True, muon_adjust_lr="rms_norm"))
+    opt_heads = muon.Muon([w_heads], [specs[0]], [], LocalMesh(),
+                          optim_conf(optimizer="muon", muon_per_head=True, muon_adjust_lr="rms_norm"))
+    for o in (opt_merged, opt_whole, opt_heads):
+        cpu_transport(o)
+        o.step()
+
+    torch.testing.assert_close(w_merged, w_whole, rtol=0, atol=0)
+    assert not torch.allclose(w_merged, w_heads)

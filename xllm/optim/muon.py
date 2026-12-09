@@ -145,6 +145,8 @@ class Muon(Optimizer):
         self.w = [_local(p) for p in muon_params]  # shards: weights, momenta (state, from the first gradient), directions
         self.m: list[Tensor | None] = [None] * len(muon_params)
         self.u = [torch.empty_like(w, dtype=torch.bfloat16) for w in self.w]
+        if not cfg.muon.per_head:
+            specs = [spec.merge_axis("h") for spec in specs]
         self._plan([spec.global_shape(tuple(p.shape), self.tp) for spec, p in zip(specs, muon_params)], specs)
 
     def load_state_dict(self, state_dict: dict):
@@ -329,6 +331,8 @@ def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
     muon_params, specs, names, adamw_params = split_muon_params(model)
     if not muon_params or not hasattr(muon_params[0], "device_mesh"):
         raise ValueError("Muon requires a model wrapped with FSDP2 and at least one registered weight.")
+    if not cfg.muon.per_head:
+        specs = [spec.merge_axis("h") for spec in specs]
     seen = set()
     for name, spec, p in zip(names, specs, muon_params):  # one line per kind of weight
         if name in seen:

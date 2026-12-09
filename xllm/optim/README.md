@@ -62,6 +62,9 @@
      (`--optim.muon.scale_shape block`, default) or the whole weight's shape (`whole`):
      `0.2 * sqrt(max(rows, cols))` for `--optim.muon.adjust_lr rms_norm` (default),
      `sqrt(rows / cols)` for `spectral_norm`.
+     Setting `--optim.muon.per_head false` (default `true`) merges the head axis `h` into
+     `fan_out`/`fan_in` so attention projections run whole-matrix Newton-Schulz while MoE/MoVA
+     experts remain per-expert.
   4. A second all-to-all returns the pieces; each rank applies
      `p = p - lr * (wd * p + update)` to its shard.
 - **Checkpoints.** Momentum and AdamW moments are DTensors like the parameters, so DCP
