@@ -104,8 +104,8 @@ def test(B: int, L: int, D: int, N: int, multi_segment: bool, residual: bool, dt
                 x[:, L1:], h1_scan, p, q, gamma, bos_mask[:, L1:] if multi_segment else None, backend, residual
             )
 
-            atol = {"fp32": 1e-4, "bf16": 5e-3, "fp16": 5e-4}[dtype]
-            rtol = {"fp32": 1e-4, "bf16": 1e-2, "fp16": 1e-3}[dtype]
+            atol = {"fp32": 1e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
+            rtol = {"fp32": 1e-5, "bf16": 7e-3, "fp16": 5e-4}[dtype]
             torch.testing.assert_close(torch.cat([y1_scan, y2_scan], dim=1), y_manual.to(pt_dtype), rtol=rtol, atol=atol)
             torch.testing.assert_close(h2_scan, h_manual.to(torch.complex64), rtol=rtol, atol=atol)
             print(f"B={B}, L={L}, D={D}, N={N}, multiseg={multi_segment}, residual={residual}, dtype={dtype}: pass {backend} scan fwd test")
@@ -127,18 +127,18 @@ def test(B: int, L: int, D: int, N: int, multi_segment: bool, residual: bool, dt
             gamma_scan_grad = _c2r(gamma1_scan_grad + gamma2_scan_grad)
             q_scan_grad = _c2r(q1_scan_grad + q2_scan_grad)
 
-            atol = {"fp32": 1e-4, "bf16": 6e-3, "fp16": 6e-4}[dtype]
-            rtol = {"fp32": 1e-4, "bf16": 1e-2, "fp16": 1e-3}[dtype]
+            atol = {"fp32": 1e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
+            rtol = {"fp32": 1e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
             torch.testing.assert_close(x_scan_grad, x_grad, rtol=rtol, atol=atol)
             torch.testing.assert_close(hx_scan_grad, hx_grad, rtol=rtol, atol=atol)
 
-            atol = {"fp32": 1e-4, "bf16": 4e-2, "fp16": 4e-3}[dtype]
-            rtol = {"fp32": 1e-4, "bf16": 1e-2, "fp16": 1e-3}[dtype]
+            atol = {"fp32": 1e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
+            rtol = {"fp32": 1e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
             torch.testing.assert_close(p_scan_grad, p_grad, rtol=rtol, atol=atol)
             torch.testing.assert_close(gamma_scan_grad, gamma_grad, rtol=rtol, atol=atol)
 
-            atol = {"fp32": 2e-4, "bf16": 2e-1, "fp16": 4e-2}[dtype]
-            rtol = {"fp32": 2e-4, "bf16": 1e-1, "fp16": 2e-2}[dtype]
+            atol = {"fp32": 1e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
+            rtol = {"fp32": 1e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
             torch.testing.assert_close(q_scan_grad, q_grad, rtol=rtol, atol=atol)
             print(f"B={B}, L={L}, D={D}, N={N}, multiseg={multi_segment}, residual={residual}, dtype={dtype}: pass {backend} scan bwd test")
 
