@@ -32,7 +32,9 @@
   MoVA `wv` (a row-parallel weight, so `tp_dim=1`) and one per expert. Each dim's outermost axis is inferred from
   the global shape and cannot be given, so a tensor-parallel local count cannot slip in.
   Putting an axis in `fan_out` / `fan_in` makes it part of the matrix (`fan_out="h d"` on `wq`:
-  all heads as one matrix). `tp_dim` is the dim tensor parallelism splits (0 for a
+  all heads as one matrix). Setting `--optim.muon.per_head false` (default `true`) merges the head
+  axis `h` (and any axes inside it) into `fan_out`/`fan_in` so attention projections run whole-matrix
+  Newton-Schulz (communicating across FSDP/TP shards like `wo`/FFN) while MoE/MoVA experts stay per-expert. `tp_dim` is the dim tensor parallelism splits (0 for a
   column-parallel layer, 1 for a row-parallel one, 0 for experts, None if not split); it is
   required when TP > 1 and ignored otherwise. The spec is kept on the module (FSDP2 replaces the parameter tensors);
   the optimizer resolves it once into boxes and logs one line per weight.
@@ -62,9 +64,6 @@
      (`--optim.muon.scale_shape block`, default) or the whole weight's shape (`whole`):
      `0.2 * sqrt(max(rows, cols))` for `--optim.muon.adjust_lr rms_norm` (default),
      `sqrt(rows / cols)` for `spectral_norm`.
-     Setting `--optim.muon.per_head false` (default `true`) merges the head axis `h` into
-     `fan_out`/`fan_in` so attention projections run whole-matrix Newton-Schulz while MoE/MoVA
-     experts remain per-expert.
   4. A second all-to-all returns the pieces; each rank applies
      `p = p - lr * (wd * p + update)` to its shard.
 - **Checkpoints.** Momentum and AdamW moments are DTensors like the parameters, so DCP

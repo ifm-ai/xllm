@@ -159,7 +159,8 @@ def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", 
     layout: the axes of the weight's two dims, named as the forward rearranges them (parentheses
         flatten several axes into one dim, outer first). Default: an [out, in] weight, one matrix.
     fan_out / fan_in: the axes of the Newton-Schulz matrix rows / columns, innermost in their dim;
-        every other axis indexes separate Blocks.
+        every other axis indexes separate Blocks. Name the attention head axis ``"h"`` (merged into
+        ``fan_out`` / ``fan_in`` when ``--optim.muon.per_head false``); do not use ``"h"`` for non-head axes.
     sizes: the sizes of the inner axes; each dim's outermost axis is inferred from the shape.
     tp_dim: the dim of the weight that tensor parallelism splits (0 or 1; None: not split). Required when
         the tensor-parallel size is above 1: the weight is then this rank's chunk along tp_dim, and the

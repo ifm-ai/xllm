@@ -135,6 +135,7 @@ def test_tensor_parallel_needs_tp_dim(tp2):
 @pytest.mark.parametrize("spec, shape, expected_boxes, expected_fans", [
     (muon_spec("(h d) m", fan_out="d", fan_in="m", d=4, tp_dim=0), (12, 6), [(0, 12, 0, 6)], (12, 6)),
     (muon_spec("m (h d)", fan_out="d", fan_in="m", d=4, tp_dim=0), (6, 12), [(0, 6, 0, 12)], (12, 6)),
+    (muon_spec("o (h i)", fan_out="o", fan_in="i", i=4, tp_dim=1), (6, 12), [(0, 6, 0, 12)], (6, 12)),
     (muon_spec("(n h d) m", fan_out="d", fan_in="m", h=2, d=4, tp_dim=1), (24, 6),
      [(0, 8, 0, 6), (8, 16, 0, 6), (16, 24, 0, 6)], (8, 6)),
     (muon_spec("(n s) d", fan_out="s", fan_in="d", s=5, tp_dim=0), (15, 6),
