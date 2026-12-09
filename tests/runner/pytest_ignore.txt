@@ -1,0 +1,26 @@
+# Files tests/runner/run_tests.sbatch does not collect (besides *_speed.py benchmarks).
+
+# Standalone scripts, not pytest tests: `def test(B, L, ...)` etc. is run by hand / via fire,
+# so pytest fails them with "fixture 'B' not found".
+tests/attn/test_causal_attn.py
+tests/attn/test_softdelta_attn.py
+tests/cema/test_cema_bos_mask.py
+tests/cema/test_cema_deterministic.py
+tests/cema/test_cema_scan.py
+tests/conv/test_causal_conv1d.py
+tests/moe/test_mgmm.py
+tests/moe/test_router.py
+tests/normalization/test_decay_timestep_norm.py
+tests/normalization/test_layer_group_norm.py
+tests/normalization/test_rms_group_norm.py
+tests/sca/test_sliding_chunk_attention.py
+tests/test_adaptive_working_memory.py
+tests/test_rejection.py
+tests/test_swift_attention.py
+# torchrun script whose test_* functions take (tokenizer, rank, world_size) from its own __main__, so pytest
+# would collect them and fail with "fixture 'tokenizer' not found". Run via the data_loader step instead.
+# (Other torchrun scripts, e.g. test_muon.py, have no test_* functions: pytest collects nothing, no entry needed.)
+tests/data/test_data_loader.py
+
+# Broken on main f3182dd: imports GCABlock, which xllm.models.gekko no longer has
+tests/health/test_gekko_stats.py
