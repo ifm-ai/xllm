@@ -1,4 +1,5 @@
 import math
+from functools import cache
 from typing import Optional, Tuple
 
 import torch
@@ -113,13 +114,13 @@ def _ema_mean_fwd(
     return cummean.transpose(1, 2), count, mean
 
 
-class _CausalEMAMean1DFunc(torch.autograd.Function):
-    """Differentiable 1D (Dg=1) causal EMA mean wrapper around xLLM's TimeNorm ops."""
+class _CausalGroupEMAMean(torch.autograd.Function):
+    """Causal EMA of per-token group means using the scalar TimeNorm scan."""
 
     @staticmethod
     def forward(
         ctx: FunctionCtx,
-        x_g: torch.Tensor,
+        x: torch.Tensor,
         bos_mask: Optional[torch.Tensor],
         prev_count: torch.Tensor,
         prev_mean: torch.Tensor,
@@ -127,12 +128,16 @@ class _CausalEMAMean1DFunc(torch.autograd.Function):
         beta1: float,
         eps: float,
         backend: str,
+        num_groups: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        grouped = x.unflatten(-1, (num_groups, -1))
+        x_g = grouped.mean(dim=-1, dtype=torch.float32)
         mu_c, count, mean = _ema_mean_fwd(
             x_g, bos_mask, prev_count, prev_mean, padding_mask, beta1, eps, backend,
         )
         ctx.save_for_backward(bos_mask, prev_count, padding_mask)
-        ctx.B, ctx.L, ctx.G = x_g.shape
+        ctx.B, ctx.L, ctx.G, ctx.group_width = grouped.shape
+        ctx.input_dtype = x.dtype
         ctx.beta1 = beta1
         ctx.eps = eps
         ctx.backend = backend
@@ -182,7 +187,12 @@ class _CausalEMAMean1DFunc(torch.autograd.Function):
                 dy_dummy, mg, vg, x_dummy, prev_count, bos_mask, zeros_cum, ones_rstd, ones_g,
                 zeros_g, padding_mask, G, ctx.beta1, 1e-6, ctx.eps, False,
             )
-        return dx_dummy - dy_dummy, None, None, prev_mean_grad.to(ctx.stats_dtype), None, None, None, None
+        # With zero input and unit inverse RMS, the native backward computes
+        # dy + J_mean.T @ (-dy). Remove its direct input gradient.
+        # Each feature receives the same gradient. Divide and cast before expanding.
+        grad = ((dx_dummy - dy_dummy) / ctx.group_width).to(ctx.input_dtype)
+        dx = grad.unsqueeze(-1).expand(B, L, G, ctx.group_width).reshape(B, L, -1)
+        return dx, None, None, prev_mean_grad.to(ctx.stats_dtype), None, None, None, None, None
 
 
 def _crms_and_log_rms(
@@ -208,14 +218,9 @@ def _crms_and_log_rms(
     return y.view(B, L, D), e_db
 
 
-_COMPILED_CRMS = None
-
-
+@cache
 def _get_compiled_crms():
-    global _COMPILED_CRMS
-    if _COMPILED_CRMS is None:
-        _COMPILED_CRMS = torch.compile(_crms_and_log_rms)
-    return _COMPILED_CRMS
+    return torch.compile(_crms_and_log_rms)
 
 
 def crms_and_qkv_tanh(
@@ -236,11 +241,9 @@ def crms_and_qkv_tanh(
     use_compile: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Centered-RMS TimeNorm plus optional detached bounded pre-QKV surprise gain."""
-    B, L, D = x.shape
-    assert D % num_groups == 0, f"D={D} must be divisible by num_groups={num_groups}"
-    x_g = x.reshape(B, L, num_groups, D // num_groups).mean(dim=-1, dtype=torch.float32)
-    mu_c, count, mean = _CausalEMAMean1DFunc.apply(
-        x_g, bos_mask, prev_count, prev_mean, padding_mask, beta1, eps, backend,
+    assert x.size(-1) % num_groups == 0, f"D={x.size(-1)} must be divisible by num_groups={num_groups}"
+    mu_c, count, mean = _CausalGroupEMAMean.apply(
+        x, bos_mask, prev_count, prev_mean, padding_mask, beta1, eps, backend, num_groups,
     )
     compute_edb = c_scale != 0.0
     fn = _get_compiled_crms() if use_compile else _crms_and_log_rms

@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import math
 import pytest
 import torch
@@ -103,7 +104,7 @@ def test_crms_qkv_parity(backend, dtype, c_scale, use_pad):
 
     y, _, mean, _, gq = crms_and_qkv_tanh(
         x, bos, pc, pm, pe, gamma, beta, G, pad,
-        beta1=0.99, beta2=0.999, c_scale=c_scale, eps=1e-5, backend=backend, use_compile=False,
+        beta1=0.99, beta2=0.999, c_scale=c_scale, eps=1e-5, backend=backend, use_compile=(dtype == torch.bfloat16),
     )
     ((y * dy).sum() + (mean * dm).sum()).backward()
 
@@ -122,41 +123,6 @@ def test_crms_qkv_parity(backend, dtype, c_scale, use_pad):
         torch.testing.assert_close(gq.double(), g64_qkv, rtol=rtol, atol=atol)
     for actual, ref in ((x.grad, x64.grad), (gamma.grad, g64.grad), (beta.grad, b64.grad), (pm.grad, pm64.grad)):
         torch.testing.assert_close(actual.double(), ref, rtol=rtol, atol=atol)
-
-
-@requires_cuda
-@pytest.mark.parametrize("c_scale", [0.0, math.log(2.0)])
-@pytest.mark.parametrize("use_pad", [False, True])
-def test_crms_qkv_compile_matches_eager(c_scale, use_pad):
-    device = torch.device("cuda")
-    torch.manual_seed(42)
-    B, L, D, G = 2, 32, 256, 8
-    x = torch.randn(B, L, D, device=device, dtype=torch.bfloat16, requires_grad=True)
-    bos = torch.zeros(B, L, device=device, dtype=torch.bool)
-    bos[:, 0] = True
-    pad = torch.zeros(B, L, device=device, dtype=torch.bool) if use_pad else None
-    if pad is not None:
-        pad[1, -3:] = True
-    pc = torch.zeros(B, device=device, dtype=torch.int64)
-    pm = torch.zeros(B, G, device=device, dtype=torch.float32)
-    pe = torch.zeros(B, G, device=device, dtype=torch.float32)
-    gamma = torch.ones(D, device=device, dtype=torch.bfloat16, requires_grad=True)
-    beta = torch.zeros(D, device=device, dtype=torch.bfloat16, requires_grad=True)
-    dy = torch.randn(B, L, D, device=device, dtype=torch.bfloat16)
-
-    ye, _, _, _, ge = crms_and_qkv_tanh(x, bos, pc, pm, pe, gamma, beta, G, pad, c_scale=c_scale, use_compile=False)
-    (ye * dy).sum().backward()
-    g_eager = (x.grad.clone(), gamma.grad.clone(), beta.grad.clone())
-    x.grad = gamma.grad = beta.grad = None
-
-    yc, _, _, _, gc = crms_and_qkv_tanh(x, bos, pc, pm, pe, gamma, beta, G, pad, c_scale=c_scale, use_compile=True)
-    (yc * dy).sum().backward()
-
-    torch.testing.assert_close(yc, ye, rtol=1e-2, atol=1e-2)
-    if c_scale != 0.0:
-        torch.testing.assert_close(gc, ge, rtol=1e-2, atol=1e-2)
-    for g_c, g_e in zip((x.grad, gamma.grad, beta.grad), g_eager):
-        torch.testing.assert_close(g_c, g_e, rtol=2e-2, atol=2e-2)
 
 
 @requires_cuda
@@ -226,7 +192,7 @@ def test_crms_qkv_streaming_cache_parity(backend, c_scale):
 
 
 @requires_cuda
-def test_clean_wiring():
+def test_gain_applied_to_qkv_only():
     device = torch.device("cuda")
     created_pg = not dist.is_initialized()
     if created_pg:
@@ -241,39 +207,54 @@ def test_clean_wiring():
         bos = torch.zeros(1, 16, device=device, dtype=torch.bool)
         bos[:, 0] = True
         freqs = RotaryEmbedding(32, 32, base=500000).get_freqs_cis(0, 16, device)
-        seg = torch.zeros(1, 16, device=device, dtype=torch.int32)
+        seg = torch.zeros(1, 16, device=device, dtype=torch.int64)
 
         def run_hooks(mod, attrs):
             seen = {}
-            hooks = [getattr(mod, a).register_forward_pre_hook(lambda m, inp, k=a: seen.__setitem__(k, inp[0].detach().clone())) for a in attrs]
-            mod(xm, freqs_cis=freqs, bos_mask=bos, segment_idx=seg)
-            for h in hooks:
-                h.remove()
+
+            def save_gain(module, args, output):
+                seen["norm"] = output[0].detach().clone()
+                seen["gain"] = output[-1].repeat_interleave(xm.size(-1) // module.num_groups, dim=-1)
+
+            def capture(name):
+                def hook(module, args):
+                    seen[name] = args[0].detach().clone()
+                return hook
+
+            with ExitStack() as hooks:
+                hooks.enter_context(mod.timenorm.register_forward_hook(save_gain))
+                for name in attrs:
+                    hooks.enter_context(getattr(mod, name).register_forward_pre_hook(capture(name)))
+                mod(xm, freqs_cis=freqs, bos_mask=bos, segment_idx=seg)
+            assert (seen["gain"] != 1).any()
             return seen
 
         common = dict(
             layer_id=0, mdim=128, n_heads=2, n_kv_heads=1, head_dim=64, v_head_dim=64,
             rope_head_dim=32, chunk_size=16, attn_act_func="softmax", attn_gate_func="silu",
             awm_forget_gate=False, awm_orthogonal_update=False, timenorm_num_groups=4,
-            sca_backend="flash", timenorm_backend="lookback", timenorm_centered_rms=True,
+            sca_backend="swift", timenorm_backend="lookback", timenorm_centered_rms=True,
             timenorm_qkv_surprise_scale=math.log(2.0),
         )
         mega = MovingAverageGatedAttention(ndim=4, **common).to(device=device, dtype=torch.bfloat16)
         s_mega = run_hooks(mega, ("cema", "wq", "wk", "wv", "wr"))
+        assert torch.equal(s_mega["cema"].transpose(1, 2), s_mega["norm"])
         assert torch.equal(s_mega["wq"], s_mega["wk"])
-        assert not torch.allclose(s_mega["wq"], s_mega["wr"], atol=1e-3, rtol=0)
-        assert not torch.allclose(s_mega["wv"], s_mega["cema"].transpose(1, 2), atol=1e-3, rtol=0)
+        assert torch.equal(s_mega["wq"], s_mega["wr"] * s_mega["gain"])
+        assert torch.equal(s_mega["wv"], s_mega["cema"].transpose(1, 2) * s_mega["gain"])
 
         gca = GatedChunkAttention(**common).to(device=device, dtype=torch.bfloat16)
         s_gca = run_hooks(gca, ("wq", "wk", "wv", "wr"))
+        assert torch.equal(s_gca["wr"], s_gca["norm"])
         assert torch.equal(s_gca["wq"], s_gca["wk"]) and torch.equal(s_gca["wq"], s_gca["wv"])
-        assert not torch.allclose(s_gca["wq"], s_gca["wr"], atol=1e-3, rtol=0)
+        assert torch.equal(s_gca["wq"], s_gca["wr"] * s_gca["gain"])
 
         mova = MovingAverageGatedMoVAttention(ndim=4, num_values=4, num_activated_values=2, **common).to(device=device, dtype=torch.bfloat16)
         s_mova = run_hooks(mova, ("cema", "router", "wq", "wk", "wr"))
         assert torch.equal(s_mova["wq"], s_mova["wk"])
-        assert torch.equal(s_mova["router"], s_mova["cema"].transpose(1, 2))
-        assert not torch.allclose(s_mova["wq"], s_mova["wr"], atol=1e-3, rtol=0)
+        assert torch.equal(s_mova["router"], s_mova["norm"])
+        assert torch.equal(s_mova["cema"].transpose(1, 2), s_mova["norm"])
+        assert torch.equal(s_mova["wq"], s_mova["wr"] * s_mova["gain"])
     finally:
         if created_mp:
             destroy_model_parallel()
