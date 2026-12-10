@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+import inspect
 import math
 import pytest
 import torch
@@ -58,6 +59,13 @@ def _ref_fp64(x, bos_mask, prev_count, prev_mean, prev_e_ema, gamma, beta, G, pa
             g_out[:, t] = torch.where(valid, gt, torch.ones_like(gt))
 
     return y_out.view(B, L, D), m, (g_out.detach() if c_scale != 0.0 else None), x64, g64, b64, pm64
+
+
+def test_new_timenorm_options_are_keyword_only():
+    for cls in (ModelConf, GatedChunkAttention, MovingAverageGatedAttention, MovingAverageGatedMoVAttention):
+        params = inspect.signature(cls).parameters
+        for name in ("timenorm_centered_rms", "timenorm_qkv_surprise_scale"):
+            assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
 
 
 def test_config_and_module_validation():
