@@ -79,8 +79,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         timenorm_beta2: float = 0.9999,
         timenorm_backend: str = 'lookback',
         timenorm_eps: float = 1e-5,
-        timenorm_centered_rms: bool = False,
-        timenorm_qkv_surprise_scale: float = 0.0,
         rmsnorm_eps: float = 1e-6,
         stream_eps_scale: float = 1.0,
         apply_bias_term: bool = False,
@@ -93,6 +91,9 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
+        *,
+        timenorm_centered_rms: bool = False,
+        timenorm_qkv_surprise_scale: float = 0.0,
     ):
         super(MovingAverageGatedAttention, self).__init__()
         self.layer_id = layer_id
