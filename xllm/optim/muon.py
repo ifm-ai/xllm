@@ -31,7 +31,7 @@ from torch.optim.adamw import adamw
 
 from xllm.config import OptimConf
 
-from .muon_spec import Block, MuonSpec, box_index, name_pattern, split_muon_params
+from .muon_spec import HEAD_AXIS, Block, MuonSpec, box_index, name_pattern, split_muon_params
 
 logger = getLogger()
 
@@ -329,6 +329,8 @@ def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
     muon_params, specs, names, adamw_params = split_muon_params(model)
     if not muon_params or not hasattr(muon_params[0], "device_mesh"):
         raise ValueError("Muon requires a model wrapped with FSDP2 and at least one registered weight.")
+    if not cfg.muon.per_head:
+        specs = [spec.merge_axis(HEAD_AXIS) for spec in specs]  # override the registered per-head specs
     seen = set()
     for name, spec, p in zip(names, specs, muon_params):  # one line per kind of weight
         if name in seen:

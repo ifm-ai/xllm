@@ -134,6 +134,7 @@ class MuonConf(Config):
     momentum: float = 0.95
     nesterov: bool = False  # Nesterov momentum (Keller Jordan Muon, Moonlight)
     adjust_lr: str = "rms_norm"  # update scale: spectral_norm sqrt(fan_out / fan_in), rms_norm 0.2 sqrt(max(fan_out, fan_in)), or none (1)
+    per_head: bool = True  # orthogonalize attention weights per head; false merges heads into whole matrices (MoE experts stay per-expert)
     scale_shape: str = "block"  # shape whose fans give adjust_lr's scale: block (each Newton-Schulz block, e.g. one head) or whole (the whole weight)
     weight_decay: float = 0.1  # decoupled weight decay
 

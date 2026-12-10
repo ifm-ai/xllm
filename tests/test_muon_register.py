@@ -13,7 +13,7 @@ import torch
 from einops import rearrange
 from torch import nn
 
-from xllm.optim.muon_spec import muon_spec, register_muon
+from xllm.optim.muon_spec import HEAD_AXIS, muon_spec, register_muon
 
 
 def boxes(blocks):
@@ -130,3 +130,19 @@ def test_tensor_parallel_needs_tp_dim(tp2):
     assert m.muon_specs["weight"].tp_dim is None
     with pytest.raises(AssertionError, match="not a multiple"):  # layout is checked on the whole weight
         register_muon(Holder((6, 6)), "weight", "(h d) m", fan_out="d", fan_in="m", d=8, tp_dim=0)
+
+
+@pytest.mark.parametrize("spec, shape, expected_boxes, expected_fans", [
+    (muon_spec("(h d) m", fan_out="d", fan_in="m", d=4, tp_dim=0), (12, 6), [(0, 12, 0, 6)], (12, 6)),
+    (muon_spec("m (h d)", fan_out="d", fan_in="m", d=4, tp_dim=0), (6, 12), [(0, 6, 0, 12)], (12, 6)),
+    (muon_spec("o (h i)", fan_out="o", fan_in="i", i=4, tp_dim=1), (6, 12), [(0, 6, 0, 12)], (6, 12)),
+    (muon_spec("(n h d) m", fan_out="d", fan_in="m", h=2, d=4, tp_dim=1), (24, 6),
+     [(0, 8, 0, 6), (8, 16, 0, 6), (16, 24, 0, 6)], (8, 6)),
+    (muon_spec("(n s) d", fan_out="s", fan_in="d", s=5, tp_dim=0), (15, 6),
+     [(0, 5, 0, 6), (5, 10, 0, 6), (10, 15, 0, 6)], (5, 6)),
+])
+def test_merge_axis_heads(spec, shape, expected_boxes, expected_fans):
+    merged = spec.merge_axis(HEAD_AXIS)
+    assert boxes(merged.blocks(shape)) == expected_boxes
+    assert merged.fans(shape, per_block=True) == expected_fans and merged.tp_dim == spec.tp_dim
+    assert merged.merge_axis(HEAD_AXIS) == merged
