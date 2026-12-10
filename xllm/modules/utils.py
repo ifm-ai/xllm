@@ -1,8 +1,15 @@
-from typing import Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import torch
 from torch import Tensor
 import torch.nn.functional as F
+
+
+class PackedSegmentCache(NamedTuple):
+    bos_mask: Optional[Tensor] = None
+    segment_idx: Optional[Tensor] = None
+    segment_count: Optional[Tensor] = None
+    last_was_eos: Optional[Tensor] = None
 
 
 def get_bos_mask(tokens: Tensor, special_id: int, use_eos: bool) -> Tensor:
@@ -22,7 +29,9 @@ def get_bos_mask(tokens: Tensor, special_id: int, use_eos: bool) -> Tensor:
     return torch.eq(tokens, special_id)
 
 
-def get_bos_mask_from_eos(tokens: Tensor, eos_id: int) -> Tensor:
+def get_bos_mask_from_eos(
+    tokens: Tensor, eos_id: int, segment_cache: Optional[PackedSegmentCache] = None,
+) -> Tensor:
     """
     Get bos mask from EOS id
     Args:
@@ -32,6 +41,13 @@ def get_bos_mask_from_eos(tokens: Tensor, eos_id: int) -> Tensor:
     Return:
         out: BoolTensor for bos masks (shape [B, T])
     """
+    if segment_cache is not None:
+        segment_cache = PackedSegmentCache(*segment_cache)
+        if segment_cache.last_was_eos is not None:
+            return torch.cat((segment_cache.last_was_eos, tokens[:, :-1].eq(eos_id)), dim=1)
+        if segment_cache.bos_mask is not None:
+            raise ValueError("Packed cache is missing the last EOS flag. Prefill the prompt again.")
+
     eos_mask = torch.eq(tokens, eos_id)
     return F.pad(eos_mask[:, :-1], (1, 0), mode='constant', value=1)
 

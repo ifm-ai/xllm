@@ -5,6 +5,7 @@ import torch
 from torch import nn
 
 from xllm.config import ModelConf
+from xllm.modules.utils import PackedSegmentCache
 from xllm.distributed import FullyShardedDataParallel
 from xllm.distributed import (
     get_context_parallel_world_size,
@@ -173,7 +174,7 @@ def init_transformer_cache(model):
 def init_gekko_cache(model):
     cache_layers = [((None, None, 0), (None, None, None, None, None), (None, None, None), None, None) for _ in range(model.num_layers)]
     cache_norm = (None, None, None)
-    cache_segment = (None, None, None)
+    cache_segment = PackedSegmentCache()
     cache = (cache_layers, cache_norm, cache_segment)
     return cache
 
@@ -186,7 +187,7 @@ def init_hybrid_cache(model):
     gekko_layer = ((None, None, 0), (None, None, None, None, None), (None, None, None), None, None)
     cache_layers = [get_layer_cache(i) for i in range(model.num_layers)]
     cache_norm = (None, None, None)
-    cache_segment = (None, None, None)
+    cache_segment = PackedSegmentCache()
     cache = (cache_layers, cache_norm, cache_segment)
     return cache
 

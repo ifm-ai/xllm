@@ -17,7 +17,8 @@ from xllm.distributed import (
     get_context_parallel_rank,
 )
 from xllm.modules.utils import (
-    get_bos_mask,
+    PackedSegmentCache,
+    get_bos_mask_from_eos,
     get_segment_idx_from_bos_mask
 )
 from xllm.models.xllm import XLLModel
@@ -83,7 +84,7 @@ class Gekko(XLLModel):
                                          Tuple[Tensor, Tensor, Tensor],
                                          Tensor, Tensor]],
                               Tuple[Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor]]] = None,
+                              PackedSegmentCache]] = None,
     ):
 
         bsz, seq_len = tokens.shape
@@ -92,7 +93,7 @@ class Gekko(XLLModel):
             assert token_mask is None
 
         if multi_segments:
-            bos_mask = get_bos_mask(tokens, self.eos_id, use_eos=True)
+            bos_mask = get_bos_mask_from_eos(tokens, self.eos_id, cache[2] if cache is not None else None)
             segment_idx = get_segment_idx_from_bos_mask(bos_mask)
             prev_segment_count = None
         else:
@@ -130,7 +131,7 @@ class Gekko(XLLModel):
                 assert start % self.chunk_size == 0
 
             if bos_mask is not None:
-                prev_bos_mask, prev_segment_idx, prev_segment_count = cache_segment
+                prev_bos_mask, prev_segment_idx, prev_segment_count = cache_segment[:3]
                 if prev_bos_mask is not None:
                     bos_mask = torch.cat([prev_bos_mask, bos_mask], dim=1)
                     segment_idx = torch.cat([prev_segment_idx, segment_idx + prev_segment_idx[:, -1:]], dim=1)
@@ -183,7 +184,9 @@ class Gekko(XLLModel):
                     prev_segment_idx = prev_segment_idx[:, length - self.chunk_size:]
                     prev_bos_mask = prev_bos_mask[:, length - self.chunk_size:]
 
-                cache_segment = (prev_bos_mask, prev_segment_idx, prev_segment_count)
+                cache_segment = PackedSegmentCache(
+                    prev_bos_mask, prev_segment_idx, prev_segment_count, tokens[:, -1:].eq(self.eos_id)
+                )
             cache = (cache_layers, cache_output, cache_segment)
 
         return logits_or_loss, aux_loss_sum, cache
