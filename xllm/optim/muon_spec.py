@@ -12,6 +12,7 @@ from torch import nn
 
 Box = tuple[int, int, int, int]  # rows [r0, r1) x cols [c0, c1) of a weight
 Index = tuple[slice, slice]  # a box as an index into a tensor
+HEAD_AXIS = "h"  # the attention head axis in layouts
 
 
 @dataclass
@@ -159,8 +160,7 @@ def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", 
     layout: the axes of the weight's two dims, named as the forward rearranges them (parentheses
         flatten several axes into one dim, outer first). Default: an [out, in] weight, one matrix.
     fan_out / fan_in: the axes of the Newton-Schulz matrix rows / columns, innermost in their dim;
-        every other axis indexes separate Blocks. Name the attention head axis ``"h"`` (merged into
-        ``fan_out`` / ``fan_in`` when ``--optim.muon.per_head false``); do not use ``"h"`` for non-head axes.
+        every other axis indexes separate Blocks. Name the attention head axis ``"h"``.
     sizes: the sizes of the inner axes; each dim's outermost axis is inferred from the shape.
     tp_dim: the dim of the weight that tensor parallelism splits (0 or 1; None: not split). Required when
         the tensor-parallel size is above 1: the weight is then this rank's chunk along tp_dim, and the

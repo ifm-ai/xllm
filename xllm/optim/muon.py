@@ -31,7 +31,7 @@ from torch.optim.adamw import adamw
 
 from xllm.config import OptimConf
 
-from .muon_spec import Block, MuonSpec, box_index, name_pattern, split_muon_params
+from .muon_spec import HEAD_AXIS, Block, MuonSpec, box_index, name_pattern, split_muon_params
 
 logger = getLogger()
 
@@ -145,8 +145,6 @@ class Muon(Optimizer):
         self.w = [_local(p) for p in muon_params]  # shards: weights, momenta (state, from the first gradient), directions
         self.m: list[Tensor | None] = [None] * len(muon_params)
         self.u = [torch.empty_like(w, dtype=torch.bfloat16) for w in self.w]
-        if not cfg.muon.per_head:
-            specs = [spec.merge_axis("h") for spec in specs]
         self._plan([spec.global_shape(tuple(p.shape), self.tp) for spec, p in zip(specs, muon_params)], specs)
 
     def load_state_dict(self, state_dict: dict):
@@ -332,7 +330,7 @@ def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
     if not muon_params or not hasattr(muon_params[0], "device_mesh"):
         raise ValueError("Muon requires a model wrapped with FSDP2 and at least one registered weight.")
     if not cfg.muon.per_head:
-        specs = [spec.merge_axis("h") for spec in specs]
+        specs = [spec.merge_axis(HEAD_AXIS) for spec in specs]  # override the registered per-head specs
     seen = set()
     for name, spec, p in zip(names, specs, muon_params):  # one line per kind of weight
         if name in seen:
