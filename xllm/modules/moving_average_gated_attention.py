@@ -138,13 +138,13 @@ class MovingAverageGatedAttention(nn.Module):
         self.cema = MultiHeadComplexEMA(
             mdim, ndim, cema_backend, cema_residual
         )
-        self.cema_norm = GroupRMSNorm(
-            mdim,
-            num_groups=self.num_kv_heads,
-            elementwise_affine=False,
-            eps=rmsnorm_eps,
-            memory_efficient=True,
-        )
+        # self.cema_norm = GroupRMSNorm(
+        #     mdim,
+        #     num_groups=self.num_kv_heads,
+        #     elementwise_affine=False,
+        #     eps=rmsnorm_eps,
+        #     memory_efficient=True,
+        # )
 
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
         # query project
@@ -437,7 +437,8 @@ class MovingAverageGatedAttention(nn.Module):
             v = F.silu(v)
 
         # B x L x D
-        mx = self.cema_norm(cema)
+        # mx = self.cema_norm(cema)
+        mx = cema
         mx = memory_efficient_dropout(mx, self.hidden_dropout, self.training)
 
         # awm gate
