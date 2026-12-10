@@ -15,7 +15,7 @@ from xllm.modules.fused_ops import (
     multi_group_matmul_fwd,
     multi_group_matmul_bwd,
 )
-from xllm.modules.moe.router import calc_probs
+from xllm.modules.moe.router import calc_probs, update_router_bias
 from .utils import (
     layer_or_rmsnorm_bwd,
     rmsnorm_fwd,
@@ -412,9 +412,7 @@ def mova_bwd(
     if router_bias is not None:
         if handle_bias is not None:
             handle_bias.wait()
-        average_tokens = tokens_per_expert.sum() / n_values
-        bias_update = torch.sign(average_tokens - tokens_per_expert)
-        router_bias.add_(bias_update, alpha=router_bias_update_rate)
+        update_router_bias(router_bias, tokens_per_expert, router_bias_update_rate)
 
     if handle_smx is not None:
         handle_smx.wait()

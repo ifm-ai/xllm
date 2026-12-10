@@ -1,9 +1,11 @@
+from typing import Optional
+
 from xllm.config import TrainerConf
 from xllm.data.dataloader import MultiSourceDataLoader
 from xllm.data.dataset_streamer.tokenizer.tokenizer import Tokenizer
 
 
-def build_data_loader(tokenizer: Tokenizer, cfg: TrainerConf) -> MultiSourceDataLoader:
+def build_data_loader(tokenizer: Tokenizer, cfg: TrainerConf, batch_size: Optional[int] = None) -> MultiSourceDataLoader:
     """
     Build a MultiSourceDataLoader from TrainerConf.
 
@@ -11,7 +13,7 @@ def build_data_loader(tokenizer: Tokenizer, cfg: TrainerConf) -> MultiSourceData
     ----------------------
     cfg.data                : weighted source string; each source is path:weight:json_key:source_format
     cfg.seq_len             : sequence length
-    cfg.batch_size          : batch size per data-parallel rank, resolved by train.py
+    cfg.batch_size          : batch size per data-parallel rank, resolved by train.py; `batch_size` overrides it
     cfg.data_parallel_rank  : current rank index
     cfg.data_parallel_size  : total number of data-parallel ranks
     cfg.dataloader.buffer_size   : refill token-budget multiplier; target tokens ~= buffer_size * seq_len
@@ -33,7 +35,7 @@ def build_data_loader(tokenizer: Tokenizer, cfg: TrainerConf) -> MultiSourceData
         tokenizer=tokenizer,
         data_mix_str=cfg.data,
         seq_len=cfg.seq_len,
-        batch_size=cfg.batch_size,
+        batch_size=cfg.batch_size if batch_size is None else batch_size,
         num_buffered_seq=num_buffered_seq,
         world_rank=cfg.data_parallel_rank,
         world_size=cfg.data_parallel_size,

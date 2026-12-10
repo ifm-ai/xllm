@@ -1,4 +1,5 @@
-from typing import Callable, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
+from contextlib import contextmanager
 from functools import partial
 import math
 
@@ -23,6 +24,48 @@ def all_reduce(x: torch.Tensor, world_size: int, group: torch.distributed.Proces
     # All-reduce.
     handle = torch.distributed.all_reduce(x, group=group, async_op=async_op)
     return x, handle
+
+
+# Pending router bias updates of one optimizer step, keyed by the storage of the bias: (bias, tokens per expert, update rate).
+_ACCUMULATED_BIAS_UPDATES: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor, float]]] = None
+
+
+def _apply_router_bias_update(router_bias: torch.Tensor, tokens_per_expert: torch.Tensor, update_rate: float):
+    average_tokens = tokens_per_expert.sum() / tokens_per_expert.numel()
+    bias_update = torch.sign(average_tokens - tokens_per_expert)
+    router_bias.add_(bias_update, alpha=update_rate)
+
+
+def update_router_bias(router_bias: torch.Tensor, tokens_per_expert: torch.Tensor, update_rate: float):
+    """Update the router bias from the tokens per expert of one backward, reduced over the data-parallel ranks.
+
+    Inside `accumulate_router_bias_updates`, the counts are summed and the bias is updated on exit.
+    """
+    if _ACCUMULATED_BIAS_UPDATES is None:
+        _apply_router_bias_update(router_bias, tokens_per_expert, update_rate)
+        return
+    # the bias a backward unpacks from its autograd context need not be the same python object every time
+    key = router_bias.data_ptr()
+    pending = _ACCUMULATED_BIAS_UPDATES.get(key)
+    if pending is None:
+        _ACCUMULATED_BIAS_UPDATES[key] = (router_bias, tokens_per_expert.clone(), update_rate)
+    else:
+        pending[1].add_(tokens_per_expert)
+
+
+@contextmanager
+def accumulate_router_bias_updates():
+    """Keep every router bias fixed inside the context; on exit update each once, from its tokens per expert
+    summed over the backward passes inside."""
+    global _ACCUMULATED_BIAS_UPDATES
+    assert _ACCUMULATED_BIAS_UPDATES is None, "accumulate_router_bias_updates does not nest."
+    _ACCUMULATED_BIAS_UPDATES = {}
+    try:
+        yield
+        for router_bias, tokens_per_expert, update_rate in _ACCUMULATED_BIAS_UPDATES.values():
+            _apply_router_bias_update(router_bias, tokens_per_expert, update_rate)
+    finally:
+        _ACCUMULATED_BIAS_UPDATES = None
 
 
 def calc_probs(scores: torch.Tensor, score_func: str):
@@ -206,9 +249,7 @@ class TopKRouting(torch.autograd.Function):
         if router_bias is not None:
             if handle_bias is not None:
                 handle_bias.wait()
-            average_tokens = tokens_per_expert.sum() / n_experts
-            bias_update = torch.sign(average_tokens - tokens_per_expert)
-            router_bias.add_(bias_update, alpha=bias_update_rate)
+            update_router_bias(router_bias, tokens_per_expert, bias_update_rate)
 
         return x_grad, w_grad, None, None, None, None, None, None, None
 

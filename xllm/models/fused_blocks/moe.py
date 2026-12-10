@@ -12,7 +12,7 @@ from xllm.modules.fused_ops import (
     memory_efficient_dropout_fwd,
     memory_efficient_dropout_bwd,
 )
-from xllm.modules.moe.router import calc_probs
+from xllm.modules.moe.router import calc_probs, update_router_bias
 from .utils import (
     fused_permute_y_fwd,
     fused_permute_y_bwd_y_grad,
@@ -403,9 +403,7 @@ def moe_bwd(
     if router_bias is not None:
         if handle_bias is not None:
             handle_bias.wait()
-        average_tokens = tokens_per_expert.sum() / n_experts
-        bias_update = torch.sign(average_tokens - tokens_per_expert)
-        router_bias.add_(bias_update, alpha=router_bias_update_rate)
+        update_router_bias(router_bias, tokens_per_expert, router_bias_update_rate)
 
     if handle_xf is not None:
         handle_xf.wait()
