@@ -527,6 +527,11 @@ class TrainerConf(Config):
         # MoE
         if self.model.num_experts > 0:
             assert self.model.num_experts % self.model_parallel_size == 0, f"{self.model.num_experts}/{self.model_parallel_size}"
+            # Shared-expert hidden activation is replicated across TP ranks, but train.py seeds CUDA RNG per global rank,
+            # so each TP rank draws a different dropout mask before fc2's backward all-reduce (silently wrong gradients).
+            assert not (
+                self.model.num_shared_experts > 0 and self.model.hidden_dropout > 0 and self.model_parallel_size > 1
+            ), "hidden_dropout > 0 with shared experts is not supported when model_parallel_size > 1"
         if self.moe_router_load_balancing_type is not None:
             assert self.moe_router_load_balancing_type in ['dot', 'entropy']
             assert self.moe_aux_loss_coeff >= 0.0
