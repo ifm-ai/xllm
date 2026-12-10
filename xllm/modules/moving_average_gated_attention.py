@@ -26,6 +26,7 @@ from .model_parallel import (
     gather_copy_model_parallel_region,
 )
 from .context_parallel import (
+    finite_zero_anchor,
     should_send_to_next,
     should_recv_from_prev,
     send_to_next_context_parallel_region,
@@ -503,7 +504,7 @@ class MovingAverageGatedAttention(nn.Module):
                 prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
             )
             prev_tensor = send_to_next_context_parallel_region(prev_tensor)
-            attn = attn + prev_tensor.to(attn).mean() * 0
+            attn = attn + finite_zero_anchor(prev_tensor, attn)
 
         # B x L x D/TP
         h = self.wo(attn) + cema

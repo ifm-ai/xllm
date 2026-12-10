@@ -15,6 +15,7 @@ from xllm.modules.model_parallel import (
     gather_copy_model_parallel_region,
 )
 from xllm.modules.context_parallel import (
+    finite_zero_anchor,
     should_send_to_next,
     should_recv_from_prev,
     send_to_next_context_parallel_region,
@@ -350,7 +351,7 @@ class MultiheadAttention(nn.Module):
             elif should_send_to_next():
                 prev_tensor = self._pack_prev_tensors(conv_state_q, conv_state_k, conv_state_v)
                 prev_tensor = send_to_next_context_parallel_region(prev_tensor)
-                xv = xv + prev_tensor.to(xv).mean() * 0
+                xv = xv + finite_zero_anchor(prev_tensor, xv)
 
         if self.qknorm:
             xq = self.query_norm(xq)
