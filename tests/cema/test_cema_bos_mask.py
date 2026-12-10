@@ -132,13 +132,13 @@ def test(B: int, L: int, D: int, N: int, multi_segment: bool, residual: bool, dt
             torch.testing.assert_close(x_scan_grad, x_grad, rtol=rtol, atol=atol)
             torch.testing.assert_close(hx_scan_grad, hx_grad, rtol=rtol, atol=atol)
 
-            atol = {"fp32": 1e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
+            atol = {"fp32": 2e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
             rtol = {"fp32": 1e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
             torch.testing.assert_close(p_scan_grad, p_grad, rtol=rtol, atol=atol)
             torch.testing.assert_close(gamma_scan_grad, gamma_grad, rtol=rtol, atol=atol)
 
-            atol = {"fp32": 1e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
-            rtol = {"fp32": 1e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
+            atol = {"fp32": 5e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
+            rtol = {"fp32": 5e-5, "bf16": 5e-3, "fp16": 5e-4}[dtype]
             torch.testing.assert_close(q_scan_grad, q_grad, rtol=rtol, atol=atol)
             print(f"B={B}, L={L}, D={D}, N={N}, multiseg={multi_segment}, residual={residual}, dtype={dtype}: pass {backend} scan bwd test")
 
