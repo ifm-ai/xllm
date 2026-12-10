@@ -13,7 +13,7 @@ from torch import nn
 from tests.optim_conf import optim_conf
 from xllm.config import OptimConf
 import xllm.optim.muon as muon
-from xllm.optim.muon_spec import muon_spec
+from xllm.optim.muon_spec import muon_spec, register_muon
 from xllm.optim import build_optimizer, build_lr_scheduler, restore_optimizer_config
 
 
@@ -201,8 +201,6 @@ def test_dcp_checkpoint_roundtrip(cpu_transport, tmp_path):
 
 
 def test_build_muon_per_head_override(cpu_transport):
-    from xllm.optim.muon_spec import register_muon
-
     class OneRankMesh(LocalMesh):
         ndim = 1
 
