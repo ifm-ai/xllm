@@ -102,6 +102,7 @@ class AdamWConf(Config):
     # replaces them. All unset: one AdamW group, as before. The Muon matrices are optim.muon's, not a role.
     # Scaling rules (muP, Complete(d)P) are the launcher's: it sets these, model.embed_multiplier and the init stds.
     embed: AdamWRoleConf = field(default_factory=AdamWRoleConf)
+    router: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # the MoE / MoVA routers' weights
     affine_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # norm gains (scales) in the blocks
     bias_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # additive biases in the blocks (norms, projections, convs)
     hidden_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # other vectors in the blocks: conv kernels, EMA, forget gates

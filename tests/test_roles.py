@@ -20,12 +20,13 @@ from tests.test_muon_missing_grad import LocalMesh, cpu_transport  # noqa: F401 
 
 MODEL = dict(model_dim=64, num_layers=2, num_heads=4, ffn_hidden_dim=128, vocab_size=32, init_mode="gaussian",
              swiglu=True)
-# a recipe at one size: embedding, readout and block vectors without decay, the final norm at the plain values.
-# The Muon matrices are optim.muon's, not a role.
+# a recipe at one size: embedding, readout, router, norm scales and biases without decay; the other block vectors
+# decay, and the final norm is at the plain values. The Muon matrices are optim.muon's, not a role.
 PLAIN = AdamWConf(lr=2e-3, epsilon=1e-8, weight_decay=0.1)
 CFG = OptimConf(optimizer="muon", muon=MuonConf(lr=8e-3, weight_decay=0.05),
                 adamw=AdamWConf(lr=2e-3, epsilon=1e-8, weight_decay=0.1,
                                 embed=AdamWRoleConf(lr=6.4e-2, weight_decay=0.0),
+                                router=AdamWRoleConf(lr=1e-3, epsilon=4e-9, weight_decay=0.0),
                                 affine_vector=AdamWRoleConf(lr=1.6e-2, epsilon=2.5e-9, weight_decay=0.0),
                                 bias_vector=AdamWRoleConf(lr=8e-3, weight_decay=0.0),
                                 hidden_vector=AdamWRoleConf(lr=4e-3, epsilon=5e-9),
@@ -34,6 +35,7 @@ CFG_PLAIN = OptimConf(optimizer="muon", muon=MuonConf(lr=8e-3, weight_decay=0.05
 WANT = {  # group: (lr, eps, weight_decay)
     "muon": (8e-3, 1e-8, 0.05),  # optim.muon's lr and weight decay; Newton-Schulz eps is adamw.epsilon
     "embed": (6.4e-2, 1e-8, 0.0),
+    "router": (1e-3, 4e-9, 0.0),  # MoE / MoVA only
     "affine_vector": (1.6e-2, 2.5e-9, 0.0),
     "bias_vector": (8e-3, 1e-8, 0.0),
     "hidden_vector": (4e-3, 5e-9, 0.1),  # weight decay unset: optim.adamw's
@@ -50,17 +52,27 @@ def build(arch):
     return _build(arch)
 
 
+MOE = dict(num_experts=4, num_activated_experts=2, num_shared_experts=1, expert_inter_dim=32, num_dense_layers=1)
+MOVA = MOE | dict(num_values=4, num_activated_values=2)
+# dense, Gekko and the hybrid, and MoE / MoVA on Transformer and Gekko blocks
+ARCHS = ["transformer", "gekko", "hybrid", "moe", "mova", "gekko_moe", "gekko_mova"]
+
+
 def _build(arch):
-    if arch == "gekko":
+    base, _, sparse = arch.rpartition("_") if arch.startswith("gekko_") else ("transformer", "", arch)
+    if arch in ("transformer", "gekko", "hybrid"):
+        base, sparse = arch, ""
+    extra = {"moe": MOE, "mova": MOVA}.get(sparse, {})
+    if base == "gekko":
         from xllm.models.gekko import Gekko as cls
-        cfg = ModelConf(**(MODEL | dict(arch="gekko", init_mode="he")))
-    elif arch == "hybrid":
+        cfg = ModelConf(**(MODEL | extra | dict(arch="gekko", init_mode="he")))
+    elif base == "hybrid":
         from xllm.models.hybrid import HybridGekko as cls
         cfg = ModelConf(**(MODEL | dict(arch="hybrid", init_mode="he", full_attn_layer_list="1",
                                         apply_conv_in_causal_attn=True, apply_attn_gate=True, qknorm=True)))
     else:
         from xllm.models.transformer import Transformer as cls
-        cfg = ModelConf(**MODEL)
+        cfg = ModelConf(**(MODEL | extra))
     return cls(cfg, SimpleNamespace(bos_id=1, eos_id=2, pad_id=0))
 
 
@@ -83,6 +95,7 @@ def groups(opt):
 def assert_values(opt, lr_key="lr"):
     g = groups(opt)
     assert {"muon", "embed", "affine_vector", "final_norm", "readout"} <= set(g) <= set(WANT), set(g)
+    assert "adamw" not in g, "an AdamW parameter without a role"
     for name, (lr, eps, wd) in WANT.items():
         if name not in g:  # e.g. no hidden_vector in a Transformer
             continue
@@ -91,7 +104,7 @@ def assert_values(opt, lr_key="lr"):
         assert g[name]["weight_decay"] == wd, (name, g[name]["weight_decay"])
 
 
-@pytest.mark.parametrize("arch", ["transformer", "gekko", "hybrid"])
+@pytest.mark.parametrize("arch", ARCHS)
 def test_only_muon_matrices_have_no_role(arch):
     """Every parameter AdamW steps carries a role; Muon's matrices carry none, and take optim.muon's values."""
     from xllm.optim.muon_spec import split_muon_params
@@ -122,7 +135,7 @@ def test_a_muon_weight_with_a_role_is_rejected(cpu_transport):
         muon.build_muon(model, CFG)
 
 
-@pytest.mark.parametrize("arch", ["transformer", "gekko", "hybrid"])
+@pytest.mark.parametrize("arch", ARCHS)
 def test_optimizer_groups(cpu_transport, arch):
     """Muon steps at optim.muon's values, AdamW one group per role; unset values are the configured ones, and a
     resume applies them again whatever the checkpoint held."""

@@ -15,6 +15,7 @@ from xllm.distributed import (
     get_hybrid_shard_data_parallel_world_size
 )
 from xllm.distributed.utils import divide_and_check_no_remainder
+from xllm.optim.roles import register_role
 
 
 def all_reduce(x: torch.Tensor, world_size: int, group: torch.distributed.ProcessGroup, async_op: bool = False):
@@ -271,6 +272,8 @@ class TopKRouter(torch.nn.Module):
         # clear master weight
         del master_weight
         del weight_list
+        # roles (xllm/optim/roles.py): the bias is a buffer, set by the load-balancing update, not the optimizer
+        register_role(self, "weight", "router")
 
     def forward(
         self, x: torch.Tensor, load_balancing_type: Optional[str] = None

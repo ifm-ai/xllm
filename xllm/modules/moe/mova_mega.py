@@ -308,7 +308,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             register_muon(self.forget_gate, layout="m (h d)", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wo, tp_dim=1)
 
-        # TODO: register role
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
         register_role(self.timenorm, "weight", "affine_vector")
         register_role(self.timenorm, "bias", "bias_vector")
