@@ -190,6 +190,37 @@ def _layer_matrix_counts(layer: Any, paths: _MatrixParameterPaths) -> Tuple[int,
     return matrix_counts(layer, len(_MATRIX_PARAMETER_PATHS))
 
 
+def _norm_gain_path(module_name: str) -> str:
+    """The metric path of one norm module: layers.7.attention.norm -> layer_007/attention/norm."""
+    parts = module_name.split(".")
+    if parts[0] == "layers":
+        return "/".join((f"layer_{int(parts[1]):03d}", *parts[2:]))
+    return "/".join(parts[1:] if parts[0] == "output" else parts)
+
+
+def norm_gain_modules(model: Any) -> Dict[str, Any]:
+    """Metric path -> module for every norm in the model that has a gain.
+
+    Resolved once, when the collector is built, so a model with nothing to log fails at launch.
+    """
+    # Imported here: xllm.modules imports this module, so a module-level import would be circular.
+    from xllm.modules.layer_norm import GroupLayerNorm
+    from xllm.modules.rms_norm import GroupRMSNorm
+    from xllm.modules.timestep_decay_norm import TimestepDecayNorm
+
+    norms: Dict[str, Any] = {}
+    for name, module in model.named_modules():
+        # Every norm class stores its gain as an offset from 1 and applies weight + 1.0.
+        if isinstance(module, (GroupRMSNorm, GroupLayerNorm, TimestepDecayNorm)) and module.weight is not None:
+            path = _norm_gain_path(name)
+            if path in norms:
+                raise ValueError(f"Two norms would log their gain as {path}")
+            norms[path] = module
+    if not norms:
+        raise ValueError("health.norm_gains is on but the model has no norm with a gain")
+    return norms
+
+
 def active_collector() -> Optional["HealthMetricCollector"]:
     return _ACTIVE_COLLECTOR
 
@@ -273,6 +304,7 @@ class HealthMetricCollector:
         enable_gradient_norms: bool = False,
         enable_logits_stats: bool = False,
         enable_gekko_stats: bool = False,
+        norm_gains: Optional[Dict[str, Any]] = None,
         router_stats_layers: Optional[Dict[str, list[int]]] = None,
     ):
         self.enabled = enabled
@@ -283,6 +315,7 @@ class HealthMetricCollector:
         self.enable_gradient_norms = enable_gradient_norms
         self.enable_logits_stats = enable_logits_stats
         self.enable_gekko_stats = enable_gekko_stats
+        self.norm_gains = norm_gains or {}  # from norm_gain_modules(model); empty when the family is off
         self.router_stats_layers = {
             family: sorted(layers) for family, layers in (router_stats_layers or {}).items()
         }
@@ -303,6 +336,7 @@ class HealthMetricCollector:
             torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
         ]] = None
         self.router_stats_records: Dict[str, Dict[int, _RouterRecord]] = {}
+        self.norm_gain_records: Dict[str, _LocalStats] = {}
 
     def begin_step(self, step: int) -> None:
         global _ACTIVE_COLLECTOR
@@ -314,6 +348,7 @@ class HealthMetricCollector:
         self.expected_matrix_norm_records = None
         self.logits_stats_record = None
         self.router_stats_records = {}
+        self.norm_gain_records = {}
         self.recording = self.enabled and step % self.freq == 0
         _ACTIVE_COLLECTOR = self if self.recording else None
 
@@ -756,6 +791,22 @@ class HealthMetricCollector:
             )
         self._check_matrix_norm_records(num_matrices)
 
+    @torch.no_grad()
+    def record_norm_gains(self) -> None:
+        """Record every norm gain: one value per channel, so summarise each as RMS and extrema."""
+        if not self.recording or not self.norm_gains:
+            return
+        if self.norm_gain_records:
+            raise RuntimeError("Duplicate norm gain records")
+        for path, module in self.norm_gains.items():
+            weight = module.weight
+            # Each rank holds a shard; its sum of squares and count inflate together under
+            # replication, so their ratio, and the extrema, survive the packed reductions exactly.
+            gains = (weight.to_local() if isinstance(weight, DTensor) else weight).detach().float() + 1.0
+            empty = gains.new_tensor(float("inf"))  # a rank with no elements of this gain
+            minimum, maximum = torch.aminmax(gains) if gains.numel() else (empty, -empty)
+            self.norm_gain_records[path] = (gains.square().sum(), minimum, maximum, gains.numel())
+
     def _clear_records(self) -> None:
         self.decoder_layer_activation_records = {}
         self.query_key_stats_records = {}
@@ -764,6 +815,7 @@ class HealthMetricCollector:
         self.expected_matrix_norm_records = None
         self.logits_stats_record = None
         self.router_stats_records = {}
+        self.norm_gain_records = {}
 
     @staticmethod
     def _packed_norm_summaries(
@@ -819,6 +871,8 @@ class HealthMetricCollector:
                 )
         if self.enable_logits_stats and self.logits_stats_record is None:
             problems.append(f"Missing logit statistics at step {step}")
+        if self.norm_gains and not self.norm_gain_records:
+            problems.append(f"Missing norm gain records at step {step}")
         if (self.enable_weight_norms or self.enable_gradient_norms) and (
             self.expected_matrix_norm_records is None
             or self._num_matrix_norm_records() != self.expected_matrix_norm_records
@@ -898,6 +952,8 @@ class HealthMetricCollector:
                         ("mean", "min", "max"), stats,
                     ))
 
+        norm_gains = [(f"norm_gains/{path}", stats) for path, stats in self.norm_gain_records.items()]
+        entries.extend((prefix, ("rms", "min", "max"), stats) for prefix, stats in norm_gains)
         sums = torch.stack([stats[0] for _, _, stats in entries]).double()
         counts = torch.tensor(
             [stats[3] for _, _, stats in entries],
@@ -984,6 +1040,9 @@ class HealthMetricCollector:
                 if ratio_count == 0:
                     for stat in ("mean", "min", "max"):
                         metrics[f"{prefix}/awk_update_ratio/{stat}"] = float("nan")
+
+        for prefix, _ in norm_gains:  # the entry packed squares, so its mean is still to be rooted
+            metrics[f"{prefix}/rms"] = math.sqrt(max(metrics[f"{prefix}/rms"], 0.0))
 
         if logits_index is not None:
             logit_sum, logit_count, logit_minimum, logit_maximum = torch.stack((
