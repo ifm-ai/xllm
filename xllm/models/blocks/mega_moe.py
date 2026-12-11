@@ -7,6 +7,7 @@ from xllm.modules import (
     NormalizedMoE,
 )
 from xllm.config import ModelConf
+from xllm.metrics import health
 from xllm.models.blocks.mega_ffn import (
     mega_num_params,
     mega_non_matmul_flops_per_token
@@ -119,6 +120,7 @@ class GekkoMoEBlock(nn.Module):
         y, cache = self.mega(
             x, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
         )
+        health.record_activation(self.layer_id, y, "post_attention")
         # MoE
         out, aux_loss = self.moe(y, moe_router_load_balancing_type)
         return out, aux_loss, cache
