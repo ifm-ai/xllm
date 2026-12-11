@@ -246,10 +246,10 @@ def test_gain_applied_to_qkv_only():
         )
         mega = MovingAverageGatedAttention(ndim=4, **common).to(device=device, dtype=torch.bfloat16)
         s_mega = run_hooks(mega, ("cema", "wq", "wk", "wv", "wr"))
-        assert torch.equal(s_mega["cema"].transpose(1, 2), s_mega["norm"])
+        assert torch.equal(s_mega["cema"], s_mega["norm"])
         assert torch.equal(s_mega["wq"], s_mega["wk"])
         assert torch.equal(s_mega["wq"], s_mega["wr"] * s_mega["gain"])
-        assert torch.equal(s_mega["wv"], s_mega["cema"].transpose(1, 2) * s_mega["gain"])
+        assert torch.equal(s_mega["wv"], s_mega["cema"] * s_mega["gain"])
 
         gca = GatedChunkAttention(**common).to(device=device, dtype=torch.bfloat16)
         s_gca = run_hooks(gca, ("wq", "wk", "wv", "wr"))
@@ -261,7 +261,7 @@ def test_gain_applied_to_qkv_only():
         s_mova = run_hooks(mova, ("cema", "router", "wq", "wk", "wr"))
         assert torch.equal(s_mova["wq"], s_mova["wk"])
         assert torch.equal(s_mova["router"], s_mova["norm"])
-        assert torch.equal(s_mova["cema"].transpose(1, 2), s_mova["norm"])
+        assert torch.equal(s_mova["cema"], s_mova["norm"])
         assert torch.equal(s_mova["wq"], s_mova["wr"] * s_mova["gain"])
     finally:
         if created_mp:
