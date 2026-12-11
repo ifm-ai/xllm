@@ -1,9 +1,16 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
+import torch.distributed as dist
+from torch import nn
 
+import xllm.models.blocks as blocks
 from tests.health.helpers import (
     TOKENS, logged_metrics, make_layers_identity, set_embeddings, stats, tiny_transformer,
 )
+from xllm.config import ModelConf
+from xllm.metrics.health import HealthMetricCollector
 from xllm.modules.moe.moe import moe_layer_ids
 
 MOE = dict(num_experts=4, num_activated_experts=2, expert_inter_dim=8, num_dense_layers=1)
@@ -137,3 +144,63 @@ def test_moe_and_mova_layers_log_both_points(overrides):
     ]
     # The routed sublayer of layers 1 and 2 moved the residual stream; layer 0 is dense.
     assert all(_activations(metrics, i) != _activations(metrics, i, "post_attention") for i in range(3))
+
+
+# Every decoder block in xllm.models.blocks: the arch it is built for, its mixer, whose output is the
+# post_attention stream, and the channel sublayer after it, each with how many values its forward
+# returns. A block missing here fails the first test below, so a new block cannot skip the hook.
+BLOCKS = {
+    "TransformerBlock": ("transformer", "attention", 2, "nffn", 1),
+    "TransformerMoEBlock": ("transformer", "attention", 2, "moe", 2),
+    "TransformerMoVABlock": ("transformer", "mova", 3, "moe", 2),
+    "GCABlock": ("gekko", "gca", 2, "nffn", 1),
+    "GekkoBlock": ("gekko", "mega", 2, "nffn", 1),
+    "GekkoMoEBlock": ("gekko", "mega", 2, "moe", 2),
+    "GekkoMoVABlock": ("gekko", "mega", 3, "moe", 2),
+}
+BLOCK_CONF = dict(
+    num_layers=1, model_dim=16, num_heads=2, num_kv_heads=1, head_dim=8, cema_ndim=2, ffn_hidden_dim=32,
+    apply_rmsnorm=True, swiglu=True, vocab_size=11, chunk_size=4, timenorm_num_groups=2,
+    num_experts=4, num_activated_experts=2, expert_inter_dim=8, num_values=4, num_activated_values=2,
+    moe_expert_backend="sequential", moe_permutation_backend="torch", mova_backend="sequential",
+)
+
+
+def _returns(value, count):
+    return value if count == 1 else (value,) + (None,) * (count - 1)
+
+
+def test_every_decoder_block_is_listed():
+    decoder_blocks = {
+        name for name, cls in vars(blocks).items()
+        if isinstance(cls, type) and issubclass(cls, nn.Module) and not name.endswith("OutputLayer")
+    }
+    assert decoder_blocks == set(BLOCKS)
+
+
+@pytest.mark.parametrize("name", sorted(BLOCKS))
+def test_every_decoder_block_records_what_its_mixer_returned(name, monkeypatch):
+    """The unfused forward records the mixer's output as post_attention, before the channel runs.
+
+    The sublayers are stubbed, so this runs on CPU for the Mega blocks too, whose kernels need CUDA.
+    """
+    arch, mixer, mixer_returns, channel, channel_returns = BLOCKS[name]
+    if not torch.cuda.is_available():  # Mega's init moves a permutation to CUDA and broadcasts it
+        monkeypatch.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
+    if not dist.is_initialized():
+        monkeypatch.setattr(dist, "broadcast", lambda *args, **kwargs: None)
+    block = getattr(blocks, name)(ModelConf(arch=arch, **BLOCK_CONF), layer_id=0).eval()
+    mixed = torch.full((1, 4, 16), 2.0)
+    monkeypatch.setattr(getattr(block, mixer), "forward", lambda *a, **k: _returns(mixed, mixer_returns))
+    monkeypatch.setattr(getattr(block, channel), "forward", lambda y, *a, **k: _returns(y * 3.0, channel_returns))
+    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1)
+    collector.begin_step(1)
+
+    out = block(torch.zeros(1, 4, 16), None)[0]
+    collector.record_activation(0, out)  # the model's layer loop records the block output
+    collector.end_forward()
+    logged = {}
+    collector.flush(SimpleNamespace(log=lambda metrics, step: logged.update(metrics)), 1)
+
+    assert stats(logged, "activation_stats/layer_000/post_attention") == [2.0, 2.0, 2.0]
+    assert stats(logged, "activation_stats/layer_000/post_ffn") == [6.0, 6.0, 6.0]
