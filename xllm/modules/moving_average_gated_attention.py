@@ -3,6 +3,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from einops import rearrange
 
 from .rms_norm import GroupRMSNorm
 from .timestep_decay_norm import TimestepDecayNorm
@@ -68,10 +69,6 @@ class MovingAverageGatedAttention(nn.Module):
         hidden_dropout: float = 0.0,
         cema_backend: str = 'cub',
         cema_residual: bool = True,
-        apply_causal_conv: bool = False,
-        causal_conv_width: int = 4,
-        causal_conv_backend: str = 'triton',
-        causal_conv_weight_normalization: bool = True,
         sca_backend: str = 'xattn',
         timenorm_num_groups: Optional[int] = None,
         timenorm_beta1: float = 0.999,
@@ -99,11 +96,11 @@ class MovingAverageGatedAttention(nn.Module):
         self.rope_head_dim = self.head_dim if rope_head_dim is None else rope_head_dim
         self.attn_act_func = attn_act_func
         self.apply_bias_term = apply_bias_term
-        self.causal_conv = apply_causal_conv
 
         assert self.num_heads % self.num_kv_heads == 0
         assert 0 <= self.rope_head_dim <= self.head_dim
 
+        qdim = self.head_dim * self.num_heads
         kdim = self.head_dim * self.num_kv_heads
         vdim = self.v_head_dim * self.num_kv_heads
         hdim = self.v_head_dim * self.num_heads
@@ -121,7 +118,6 @@ class MovingAverageGatedAttention(nn.Module):
         self.timenorm_backend = timenorm_backend
         self.cema_backend = cema_backend
         self.cema_residual = cema_residual
-        self.causal_conv_backend = causal_conv_backend
         self.sca_backend = sca_backend
         self.attn_gate_fn = attn_gate_func
         self.awm_forget_gate = awm_forget_gate
@@ -136,29 +132,18 @@ class MovingAverageGatedAttention(nn.Module):
             memory_efficient=memory_efficient_norm
         )
 
-        self.cema = MultiHeadComplexEMA(
-            mdim, ndim, cema_backend, cema_residual
-        )
-        # self.cema_norm = GroupRMSNorm(
-        #     mdim,
-        #     num_groups=self.num_kv_heads,
-        #     elementwise_affine=False,
-        #     eps=rmsnorm_eps,
-        #     memory_efficient=True,
-        # )
-
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
-        # query project
+        # query
         self.wq = ColumnParallelLinear(
             mdim,
-            self.num_heads * self.head_dim,
+            qdim,
             bias=False,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
             init_method=init_fn
         )
-        # key & value projections
+        # key & value
         self.wk = ColumnParallelLinear(
             mdim,
             kdim,
@@ -176,15 +161,10 @@ class MovingAverageGatedAttention(nn.Module):
             parallel_output=True,
             init_method=init_fn
         )
-        # v shortconv
-        self.v_conv = CausalConv1d(
-            vdim,
-            causal_conv_width,
-            bias=False,
-            apply_weight_normalization=causal_conv_weight_normalization,
-            activation='silu',
-            backend=causal_conv_backend,
-        ) if apply_causal_conv else None
+
+        self.cema = MultiHeadComplexEMA(
+            qdim + kdim + vdim, ndim, cema_backend, cema_residual
+        )
 
         # qk-norm
         self.query_norm = GroupRMSNorm(
@@ -387,14 +367,13 @@ class MovingAverageGatedAttention(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor],
-                              Tensor, Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
     ) -> Tuple[Tensor, Optional[Any]]:
         bsz, seq_len, _ = x.size()
         residual = x
 
         if cache is not None:
-            cache_sca, cache_awk, cache_norm, hx, conv_state_v = cache
+            cache_sca, cache_awk, cache_norm, hx = cache
             prev_count, prev_mean, prev_var = cache_norm
             prev_sk, prev_v, kv_count = cache_sca
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = cache_awk
@@ -402,7 +381,7 @@ class MovingAverageGatedAttention(nn.Module):
             prev_count = self._receive_prev_count(x, bos_mask)
             prev_tensor = self._receive_prev_tensors(x)
             (
-                prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk,
+                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk,
                 prev_v, memory, log_norm_term, prev_ag
             ) = self._unpack_prev_tensors(x, prev_tensor)
             kv_count = None
@@ -411,7 +390,7 @@ class MovingAverageGatedAttention(nn.Module):
             prev_count, prev_mean, prev_var = None, None, None
             prev_sk, prev_v, kv_count = None, None, None
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = None, None, None, None, None
-            cache_sca, cache_awk, cache_norm, hx, conv_state_v = None, None, None, None, None
+            cache_sca, cache_awk, cache_norm, hx = None, None, None, None
 
         if bos_mask is not None:
             full_length = bos_mask.shape[1]
@@ -425,31 +404,36 @@ class MovingAverageGatedAttention(nn.Module):
 
         # B x L x D
         x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
-        cema, hx = self.cema(x, hx, bos_mask_curr)
 
-        v = self.wv(x)
         # B x L x V/TP
-        if self.causal_conv:
-            output_final_state = cache is not None or should_send_to_next()
-            v, conv_state_v = self.v_conv(
-                v, conv_state_v, bos_mask_curr, output_final_state, deterministic
-            )
-        else:
-            v = F.silu(v)
-
-        # B x L x D
-        # mx = self.cema_norm(cema)
-        mx = cema
-        mx = memory_efficient_dropout(mx, self.hidden_dropout, self.training)
+        xv = self.wv(x)
 
         # awm gate
         prev_length = prev_akk.shape[2] if prev_akk is not None else 0
-        ag = self.forget_gate(mx, prev_length) if self.awm_forget_gate else None
+        ag = self.forget_gate(x, prev_length) if self.awm_forget_gate else None
 
         # B x L x D
-        mx = gather_copy_model_parallel_region(mx)
+        mx = gather_copy_model_parallel_region(x)
+
+        # B x L x Q/TP
         xq = self.wq(mx)
+        # B x L x K/TP
         xk = self.wk(mx)
+
+        # CEMA
+        nq = self.num_heads // self.num_kv_heads
+        xq = rearrange(xq, 'b l (k ns) -> b l k ns', k=self.local_kv_heads)
+        xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
+        xv = rearrange(xv, 'b l (k v -> b l k v', k=self.local_kv_heads)
+        qkv = rearrange(torch.cat([xq, xk, xv], dim=-1), 'b l k d -> b l (k d)')
+        qkv, hx = self.cema(qkv, hx, bos_mask_curr)
+        qkv = rearrange(qkv, 'b l (k d) -> b l k d', k=self.local_kv_heads)
+        xq, xk, xv = torch.split(
+            qkv, [nq * self.head_dim, self.head_dim, self.v_head_dim], dim=-1
+        )
+        xq = rearrange(xq, 'b l k ns -> b l (k ns)')
+        xk = rearrange(xk, 'b l k s -> b l (k s)')
+        v = F.silu(rearrange(xv, 'b l k v -> b l (k v)'))
 
         # qk-norm
         sq = self.query_norm(xq)
@@ -482,7 +466,6 @@ class MovingAverageGatedAttention(nn.Module):
         if cache is not None:
             cache_norm = (prev_count.detach(), prev_mean.detach(), prev_var.detach())
             hx = hx.detach()
-            conv_state_v = conv_state_v.detach() if self.causal_conv else None
             prev_sk = prev_sk.detach()
             prev_v = prev_v.detach()
             prev_aqk = prev_aqk.detach()
@@ -502,19 +485,19 @@ class MovingAverageGatedAttention(nn.Module):
             if bos_mask is not None:
                 send_to_next_context_parallel_region(prev_count)
             prev_tensor = self._pack_prev_tensors(
-                prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
+                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
             )
             prev_tensor = send_to_next_context_parallel_region(prev_tensor)
             attn = attn + finite_zero_anchor(prev_tensor, attn)
 
         # B x L x D/TP
-        h = self.wo(attn) + cema
+        h = self.wo(attn)
         h = memory_efficient_dropout(h, self.dropout, self.training)
         # residual
         out = self.residual(h, residual, c=attn)
 
         if cache is not None:
-            cache = (cache_sca, cache_awk, cache_norm, hx, conv_state_v)
+            cache = (cache_sca, cache_awk, cache_norm, hx)
 
         return out, cache
 
