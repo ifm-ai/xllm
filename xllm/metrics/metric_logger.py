@@ -157,6 +157,7 @@ class AsyncMetricWriter:
         self.max_queue_depth = 0
         self.submit_block_seconds = 0.0
         self.submitted_batches = 0
+        self.dropped_batches = 0
         self.write_seconds = 0.0
         self.written_batches = 0
 
@@ -230,7 +231,8 @@ class AsyncMetricWriter:
             self.pending_step = record.step
         self.pending_records.append(record)
 
-    def _enqueue_batch(self, metric_batch: Optional[list[_MetricRecord]], deadline: Optional[float] = None) -> None:
+    def _enqueue_batch(self, metric_batch: Optional[list[_MetricRecord]], deadline: Optional[float] = None) -> bool:
+        """Hand one batch to the writer; False if it took none before the deadline."""
         if deadline is None:
             deadline = perf_counter() + self.timeout_seconds
         while True:
@@ -240,10 +242,10 @@ class AsyncMetricWriter:
             self._drain_stats()
             remaining = deadline - perf_counter()
             if remaining <= 0:
-                raise TimeoutError("Timed out submitting metrics to the writer")
+                return False
             try:
                 self.queue.put(metric_batch, timeout=min(0.1, remaining))
-                return
+                return True
             except Full:
                 pass
 
@@ -252,10 +254,16 @@ class AsyncMetricWriter:
             self._start()
             depth = min(self._queue_depth() + 1, self.max_queue_size)
             start = perf_counter()
-            self._enqueue_batch(self.pending_records, deadline)
+            if self._enqueue_batch(self.pending_records, deadline):
+                self.submitted_batches += 1
+                self.max_queue_depth = max(self.max_queue_depth, depth)
+            else:
+                # A writer stuck on a slow sink must not stall training; the step's metrics are lost instead.
+                self.dropped_batches += 1
+                logger.warning(
+                    f"Metric writer took no batch for {self.timeout_seconds:g}s; dropped step {self.pending_step}"
+                )
             self.submit_block_seconds += perf_counter() - start
-            self.submitted_batches += 1
-            self.max_queue_depth = max(self.max_queue_depth, depth)
             self.pending_records = []
 
     def flush(self) -> None:
@@ -274,12 +282,14 @@ class AsyncMetricWriter:
             "async_writer/submit_block_ms": self.submit_block_seconds * 1e3,
             "async_writer/write_ms": self.write_seconds * 1e3,
             "async_writer/submitted_batches": self.submitted_batches,
+            "async_writer/dropped_batches": self.dropped_batches,
             "async_writer/written_batches": self.written_batches,
         }
         if reset:
             self.max_queue_depth = depth
             self.submit_block_seconds = 0.0
             self.submitted_batches = 0
+            self.dropped_batches = 0
             self.write_seconds = 0.0
             self.written_batches = 0
         return stats
@@ -293,17 +303,17 @@ class AsyncMetricWriter:
             self._raise_if_failed()
             self._submit_pending(deadline)
             if self.started:
-                self._enqueue_batch(None, deadline)
-                while self.process.is_alive():
+                stopping = self._enqueue_batch(None, deadline)
+                while stopping and self.process.is_alive():
                     # A worker cannot exit until its telemetry feeder is drained.
                     self._drain_stats()
                     self._raise_if_failed()
-                    remaining = deadline - perf_counter()
-                    if remaining <= 0:
-                        raise TimeoutError("Timed out closing the metric writer")
-                    self.process.join(timeout=min(0.1, remaining))
+                    stopping = perf_counter() < deadline
+                    self.process.join(timeout=0.1)
                 self._drain_stats()
                 self._raise_if_failed()
+                if self.process.is_alive():
+                    logger.warning(f"Metric writer did not stop within {self.timeout_seconds:g}s; killing it")
         finally:
             if self.started:
                 if self.process.is_alive():  # SIGTERM is ignored by design, so go straight to SIGKILL

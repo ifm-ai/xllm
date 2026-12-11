@@ -179,7 +179,7 @@ def test_close_reports_dead_worker_with_full_queue(tmp_path):
 
 
 @pytest.mark.parametrize("operation", ["submit", "close"])
-def test_stalled_worker_has_bounded_wait(tmp_path, operation):
+def test_stalled_worker_has_bounded_wait(tmp_path, operation, caplog):
     writer = AsyncMetricWriter(max_queue_size=1, timeout_seconds=0.2)
     logger = make_logger(writer, tmp_path)
     with patch.object(metric_logger, "_run_metric_writer", stalled_writer):
@@ -187,11 +187,12 @@ def test_stalled_worker_has_bounded_wait(tmp_path, operation):
         writer.flush()
         if operation == "submit":
             logger.log({"loss": 2.0}, 2)
-            with pytest.raises(TimeoutError, match="submitting metrics"):
-                writer.flush()
-        with pytest.raises(TimeoutError):
-            writer.close()
+            writer.flush()  # training goes on without step 2's metrics
+            assert writer.get_stats()["async_writer/dropped_batches"] == 1
+            assert "dropped step 2" in caplog.text
+        writer.close()
     assert not writer.process.is_alive()
+    assert "did not stop" in caplog.text
 
 
 def test_close_drains_unpolled_telemetry(tmp_path):
