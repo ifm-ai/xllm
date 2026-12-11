@@ -9,6 +9,7 @@ from time import perf_counter
 import json
 import math
 import os
+import signal
 import traceback
 from tensorboard.compat.proto.summary_pb2 import Summary
 from torch.utils.tensorboard import SummaryWriter
@@ -68,6 +69,10 @@ def _run_metric_writer(
     wandb_init_kwargs: Optional[Dict[str, Any]],
     jsonl_flush_interval: int,
 ) -> None:
+    # Slurm signals every process in the step on a time limit or preemption. The trainer ignores SIGTERM
+    # and requeues on SIGUSR1; the writer must outlive both and stop only when the trainer tells it to.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
     _pin_writer_process()
     tb_writer = None
     jsonl_writers = {}
@@ -314,12 +319,9 @@ class AsyncMetricWriter:
                 self._raise_if_failed()
         finally:
             if self.started:
-                if self.process.is_alive():
-                    self.process.terminate()
+                if self.process.is_alive():  # SIGTERM is ignored by design, so go straight to SIGKILL
+                    self.process.kill()
                     self.process.join(timeout=1.0)
-                    if self.process.is_alive():
-                        self.process.kill()
-                        self.process.join(timeout=1.0)
                 for queue in (self.queue, self.error_queue, self.stats_queue):
                     queue.cancel_join_thread()
                     queue.close()

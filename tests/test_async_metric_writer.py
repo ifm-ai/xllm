@@ -1,4 +1,6 @@
 import json
+import os
+import signal
 import time
 from unittest.mock import MagicMock, patch
 
@@ -32,6 +34,13 @@ def run_writer(records, outdir, tags, log_tb=False, wandb_init_kwargs=None):
     queue = MagicMock()
     queue.get.side_effect = [records, None]
     metric_logger._run_metric_writer(queue, MagicMock(), MagicMock(), outdir, tags, log_tb, wandb_init_kwargs, 16)
+
+
+def wait_for_written(writer, batches, seconds=10.0):
+    deadline = time.time() + seconds
+    while writer.get_stats()["async_writer/written_batches"] < batches:
+        assert time.time() < deadline, "the writer never caught up"
+        time.sleep(0.01)
 
 
 def test_loggers_are_batched_by_step(tmp_path):
@@ -131,11 +140,25 @@ def test_tensorboard_opt_out_is_kept(tmp_path):
     assert jsonl(tmp_path / "metrics.json_only.jsonl")[0]["value"] == 2.0
 
 
+def test_writer_outlives_slurm_signals(tmp_path):
+    writer = AsyncMetricWriter()
+    logger = make_logger(writer, tmp_path)
+    logger.log({"loss": 1.0}, 1)
+    writer.flush()
+    wait_for_written(writer, 1)  # the handlers are in place once the first batch is written
+    for signum in (signal.SIGTERM, signal.SIGUSR1):
+        os.kill(writer.process.pid, signum)
+    logger.log({"loss": 2.0}, 2)
+    writer.close()
+
+    assert [r["global_step"] for r in jsonl(tmp_path / "metrics.train.jsonl")] == [1, 2]
+
+
 def test_close_reports_dead_worker_with_full_queue(tmp_path):
     writer = AsyncMetricWriter(max_queue_size=1, timeout_seconds=0.5)
     make_logger(writer, tmp_path).log({"loss": 1.0}, 1)
     writer._start()
-    writer.process.terminate()
+    writer.process.kill()
     writer.process.join(timeout=5)
     writer.queue.put(["full"])
 
