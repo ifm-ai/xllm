@@ -24,7 +24,7 @@ def _query_key_reference(model, tokens=TOKENS):
     captured = []
     hooks = [
         layer.attention.causal_attention.register_forward_pre_hook(
-            lambda module, args: captured.append((module, *args[:2], args[4]))
+            lambda module, args: captured.append((module, *args[:2], args[3]))  # (xq, xk, xv, freqs_cis, ...)
         )
         for layer in model.layers
     ]
