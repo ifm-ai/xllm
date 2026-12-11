@@ -310,13 +310,13 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
 
         # TODO: register role
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
-        register_role(self.timenorm, "weight", "hidden_vector")
-        register_role(self.timenorm, "bias", "hidden_vector")
-        # register qknorm weights as hidden vectors
-        register_role(self.query_norm, "weight", "hidden_vector")
-        register_role(self.key_norm, "weight", "hidden_vector")
+        register_role(self.timenorm, "weight", "affine_vector")
+        register_role(self.timenorm, "bias", "bias_vector")
+        # qknorm weights are norm scales
+        register_role(self.query_norm, "weight", "affine_vector")
+        register_role(self.key_norm, "weight", "affine_vector")
         # bias in wr
-        register_role(self.wr, "bias", "hidden_vector")
+        register_role(self.wr, "bias", "bias_vector")
         # alphabet in AWM forget gate
         if self.forget_gate is not None:
             register_role(self.forget_gate, "alphabet", "hidden_vector")

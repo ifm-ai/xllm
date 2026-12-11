@@ -18,7 +18,7 @@ from xllm.config import OptimConf
 logger = getLogger()
 # the roles AdamW steps: exactly AdamWConf's role fields (tests/test_roles.py pins the two together). Muon's
 # matrices are not a role; they declare themselves with register_muon and step at optim.muon's values.
-ROLES = ("embed", "hidden_vector", "final_norm", "readout")
+ROLES = ("embed", "affine_vector", "bias_vector", "hidden_vector", "final_norm", "readout")
 
 
 def register_role(module: nn.Module, name: str, role: str):

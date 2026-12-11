@@ -24,13 +24,17 @@ PLAIN = AdamWConf(lr=2e-3, epsilon=1e-8, weight_decay=0.1)
 CFG = OptimConf(optimizer="muon", muon=MuonConf(lr=8e-3, weight_decay=0.05),
                 adamw=AdamWConf(lr=2e-3, epsilon=1e-8, weight_decay=0.1,
                                 embed=AdamWRoleConf(lr=6.4e-2, weight_decay=0.0),
-                                hidden_vector=AdamWRoleConf(lr=1.6e-2, epsilon=2.5e-9, weight_decay=0.0),
+                                affine_vector=AdamWRoleConf(lr=1.6e-2, epsilon=2.5e-9, weight_decay=0.0),
+                                bias_vector=AdamWRoleConf(lr=8e-3, weight_decay=0.0),
+                                hidden_vector=AdamWRoleConf(lr=4e-3, epsilon=5e-9),
                                 readout=AdamWRoleConf(lr=2.75e-3, weight_decay=0.0)))
 CFG_PLAIN = OptimConf(optimizer="muon", muon=MuonConf(lr=8e-3, weight_decay=0.05), adamw=PLAIN)
 WANT = {  # group: (lr, eps, weight_decay)
     "muon": (8e-3, 1e-8, 0.05),  # optim.muon's lr and weight decay; Newton-Schulz eps is adamw.epsilon
     "embed": (6.4e-2, 1e-8, 0.0),
-    "hidden_vector": (1.6e-2, 2.5e-9, 0.0),
+    "affine_vector": (1.6e-2, 2.5e-9, 0.0),
+    "bias_vector": (8e-3, 1e-8, 0.0),
+    "hidden_vector": (4e-3, 5e-9, 0.1),  # weight decay unset: optim.adamw's
     "final_norm": (2e-3, 1e-8, 0.1),  # unset: the configured optim.adamw values
     "readout": (2.75e-3, 1e-8, 0.0),
 }
@@ -69,8 +73,10 @@ def groups(opt):
 
 def assert_values(opt, lr_key="lr"):
     g = groups(opt)
-    assert set(g) == set(WANT)
+    assert {"muon", "embed", "affine_vector", "final_norm", "readout"} <= set(g) <= set(WANT), set(g)
     for name, (lr, eps, wd) in WANT.items():
+        if name not in g:  # e.g. no hidden_vector in a Transformer
+            continue
         assert math.isclose(g[name][lr_key], lr, rel_tol=1e-12), (name, g[name][lr_key])
         assert math.isclose(g[name]["eps"], eps, rel_tol=1e-12), (name, g[name]["eps"])
         assert g[name]["weight_decay"] == wd, (name, g[name]["weight_decay"])
