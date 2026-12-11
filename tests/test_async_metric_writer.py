@@ -33,7 +33,7 @@ def stalled_writer(*args):
 def run_writer(records, outdir, tags, log_tb=False, wandb_init_kwargs=None):
     queue = MagicMock()
     queue.get.side_effect = [records, None]
-    metric_logger._run_metric_writer(queue, MagicMock(), MagicMock(), outdir, tags, log_tb, wandb_init_kwargs, 16)
+    metric_logger._run_metric_writer(queue, MagicMock(), MagicMock(), outdir, tags, log_tb, wandb_init_kwargs)
 
 
 def wait_for_written(writer, batches, seconds=10.0):
@@ -140,6 +140,16 @@ def test_tensorboard_opt_out_is_kept(tmp_path):
     assert jsonl(tmp_path / "metrics.json_only.jsonl")[0]["value"] == 2.0
 
 
+def test_jsonl_is_on_disk_after_every_batch(tmp_path):
+    writer = AsyncMetricWriter()
+    logger = make_logger(writer, tmp_path)
+    with writer:
+        logger.log({"loss": 1.0}, 1)
+        writer.flush()
+        wait_for_written(writer, 1)
+        assert [r["global_step"] for r in jsonl(tmp_path / "metrics.train.jsonl")] == [1]
+
+
 def test_writer_outlives_slurm_signals(tmp_path):
     writer = AsyncMetricWriter()
     logger = make_logger(writer, tmp_path)
@@ -228,7 +238,6 @@ def test_worker_error_is_reported(tmp_path):
 
 @pytest.mark.parametrize("kwargs", [
     {"max_queue_size": 0},
-    {"jsonl_flush_interval": 0},
     {"timeout_seconds": 0},
     {"timeout_seconds": float("inf")},
 ])

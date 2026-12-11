@@ -67,7 +67,6 @@ def _run_metric_writer(
     tags: tuple[Optional[str], ...],
     log_tb: bool,
     wandb_init_kwargs: Optional[Dict[str, Any]],
-    jsonl_flush_interval: int,
 ) -> None:
     # Slurm signals every process in the step on a time limit or preemption. The trainer ignores SIGTERM
     # and requeues on SIGUSR1; the writer must outlive both and stop only when the trainer tells it to.
@@ -77,7 +76,6 @@ def _run_metric_writer(
     tb_writer = None
     jsonl_writers = {}
     wandb_run = None
-    batches_since_flush = 0
     try:
         if log_tb:
             tb_writer = SummaryWriter(log_dir=str(outdir / "tb"), max_queue=1000)
@@ -113,13 +111,7 @@ def _run_metric_writer(
             for record in records:
                 json_metrics = dict(global_step=step, created_at=record.created_at)
                 json_metrics.update(record.metrics)
-                print(json.dumps(json_metrics), file=jsonl_writers[record.tag])
-
-            batches_since_flush += 1
-            if batches_since_flush == jsonl_flush_interval:
-                for writer in jsonl_writers.values():
-                    writer.flush()
-                batches_since_flush = 0
+                print(json.dumps(json_metrics), file=jsonl_writers[record.tag], flush=True)
             stats_queue.put(perf_counter() - start)
     except BaseException:
         error_queue.put(traceback.format_exc())
@@ -139,19 +131,15 @@ class AsyncMetricWriter:
     def __init__(
         self,
         max_queue_size: int = 32,
-        jsonl_flush_interval: int = 16,
         wandb_init_kwargs: Optional[Dict[str, Any]] = None,
         timeout_seconds: float = 60.0,
     ):
         if max_queue_size < 1:
             raise ValueError("Metric queue size must be positive")
-        if jsonl_flush_interval < 1:
-            raise ValueError("JSONL flush interval must be positive")
         if timeout_seconds <= 0 or not math.isfinite(timeout_seconds):
             raise ValueError("Metric writer timeout must be finite and positive")
         self.context = get_context("spawn")
         self.max_queue_size = max_queue_size
-        self.jsonl_flush_interval = jsonl_flush_interval
         self.wandb_init_kwargs = wandb_init_kwargs
         self.timeout_seconds = timeout_seconds
         self.closed = False
@@ -224,7 +212,6 @@ class AsyncMetricWriter:
                 tuple(sorted(self.tags, key=lambda tag: tag or "")),
                 self.log_tb,
                 self.wandb_init_kwargs if self.log_wandb else None,
-                self.jsonl_flush_interval,
             ),
         )
         self.process.start()
