@@ -34,27 +34,30 @@ _MATRIX_PARAMETER_PATHS = (
     ("nffn.fc2.weight", "mlp/down_proj"),
 )
 
+# The Gekko block's mixer is ``mega`` (MovingAverageGatedAttention); every parameter it holds is logged.
 _GEKKO_MATRIX_PARAMETER_PATHS = (
-    ("gda.wq.weight", "attention/q_proj"),
-    ("gda.wk.weight", "attention/k_proj"),
-    ("gda.wv.weight", "attention/v_proj"),
-    ("gda.wo.weight", "attention/o_proj"),
-    ("gda.wr.weight", "attention/output_gate"),
-    ("gda.q_conv.weight", "attention/q_conv"),
-    ("gda.k_conv.weight", "attention/k_conv"),
-    ("gda.v_conv.weight", "attention/v_conv"),
-    ("gda.query_norm.weight", "attention/query_norm"),
-    ("gda.timenorm.weight", "attention/time_norm/weight"),
-    ("gda.timenorm.bias", "attention/time_norm/bias"),
+    ("mega.wq.weight", "attention/q_proj"),
+    ("mega.wk.weight", "attention/k_proj"),
+    ("mega.wv.weight", "attention/v_proj"),
+    ("mega.wo.weight", "attention/o_proj"),
+    ("mega.wr.weight", "attention/output_gate"),
+    ("mega.query_norm.weight", "attention/query_norm"),
+    ("mega.key_norm.weight", "attention/key_norm"),
+    ("mega.timenorm.weight", "attention/time_norm/weight"),
+    ("mega.timenorm.bias", "attention/time_norm/bias"),
+    ("mega.cema.alpha", "attention/cema/alpha"),
+    ("mega.cema.delta", "attention/cema/delta"),
+    ("mega.cema.theta", "attention/cema/theta"),
+    ("mega.cema.gamma", "attention/cema/gamma"),
     ("nffn.fc1.weight", "mlp/gate_proj"),
     ("nffn.fc3.weight", "mlp/up_proj"),
     ("nffn.fc2.weight", "mlp/down_proj"),
 )
 
-# Logged only when the layer has them (bias terms and an affine MLP norm).
+# Logged only when the layer has them (the gate bias, the value shortconv and an affine MLP norm).
 _GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS = (
-    ("gda.wv.bias", "attention/v_proj/bias"),
-    ("gda.wr.bias", "attention/output_gate/bias"),
+    ("mega.wr.bias", "attention/output_gate/bias"),
+    ("mega.v_conv.weight", "attention/v_conv"),
     ("nffn.norm.weight", "mlp/norm/weight"),
     ("nffn.norm.bias", "mlp/norm/bias"),
 )
@@ -112,7 +115,7 @@ class _RouterRecord(NamedTuple):
 
 def _matrix_parameter_paths(layer: Any, fqns: list[str]) -> _MatrixParameterPaths:
     """Resolve the norm parameter set of one decoder layer from its parameter names."""
-    if not hasattr(layer, "gda"):
+    if not hasattr(layer, "mega"):
         return _MATRIX_PARAMETER_PATHS
     return _GEKKO_MATRIX_PARAMETER_PATHS + tuple(
         (suffix, matrix_path)
@@ -174,7 +177,7 @@ def _layer_matrix_selections(
 ) -> list[MatrixSlice]:
     """Logical matrices stored in one parameter: one for a dense matrix, one per expert/value for packed ones."""
     dense_path = _matrix_metric_path(layer_idx, fqn, paths)
-    if hasattr(layer, "gda"):
+    if hasattr(layer, "mega"):
         # Gekko layers are dense (enforced in config); their paths already include the output gate.
         return [] if dense_path is None else [MatrixSlice(dense_path)]
     return matrix_slices(layer, layer_idx, fqn, shape, dense_path)
@@ -182,7 +185,7 @@ def _layer_matrix_selections(
 
 def _layer_matrix_counts(layer: Any, paths: _MatrixParameterPaths) -> Tuple[int, int]:
     """(parameters that hold logged matrices, logical matrices logged) for one decoder layer."""
-    if hasattr(layer, "gda"):
+    if hasattr(layer, "mega"):
         return len(paths), len(paths)
     return matrix_counts(layer, len(_MATRIX_PARAMETER_PATHS))
 
@@ -971,15 +974,11 @@ class HealthMetricCollector:
                 metrics[f"{prefix}/awk_energy_fraction"] = (
                     awk_squared / total_energy if total_energy > 0 else float("nan")
                 )
-                for name in ("sca_squared", "awk_squared", "gate_near_zero", "history_available"):
+                for name in ("sca_squared", "awk_squared", "gate_near_zero"):
                     for stat in ("min", "max"):
                         del metrics[f"{prefix}/{name}/{stat}"]
                 del metrics[f"{prefix}/sca_squared/mean"], metrics[f"{prefix}/awk_squared/mean"]
-                for name, metric_name in (
-                    ("gate_near_zero", "output_gate/near_zero_fraction"),
-                    ("history_available", "awk_history_available_fraction"),
-                ):
-                    metrics[f"{prefix}/{metric_name}"] = metrics.pop(f"{prefix}/{name}/mean")
+                metrics[f"{prefix}/output_gate/near_zero_fraction"] = metrics.pop(f"{prefix}/gate_near_zero/mean")
                 ratio_count = entry_counts[f"{prefix}/awk_update_ratio"]
                 metrics[f"{prefix}/awk_update_ratio/count"] = ratio_count
                 if ratio_count == 0:
