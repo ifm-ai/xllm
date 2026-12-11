@@ -222,6 +222,7 @@ class ModelConf(Config):
     # Initialization
     init_mode: str = 'he'  # he, gaussian, xavier, or none (skipping init)
     init_std: Optional[float] = None  # Init std for gaussian; If None, deriving from input dimensions. he/xavier requires None
+    init_router_std: Optional[float] = None  # Std used to truncate normal init of the MoE / MoVA router weights. If None, as the other block matrices (init_mode / init_std)
     init_embed_std: Optional[float] = None  # Std used to truncate normal init of embedding weights. If None, = 1 / sqrt(model_dim)
     init_logits_std: Optional[float] = None  # Std used to truncate normal init of output projection weights. If None, = 1 / sqrt(model_dim)
     # Input & output
@@ -285,6 +286,8 @@ class ModelConf(Config):
         assert self.ddp_backend in ['fsdp1', 'fsdp2']
         assert self.embed_multiplier > 0 and math.isfinite(self.stream_eps_scale), \
             f'model.embed_multiplier must be finite and > 0, got {self.embed_multiplier}'
+        assert self.init_router_std is None or (math.isfinite(self.init_router_std) and self.init_router_std > 0), \
+            f'model.init_router_std must be finite and > 0, got {self.init_router_std}'
 
         assert self.causal_attn_backend in [None, "swift", "flash", 'xattn']
         assert self.sca_backend in ["swift", "flash", 'xattn']

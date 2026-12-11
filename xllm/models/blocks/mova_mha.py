@@ -77,6 +77,7 @@ class TransformerMoVABlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            init_router_std=cfg.init_router_std,
         )
 
         self.moe = NormalizedMoE(
@@ -105,6 +106,7 @@ class TransformerMoVABlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            init_router_std=cfg.init_router_std,
         )
 
     def forward(

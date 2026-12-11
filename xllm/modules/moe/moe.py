@@ -57,6 +57,7 @@ class NormalizedMoE(nn.Module):
         residual_heads: Optional[int] = None,
         init_mode: str = 'gaussian',
         init_std: Optional[float] = None,
+        init_router_std: Optional[float] = None,  # the router's gaussian init std; None: as the other matrices
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -98,7 +99,7 @@ class NormalizedMoE(nn.Module):
             bias_update_rate=router_bias_update_rate,
             score_func=router_score_func,
             scaling_factor=router_scaling_factor,
-            init_method=init_fn
+            init_method=init_fn if init_router_std is None else get_init_fn('gaussian', std=init_router_std)
         )
         # routed experts
         self.experts = Expert(

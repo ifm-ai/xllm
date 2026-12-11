@@ -194,3 +194,23 @@ def test_untagged_adamw_params_use_default_adamw_group(cpu_transport):
     assert math.isclose(g["adamw"]["initial_lr"], CFG.adamw.lr, rel_tol=1e-12)
     assert math.isclose(g["adamw"]["eps"], CFG.adamw.epsilon, rel_tol=1e-12)
     assert g["adamw"]["weight_decay"] == CFG.adamw.weight_decay
+
+
+@pytest.mark.parametrize("arch", ["moe", "mova", "gekko_mova"])
+def test_router_init_std(arch, monkeypatch):
+    """model.init_router_std: a gaussian std for the routers alone; the other matrices keep their init."""
+    def routers_and_experts(std):
+        monkeypatch.setitem(MODEL, "init_router_std", std)
+        model = build(arch)
+        tags = roles_lib.param_roles(model)
+        routers = [p for p in model.parameters() if tags[id(p)] == "router"]
+        experts = [p for n, p in model.named_parameters() if n.endswith("experts.weight1")]
+        return routers, experts
+    routers, experts = routers_and_experts(2e-3)
+    assert routers and all(abs(w.std().item() / 2e-3 - 1) < 0.15 for w in routers), [w.std().item() for w in routers]
+    default_routers, default_experts = routers_and_experts(None)
+    for a, b in zip(experts, default_experts):  # the experts keep their init scale
+        assert abs(a.std().item() / b.std().item() - 1) < 0.1
+    assert all(abs(w.std().item() / 2e-3 - 1) > 0.5 for w in default_routers)  # unset: the plain init
+    with pytest.raises(AssertionError, match="init_router_std"):
+        ModelConf(**(MODEL | dict(init_router_std=0.0)))
