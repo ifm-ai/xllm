@@ -5,6 +5,7 @@
 Expected values are written out by hand.
 """
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -290,3 +291,67 @@ def test_logged_lrs(cpu_transport):
     assert lr == 8e-3 and "muon_lr" not in others and others["embed_lr"] == 6.4e-2
     opt, _ = build_optimizer(build("transformer"), OptimConf(optimizer="adamw", adamw=PLAIN), 10, "fp32")
     assert logged_lrs(opt, OptimConf(optimizer="adamw", adamw=PLAIN))[1] == {}
+
+
+def test_resume_standalone_adamw_roles(tmp_path):
+    """A checkpoint written with roles resumes: the moments are kept and the configured values replace the saved
+    ones. One written with other roles (or without) is rejected, not silently relabelled."""
+    from xllm.optim import build_optimizer
+    from xllm.utils import set_sharded_optimizer_state
+    model = build("transformer")
+    opt, _ = build_optimizer(model, ADAMW, 10, "fp32")
+    for p in model.parameters():
+        p.grad = torch.randn_like(p)
+    opt.step()
+    torch.save(opt.state_dict(), tmp_path / "optim.pt")
+    saved = torch.load(tmp_path / "optim.pt", weights_only=False)
+
+    new = OptimConf(optimizer="adamw", adamw=replace(CFG.adamw, embed=AdamWRoleConf(lr=1e-2)))
+    opt2, _ = build_optimizer(model, new, 10, "fp32")
+    set_sharded_optimizer_state(model, opt2, saved, dcp=False)
+    restore_optimizer_config(opt2, new)
+    assert groups(opt2)["embed"]["initial_lr"] == 1e-2
+    assert torch.equal(opt2.state[model.embed.weight]["exp_avg"], opt.state[model.embed.weight]["exp_avg"])
+
+    plain, _ = build_optimizer(model, OptimConf(optimizer="adamw", adamw=PLAIN), 10, "fp32")
+    with pytest.raises(ValueError, match="number of parameter groups|the roles differ"):  # torch counts them first
+        set_sharded_optimizer_state(model, plain, torch.load(tmp_path / "optim.pt", weights_only=False), dcp=False)
+    other = OptimConf(optimizer="adamw", adamw=replace(CFG.adamw, router=AdamWRoleConf(lr=1e-2)))
+    moe = build("moe")
+    opt3, _ = build_optimizer(moe, ADAMW, 10, "fp32")
+    relabelled = opt3.state_dict()
+    relabelled["param_groups"][1]["role"] = "hidden_vector"  # same groups, another role: a checkpoint from before a rename
+    opt4, _ = build_optimizer(moe, other, 10, "fp32")
+    with pytest.raises(ValueError, match="the roles differ"):
+        set_sharded_optimizer_state(moe, opt4, relabelled, dcp=False)
+
+
+@pytest.fixture
+def one_process_group():
+    if dist.is_initialized():
+        yield
+        return
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    yield
+    dist.destroy_process_group()
+
+
+def test_dcp_reload_of_a_plain_optimizer_into_roles_is_rejected(one_process_group):
+    """The distributed-checkpoint path (base-model reload, reload_base_optim_state) does not count the groups: a plain
+    AdamW optimizer state loaded into a run with roles left the role groups without their values (KeyError later)."""
+    from xllm.optim import build_optimizer
+    from xllm.utils import get_sharded_optimizer_state, set_sharded_optimizer_state
+    model = build("transformer")
+    plain, _ = build_optimizer(model, OptimConf(optimizer="adamw", adamw=PLAIN), 10, "fp32")
+    for p in model.parameters():
+        p.grad = torch.randn_like(p)
+    plain.step()
+    saved = get_sharded_optimizer_state(model, plain, dcp=True)
+    opt, _ = build_optimizer(model, ADAMW, 10, "fp32")
+    with pytest.raises(ValueError, match="the roles differ"):
+        set_sharded_optimizer_state(model, opt, saved, dcp=True)
+    roles, _ = build_optimizer(model, ADAMW, 10, "fp32")  # the same roles round-trip
+    roles.step()
+    same, _ = build_optimizer(model, ADAMW, 10, "fp32")
+    set_sharded_optimizer_state(model, same, get_sharded_optimizer_state(model, roles, dcp=True), dcp=True)
+    assert [g.get("role") for g in same.param_groups] == [g.get("role") for g in roles.param_groups]

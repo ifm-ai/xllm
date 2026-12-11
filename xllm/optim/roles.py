@@ -111,3 +111,20 @@ def logged_lrs(optimizer, cfg: OptimConf) -> Tuple[float, Dict[str, float]]:
     base = "muon" if cfg.optimizer == "muon" else "adamw"
     lr = lrs.pop(base)  # standalone AdamW: the default group holds the register_muon matrices, so it always exists
     return lr, {f"{name}_lr": value for name, value in lrs.items()}
+
+
+def param_group_layout(optimizer) -> List[Tuple[Optional[str], Optional[str], int]]:
+    """(algorithm, role, number of tensors) of each param group, in order."""
+    return [(g.get("algorithm"), g.get("role"), len(g["params"])) for g in optimizer.param_groups]
+
+
+def check_param_group_layout(built: List[Tuple[Optional[str], Optional[str], int]], optimizer):
+    """After loading an optimizer checkpoint: its param groups must be the ones this run built. Loading matches the
+    groups by position and copies the checkpoint's keys over them, so a checkpoint written with other roles (other
+    --optim.adamw.<role>.*, or before a parameter got its role) would silently give a group another role's values."""
+    loaded = param_group_layout(optimizer)
+    if loaded != built:
+        raise ValueError(
+            f"the optimizer checkpoint's param groups (algorithm, role, tensors) are {loaded}, this run builds {built}: "
+            "the roles differ (--optim.adamw.<role>.*, or the parameters' roles changed). Set the same roles as the "
+            "checkpoint, or start without its optimizer state.")

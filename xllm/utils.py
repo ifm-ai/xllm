@@ -372,6 +372,8 @@ def get_sharded_optimizer_state(model, optimizer, dcp: bool) -> Dict[str, Any]:
 
 
 def set_sharded_optimizer_state(model, optimizer, optimizer_state_dict, dcp: bool):
+    from xllm.optim.roles import check_param_group_layout, param_group_layout
+    built = param_group_layout(optimizer)  # loading copies the checkpoint's group keys (role, algorithm) over these
     if dcp:
         state_dict_options = StateDictOptions(
             full_state_dict=False,
@@ -380,6 +382,7 @@ def set_sharded_optimizer_state(model, optimizer, optimizer_state_dict, dcp: boo
         set_optimizer_state_dict(model, optimizer, optimizer_state_dict, options=state_dict_options)
     else:
         optimizer.load_state_dict(optimizer_state_dict)
+    check_param_group_layout(built, optimizer)
 
 
 def collect_provenance(cfg) -> dict:
