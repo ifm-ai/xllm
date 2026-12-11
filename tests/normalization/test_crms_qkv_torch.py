@@ -288,15 +288,19 @@ def test_gekko_output_layer_centered_rms(backend):
         bos = torch.zeros(2, 16, device=device, dtype=torch.bool)
         bos[:, 0], bos[0, 7] = True, True
 
+        config = dict(
+            arch="gekko", model_dim=64, vocab_size=32, num_heads=2, timenorm_num_groups=4,
+            timenorm_beta1=0.99, timenorm_backend=backend,
+        )
+
         def run(centered_rms, beta2, recomp=False, bm=bos):
             torch.manual_seed(31)
-            layer = GekkoOutputLayer(ModelConf(
-                arch="gekko", model_dim=64, vocab_size=32, num_heads=2, timenorm_num_groups=4,
-                timenorm_beta1=0.99, timenorm_beta2=beta2, timenorm_backend=backend,
-                timenorm_centered_rms=centered_rms, recompute_logits=recomp,
-            )).to(device=device, dtype=torch.bfloat16)
+            cfg = ModelConf(**config, output_timenorm_centered_rms=centered_rms,
+                            timenorm_beta2=beta2, recompute_logits=recomp)
+            layer = GekkoOutputLayer(cfg).to(device=device, dtype=torch.bfloat16)
             x = x0.clone().requires_grad_(True)
-            layer.train(); loss, _ = layer(x, y, bos_mask=bm); loss.sum().backward()
+            loss, _ = layer(x, y, bos_mask=bm)
+            loss.sum().backward()
             layer.eval()
             with torch.no_grad():
                 loss_ev, _ = layer(x0, y, bos_mask=bm)
@@ -319,9 +323,16 @@ def test_gekko_output_layer_centered_rms(backend):
         for a, b in zip(g_slow, (x_ref.grad, ref_n.weight.grad, ref_n.bias.grad, ref_w.grad)):
             torch.testing.assert_close(a, b, rtol=5e-2, atol=5e-2)
 
-        lv_slow, lv_ev, _, _ = run(False, 0.9999)
+        lv_slow, lv_ev, _, vanilla = run(False, 0.9999)
         assert not torch.allclose(lv_slow, run(False, 1e-6)[0])
         torch.testing.assert_close(lv_slow, lv_ev, rtol=1e-2, atol=1e-2)
+
+        # Checkpoints with centered RMS in attention used vanilla TimeNorm in the output layer.
+        cfg = ModelConf.from_dict(dict(config, timenorm_centered_rms=True, timenorm_qkv_surprise_scale=math.log(2)))
+        restored = GekkoOutputLayer(cfg).to(device=device, dtype=torch.bfloat16).eval()
+        restored.load_state_dict(vanilla.state_dict())
+        with torch.no_grad():
+            assert torch.equal(restored(x0, None, bos_mask=bos)[0], vanilla(x0, None, bos_mask=bos)[0])
     finally:
         if created_mp:
             destroy_model_parallel()
