@@ -8,6 +8,7 @@ from xllm.modules import (
 )
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
+from xllm.metrics import health
 from xllm.models.blocks.mega_ffn import (
     mega_non_matmul_flops_per_token
 )
@@ -128,6 +129,7 @@ class GekkoMoVABlock(nn.Module):
             x, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control,
             deterministic, cache, moe_router_load_balancing_type
         )
+        health.record_activation(self.layer_id, y, "post_attention")
 
         # MoE
         out, aux_loss_moe = self.moe(y, moe_router_load_balancing_type)

@@ -1,13 +1,24 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
+import torch.distributed as dist
+from torch import nn
 
+import xllm.models.blocks as blocks
 from tests.health.helpers import (
     TOKENS, logged_metrics, make_layers_identity, set_embeddings, stats, tiny_transformer,
 )
+from xllm.config import ModelConf
+from xllm.metrics.health import HealthMetricCollector
+from xllm.modules.moe.moe import moe_layer_ids
+
+MOE = dict(num_experts=4, num_activated_experts=2, expert_inter_dim=8, num_dense_layers=1)
+MOVA = dict(num_values=4, num_activated_values=2)  # MoVA layers carry an MoE too
 
 
-def _activations(metrics, layer_idx):
-    return stats(metrics, f"activation_stats/layer_{layer_idx:03d}")
+def _activations(metrics, layer_idx, point="post_ffn"):
+    return stats(metrics, f"activation_stats/layer_{layer_idx:03d}/{point}")
 
 
 def _layer_outputs(model, tokens=TOKENS):
@@ -19,6 +30,19 @@ def _layer_outputs(model, tokens=TOKENS):
         for layer in model.layers:
             x, _, _ = layer(x, freqs_cis)
             outputs.append([x.mean().item(), x.min().item(), x.max().item()])
+    return outputs
+
+
+def _attention_outputs(model, tokens=TOKENS):
+    """Reference: what each layer's attention sublayer returns, before its FFN or MoE runs."""
+    with torch.no_grad():
+        x = model.embed(tokens)
+        freqs_cis = model.rope.get_freqs_cis(0, tokens.shape[1], x.device)
+        outputs = []
+        for layer in model.layers:
+            y = (layer.mova(x, freqs_cis) if hasattr(layer, "mova") else layer.attention(x, freqs_cis))[0]
+            outputs.append([y.mean().item(), y.min().item(), y.max().item()])
+            x, _, _ = layer(x, freqs_cis)
     return outputs
 
 
@@ -77,3 +101,106 @@ def test_tiny_model_logs_each_layers_own_output(num_layers, overrides):
     assert [_activations(metrics, i) for i in range(num_layers)] == [
         pytest.approx(layer, rel=1e-5, abs=1e-6) for layer in _layer_outputs(model)
     ]
+
+
+# The attention sublayer, logged separately from the layer output
+
+@pytest.mark.parametrize("rows, tokens, expected", HAND_COMPUTED_CASES)
+def test_identity_layers_log_hand_computed_stats_at_both_points(rows, tokens, expected):
+    model = tiny_transformer(num_layers=2)
+    make_layers_identity(model)  # both sublayers pass their input through
+    set_embeddings(model, rows)
+
+    metrics = logged_metrics(model, torch.tensor(tokens))
+
+    for layer_idx in range(2):
+        assert _activations(metrics, layer_idx, "post_attention") == pytest.approx(expected)
+        assert _activations(metrics, layer_idx) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("num_layers", [1, 3])
+@pytest.mark.parametrize("overrides", REAL_WEIGHT_CONFIGS + [{"layerwise_ckpt": True}])
+def test_each_layer_logs_its_own_attention_output(num_layers, overrides):
+    model = tiny_transformer(num_layers, **overrides)
+
+    metrics = logged_metrics(model, loss_scale=1.0)  # a backward recomputes checkpointed blocks
+
+    assert [_activations(metrics, i, "post_attention") for i in range(num_layers)] == [
+        pytest.approx(attention, rel=1e-5, abs=1e-6) for attention in _attention_outputs(model)
+    ]
+
+
+@pytest.mark.parametrize("overrides", [MOE, MOE | MOVA], ids=["moe", "mova"])
+def test_moe_and_mova_layers_log_both_points(overrides):
+    model = tiny_transformer(3, **overrides)
+
+    metrics = logged_metrics(model, router_stats_layers={"moe": moe_layer_ids(model)})
+
+    assert [_activations(metrics, i, "post_attention") for i in range(3)] == [
+        pytest.approx(attention, rel=1e-5, abs=1e-6) for attention in _attention_outputs(model)
+    ]
+    assert [_activations(metrics, i) for i in range(3)] == [
+        pytest.approx(layer, rel=1e-5, abs=1e-6) for layer in _layer_outputs(model)
+    ]
+    # The routed sublayer of layers 1 and 2 moved the residual stream; layer 0 is dense.
+    assert all(_activations(metrics, i) != _activations(metrics, i, "post_attention") for i in range(3))
+
+
+# Every decoder block in xllm.models.blocks: the arch it is built for, its mixer, whose output is the
+# post_attention stream, and the channel sublayer after it, each with how many values its forward
+# returns. A block missing here fails the first test below, so a new block cannot skip the hook.
+BLOCKS = {
+    "TransformerBlock": ("transformer", "attention", 2, "nffn", 1),
+    "TransformerMoEBlock": ("transformer", "attention", 2, "moe", 2),
+    "TransformerMoVABlock": ("transformer", "mova", 3, "moe", 2),
+    "GCABlock": ("gekko", "gca", 2, "nffn", 1),
+    "GekkoBlock": ("gekko", "mega", 2, "nffn", 1),
+    "GekkoMoEBlock": ("gekko", "mega", 2, "moe", 2),
+    "GekkoMoVABlock": ("gekko", "mega", 3, "moe", 2),
+}
+BLOCK_CONF = dict(
+    num_layers=1, model_dim=16, num_heads=2, num_kv_heads=1, head_dim=8, cema_ndim=2, ffn_hidden_dim=32,
+    apply_rmsnorm=True, swiglu=True, vocab_size=11, chunk_size=4, timenorm_num_groups=2,
+    num_experts=4, num_activated_experts=2, expert_inter_dim=8, num_values=4, num_activated_values=2,
+    moe_expert_backend="sequential", moe_permutation_backend="torch", mova_backend="sequential",
+)
+
+
+def _returns(value, count):
+    return value if count == 1 else (value,) + (None,) * (count - 1)
+
+
+def test_every_decoder_block_is_listed():
+    decoder_blocks = {
+        name for name, cls in vars(blocks).items()
+        if isinstance(cls, type) and issubclass(cls, nn.Module) and not name.endswith("OutputLayer")
+    }
+    assert decoder_blocks == set(BLOCKS)
+
+
+@pytest.mark.parametrize("name", sorted(BLOCKS))
+def test_every_decoder_block_records_what_its_mixer_returned(name, monkeypatch):
+    """The unfused forward records the mixer's output as post_attention, before the channel runs.
+
+    The sublayers are stubbed, so this runs on CPU for the Mega blocks too, whose kernels need CUDA.
+    """
+    arch, mixer, mixer_returns, channel, channel_returns = BLOCKS[name]
+    if not torch.cuda.is_available():  # Mega's init moves a permutation to CUDA and broadcasts it
+        monkeypatch.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
+    if not dist.is_initialized():
+        monkeypatch.setattr(dist, "broadcast", lambda *args, **kwargs: None)
+    block = getattr(blocks, name)(ModelConf(arch=arch, **BLOCK_CONF), layer_id=0).eval()
+    mixed = torch.full((1, 4, 16), 2.0)
+    monkeypatch.setattr(getattr(block, mixer), "forward", lambda *a, **k: _returns(mixed, mixer_returns))
+    monkeypatch.setattr(getattr(block, channel), "forward", lambda y, *a, **k: _returns(y * 3.0, channel_returns))
+    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1)
+    collector.begin_step(1)
+
+    out = block(torch.zeros(1, 4, 16), None)[0]
+    collector.record_activation(0, out)  # the model's layer loop records the block output
+    collector.end_forward()
+    logged = {}
+    collector.flush(SimpleNamespace(log=lambda metrics, step: logged.update(metrics)), 1)
+
+    assert stats(logged, "activation_stats/layer_000/post_attention") == [2.0, 2.0, 2.0]
+    assert stats(logged, "activation_stats/layer_000/post_ffn") == [6.0, 6.0, 6.0]
