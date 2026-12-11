@@ -355,3 +355,59 @@ def test_dcp_reload_of_a_plain_optimizer_into_roles_is_rejected(one_process_grou
     same, _ = build_optimizer(model, ADAMW, 10, "fp32")
     set_sharded_optimizer_state(model, same, get_sharded_optimizer_state(model, roles, dcp=True), dcp=True)
     assert [g.get("role") for g in same.param_groups] == [g.get("role") for g in roles.param_groups]
+
+
+def test_standalone_adamw_warns_on_untagged_vectors(caplog):
+    """A parameter no module tags (and register_muon does not declare) is named in a warning."""
+    from xllm.optim import build_optimizer
+    model = build("transformer")
+    model.extra = torch.nn.Parameter(torch.zeros(4))
+    build_optimizer(model, ADAMW, 10, "fp32")
+    assert "have no role" in caplog.text and "extra" in caplog.text
+
+
+# each parameter's role by its name (issue #157's table); the first matching pattern wins, None: a Muon matrix
+BY_NAME = [
+    (r"^embed\.weight$", "embed"),
+    (r"^output\.final_norm\.", "final_norm"),
+    (r"^output\.output\.weight$", "readout"),
+    (r"\.router\.weight$", "router"),
+    (r"(^|\.)(norm|timenorm|query_norm|key_norm)\.weight$", "affine_vector"),
+    (r"(^|\.)(norm|timenorm)\.bias$|\.(wr|wv)\.bias$|_conv\.bias$", "bias_vector"),
+    (r"_conv\.weight$|\.cema\.(alpha|delta|gamma|theta)$|\.alphabet$", "hidden_vector"),
+]
+# the switches that add parameters: the AWM forget gate (alphabet) and the bias of wr
+GATED = dict(apply_awm_gate=True, apply_bias_term=True)
+
+
+def expected_role(name):
+    import re
+    return next((role for pattern, role in BY_NAME if re.search(pattern, name)), None)
+
+
+@pytest.mark.parametrize("gated", [False, True], ids=["plain", "gated"])
+@pytest.mark.parametrize("arch", ARCHS)
+def test_each_role_by_name(arch, gated, monkeypatch):
+    if gated:
+        if arch == "transformer" or arch in ("moe", "mova"):
+            pytest.skip("Gekko blocks only")
+        for key, value in GATED.items():
+            monkeypatch.setitem(MODEL, key, value)
+    model = build(arch)
+    tags = roles_lib.param_roles(model)
+    got = {n: tags[id(p)] for n, p in model.named_parameters()}
+    assert got == {n: expected_role(n) for n in got}
+    if gated:
+        assert any(n.endswith(".alphabet") for n in got) and any(n.endswith(".wr.bias") for n in got)
+
+
+def test_gca_roles():
+    """GatedChunkAttention is not in a model yet: its block, built alone, has the same roles (wv's bias included)."""
+    from xllm.models.blocks import GCABlock
+    cfg = ModelConf(**(MODEL | GATED | dict(arch="gekko", init_mode="he", chunk_size=4, timenorm_num_groups=2)))
+    torch.manual_seed(0)
+    block = GCABlock(cfg, layer_id=0)
+    tags = roles_lib.param_roles(block)
+    got = {n: tags[id(p)] for n, p in block.named_parameters()}
+    assert got == {n: expected_role("layers.0." + n) for n in got}
+    assert got["gca.wv.bias"] == "bias_vector"
