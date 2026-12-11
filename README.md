@@ -154,7 +154,9 @@ torchrun --standalone --nproc_per_node=1 train.py \
 ```
 
 `batch_size` is per data-parallel rank. Alternatively, set `global_batch_size`,
-divisible by the data-parallel size; do not set both. Use a fresh `dump_dir` for
+divisible by the data-parallel size; do not set both. With `gradient_accumulation_steps` > 1
+(default 1; it must divide `batch_size`), the batch of a step is processed in that many
+micro-batches to save memory. Use a fresh `dump_dir` for
 a new run; an existing checkpoint in that directory is resumed automatically.
 
 When changing these values, keep the constraints checked in

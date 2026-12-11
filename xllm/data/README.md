@@ -79,6 +79,7 @@ DATA_CFGS=(
 | --- | --- |
 | `batch_size` | Batch size per data-parallel rank. |
 | `global_batch_size` | Alternative to `batch_size`: total batch size across data-parallel ranks; must be divisible by the data-parallel size. |
+| `gradient_accumulation_steps` | Micro-batches a step is split into (default 1; must divide `batch_size`): each rank runs `batch_size / gradient_accumulation_steps` sequences at a time and gradients accumulate before one optimizer step. The MoE router bias is still updated once per step; the MoE aux loss is computed per micro-batch and averaged. |
 | `buffer_size` | Controls the shuffle window: approximately `buffer_size * seq_len` tokens per rank per refill. |
 | `num_workers` | Threads reading and tokenizing different sources; one source is not split across workers. |
 | `packing_type` | `simple` concatenates tokens; `bestfit` uses length-aware packing to reduce padding, keeping documents intact when they fit in one sequence. |
