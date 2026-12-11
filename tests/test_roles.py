@@ -6,9 +6,11 @@ Expected values are written out by hand.
 """
 import math
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
+import torch.distributed as dist
 
 import xllm.optim.muon as muon
 from xllm.config import AdamWConf, AdamWRoleConf, ModelConf, MuonConf, OptimConf
@@ -42,6 +44,13 @@ WANT = {  # group: (lr, eps, weight_decay)
 
 def build(arch):
     torch.manual_seed(0)
+    if not dist.is_initialized():  # one process: Gekko's CEMA init broadcasts a permutation from rank 0
+        with mock.patch.object(dist, "broadcast", lambda *args, **kwargs: None):
+            return _build(arch)
+    return _build(arch)
+
+
+def _build(arch):
     if arch == "gekko":
         from xllm.models.gekko import Gekko as cls
         cfg = ModelConf(**(MODEL | dict(arch="gekko", init_mode="he")))

@@ -320,8 +320,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         # alphabet in AWM forget gate
         if self.forget_gate is not None:
             register_role(self.forget_gate, "alphabet", "hidden_vector")
-        # register CEMA params
-        register_role(self.cema, 'theta', "hidden_vector")
 
     def forward(
         self,

@@ -13,6 +13,7 @@ from xllm.distributed import (
     get_model_parallel_world_size,
 )
 from xllm.distributed.utils import divide_and_check_no_remainder
+from xllm.optim.roles import register_role
 
 _c2r = torch.view_as_real
 _r2c = torch.view_as_complex
@@ -72,6 +73,8 @@ class MultiHeadComplexEMA(nn.Module):
         self.gamma = nn.Parameter(torch.empty(self.dim_per_partition, ndim, 2))
         # init parameters
         self._init_parameters()
+        for name in ("alpha", "delta", "theta", "gamma"):  # roles (xllm/optim/roles.py)
+            register_role(self, name, "hidden_vector")
 
     def _init_parameters(self):
         world_size = get_model_parallel_world_size()

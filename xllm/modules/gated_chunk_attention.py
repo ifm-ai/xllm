@@ -288,8 +288,9 @@ class GatedChunkAttention(nn.Module):
         # qknorm weights are norm scales
         register_role(self.query_norm, "weight", "affine_vector")
         register_role(self.key_norm, "weight", "affine_vector")
-        # bias in wr
+        # bias in wr and wv
         register_role(self.wr, "bias", "bias_vector")
+        register_role(self.wv, "bias", "bias_vector")
         # alphabet in AWM forget gate
         if self.forget_gate is not None:
             register_role(self.forget_gate, "alphabet", "hidden_vector")

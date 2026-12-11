@@ -119,12 +119,6 @@ tests/health/test_routed_matrix_norms.py::test_routed_weight_and_gradient_norms_
 # tests/test_fused_block_grads.py: NotImplementedError
 tests/test_fused_block_grads.py::test_fused_blocks_match_the_unfused_modules[gekko]
 
-# tests/test_roles.py: ValueError: Default process group has not been initialized, please make sure to call init_
-tests/test_roles.py::test_only_muon_matrices_have_no_role[gekko]
-tests/test_roles.py::test_only_muon_matrices_have_no_role[hybrid]
-tests/test_roles.py::test_optimizer_groups[gekko]
-tests/test_roles.py::test_optimizer_groups[hybrid]
-
 # tests/test_stream_norm_eps.py: ValueError: Default process group has not been initialized, please make sure to call init_
 tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[gekko-rmsnorm]
 tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[gekko-layernorm]
