@@ -1,9 +1,12 @@
 """Norm gain statistics: every gain vector in the model, summarised as RMS and its extreme channels."""
 import math
+from contextlib import ExitStack
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from tests.health.helpers import logged_metrics, shard, stats, tiny_transformer
 from xllm.config import ModelConf
@@ -27,10 +30,15 @@ class _KernelReached(Exception):
 def tiny_gekko():
     cfg = ModelConf(
         arch="gekko", num_layers=1, model_dim=8, num_heads=2, ffn_hidden_dim=16, apply_rmsnorm=True,
-        swiglu=True, vocab_size=11, chunk_size=4, timenorm_num_groups=2,
+        swiglu=True, vocab_size=11, chunk_size=4, timenorm_num_groups=2, cema_ndim=2,
     )
     torch.manual_seed(0)
-    return Gekko(cfg, SimpleNamespace(bos_id=1, eos_id=2, pad_id=0))
+    with ExitStack() as stand_ins:  # Mega's init moves a permutation to CUDA and broadcasts it
+        if not torch.cuda.is_available():
+            stand_ins.enter_context(patch.object(torch.Tensor, "cuda", lambda self, *args, **kwargs: self))
+        if not dist.is_initialized():
+            stand_ins.enter_context(patch.object(dist, "broadcast", lambda *args, **kwargs: None))
+        return Gekko(cfg, SimpleNamespace(bos_id=1, eos_id=2, pad_id=0))
 
 
 def gain_metrics(model, **kwargs):
@@ -94,7 +102,7 @@ LAYER_NORMS = ["layer_000/attention/norm", "layer_000/nffn/norm", "final_norm"]
     (lambda: tiny_transformer(1, apply_rmsnorm=False), LAYER_NORMS),
     (lambda: tiny_transformer(1, apply_rmsnorm=False, qknorm=True),
      LAYER_NORMS + ["layer_000/attention/query_norm", "layer_000/attention/key_norm"]),
-    (tiny_gekko, ["layer_000/gda/timenorm", "layer_000/gda/query_norm", "layer_000/gda/key_norm",
+    (tiny_gekko, ["layer_000/mega/timenorm", "layer_000/mega/query_norm", "layer_000/mega/key_norm",
                   "layer_000/nffn/norm", "final_norm"]),
 ], ids=["layer_norm", "layer_norm_with_qknorm", "gekko"])
 def test_every_norm_class_is_logged(build, paths):
