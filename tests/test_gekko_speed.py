@@ -372,6 +372,7 @@ def test(B: int, L: int, D: int, N: int, W: int, H: int, HKV: int, S: int, V: in
         kdim = HKV * S
         vdim = HKV * V
         hx = torch.randn(B, qdim + kdim + vdim, N, requires_grad=False, dtype=torch.complex64, device="cuda")
+        h_grad = torch.zeros(B, qdim + kdim + vdim, N, requires_grad=False, dtype=torch.complex64, device="cuda")
         alpha = torch.randn(qdim + kdim + vdim, N, requires_grad=False, dtype=torch.float32, device="cuda")
         delta = torch.randn(qdim + kdim + vdim, N, requires_grad=False, dtype=torch.float32, device="cuda")
         theta = torch.randn(qdim + kdim + vdim, N, requires_grad=False, dtype=torch.float32, device="cuda")
@@ -384,8 +385,6 @@ def test(B: int, L: int, D: int, N: int, W: int, H: int, HKV: int, S: int, V: in
         q = torch.polar(1.0 - alpha * delta, theta)
         scale = math.sqrt(1.0 / N)
         gamma = gamma * scale
-
-        h_grad = torch.zeros(B, qdim + kdim + vdim, N, requires_grad=False, dtype=torch.complex64, device="cuda")
 
         query = torch.randn(B, L, H, S, requires_grad=False, dtype=pt_dtype, device="cuda")
         key = torch.randn(B, L, HKV, S, requires_grad=False, dtype=pt_dtype, device="cuda")
@@ -436,7 +435,9 @@ def test(B: int, L: int, D: int, N: int, W: int, H: int, HKV: int, S: int, V: in
     # test_causal_conv1d(x, init_states, conv_w, None, y_grad, final_state_grad, bos_mask, epochs, 'fla')
     #####################################################
     qkv = torch.cat([q_grad, k_grad, v_grad], dim=-1)
-    # test_scan_cema(x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, 'cub')
+    test_scan_cema(
+        x, hx[:, :D], p[:D], q[:D], gamma[:D], y_grad, h_grad[:, :D], bos_mask, epochs, 'seq'
+    )
     test_scan_cema(
         qkv, hx, p, q, gamma, qkv, h_grad, bos_mask, epochs, 'seq'
     )
@@ -462,8 +463,8 @@ def main(seed: int, dtype: str):
         # [4, 65536, 1536, 8, 8, 128, 256, 4096],
         # [4, 65536, 1536, 32, 16, 64, 64, 4096],
         # [4, 65536, 1536, 24, 12, 96, 96, 4096],
-        [4, 65536, 1536, 8, 16, 8, 128, 128, 4096],
-        [4, 65536, 1536, 8, 12, 6, 192, 192, 4096],
+        # [4, 65536, 1536, 8, 16, 8, 128, 128, 4096],
+        # [4, 65536, 1536, 8, 12, 6, 192, 192, 4096],
         [4, 65536, 1536, 16, 8, 4, 256, 256, 4096],
         # [1, 16384, 4096, 16, 4, 256, 2048, 2048],
         # [1, 32768, 4096, 16, 4, 256, 2048, 4096],
@@ -472,7 +473,7 @@ def main(seed: int, dtype: str):
         [1, 131072, 3584, 8, 40, 8, 128, 128, 4096],
         [1, 131072, 3584, 16, 40, 8, 128, 128, 4096],
     ]:
-        for avg_len in [16000, 32000]:
+        for avg_len in [16000,]:
             W = 4
             test(B, L, D, N, W, H, K, S, V, C, avg_len, dtype)
 
