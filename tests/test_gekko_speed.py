@@ -368,11 +368,14 @@ def test(B: int, L: int, D: int, N: int, W: int, H: int, HKV: int, S: int, V: in
         norm_w = torch.randn(D, requires_grad=False, dtype=pt_dtype, device="cuda")
         norm_b = torch.randn(D, requires_grad=False, dtype=pt_dtype, device="cuda")
 
-        hx = torch.randn(B, D, N, requires_grad=False, dtype=torch.complex64, device="cuda")
-        alpha = torch.randn(D, N, requires_grad=False, dtype=torch.float32, device="cuda")
-        delta = torch.randn(D, N, requires_grad=False, dtype=torch.float32, device="cuda")
-        theta = torch.randn(D, N, requires_grad=False, dtype=torch.float32, device="cuda")
-        gamma = torch.randn(D, N, requires_grad=False, dtype=torch.complex64, device="cuda")
+        qdim = H * S
+        kdim = HKV * S
+        vdim = HKV * V
+        hx = torch.randn(B, qdim + kdim + vdim, N, requires_grad=False, dtype=torch.complex64, device="cuda")
+        alpha = torch.randn(qdim + kdim + vdim, N, requires_grad=False, dtype=torch.float32, device="cuda")
+        delta = torch.randn(qdim + kdim + vdim, N, requires_grad=False, dtype=torch.float32, device="cuda")
+        theta = torch.randn(qdim + kdim + vdim, N, requires_grad=False, dtype=torch.float32, device="cuda")
+        gamma = torch.randn(qdim + kdim + vdim, N, requires_grad=False, dtype=torch.complex64, device="cuda")
         # D x N
         alpha = torch.sigmoid(alpha)
         delta = torch.sigmoid(delta)
@@ -382,9 +385,7 @@ def test(B: int, L: int, D: int, N: int, W: int, H: int, HKV: int, S: int, V: in
         scale = math.sqrt(1.0 / N)
         gamma = gamma * scale
 
-        conv_w = torch.randn(D, W, requires_grad=False, dtype=pt_dtype, device="cuda")
-        init_states = torch.randn(B, W - 1, D, requires_grad=False, dtype=pt_dtype, device="cuda")
-        final_state_grad = torch.randn(B, W - 1, D, requires_grad=False, dtype=pt_dtype, device="cuda")
+        h_grad = torch.zeros(B, qdim + kdim + vdim, N, requires_grad=False, dtype=torch.complex64, device="cuda")
 
         query = torch.randn(B, L, H, S, requires_grad=False, dtype=pt_dtype, device="cuda")
         key = torch.randn(B, L, HKV, S, requires_grad=False, dtype=pt_dtype, device="cuda")
@@ -399,32 +400,47 @@ def test(B: int, L: int, D: int, N: int, W: int, H: int, HKV: int, S: int, V: in
 
         mean_grad = torch.zeros(B, num_groups, dtype=pt_dtype).to("cuda")
         var_grad = torch.zeros(B, num_groups, dtype=pt_dtype).to("cuda")
+        #
+        q_grad = torch.zeros(B, L, qdim, requires_grad=False, dtype=pt_dtype, device="cuda")
+        k_grad = torch.zeros(B, L, kdim, requires_grad=False, dtype=pt_dtype, device="cuda")
+        v_grad = torch.zeros(B, L, vdim, requires_grad=False, dtype=pt_dtype, device="cuda")
+        conv_q = torch.randn(qdim, W, requires_grad=False, dtype=pt_dtype, device="cuda")
+        conv_k = torch.randn(kdim, W, requires_grad=False, dtype=pt_dtype, device="cuda")
+        conv_v = torch.randn(vdim, W, requires_grad=False, dtype=pt_dtype, device="cuda")
+        q_state_grad = torch.randn(B, W - 1, qdim, requires_grad=False, dtype=pt_dtype, device="cuda")
+        k_state_grad = torch.randn(B, W - 1, kdim, requires_grad=False, dtype=pt_dtype, device="cuda")
+        v_state_grad = torch.randn(B, W - 1, vdim, requires_grad=False, dtype=pt_dtype, device="cuda")
+
         y_grad = torch.randn(B, L, D, requires_grad=False, dtype=pt_dtype, device="cuda")
-        h_grad = torch.zeros(B, D, N, requires_grad=False, dtype=torch.complex64, device="cuda")
         out_grad = torch.randn(B, L, H, V, requires_grad=False, dtype=pt_dtype, device="cuda")
         mem_grad = torch.zeros(B, HKV, S, V, requires_grad=False, dtype=pt_dtype, device="cuda")
         lnt_grad = torch.zeros(B, HKV, S, requires_grad=False, dtype=pt_dtype, device="cuda")
 
     epochs = 1000
     print(f"B={B}, L={L}, D={D}, N={N}, W={W}, H={H} ({HKV}), S={S}, V={V}, chunk={chunk_size}, AvgL={avg_len}, dtype={dtype}:")
-    test_decay_timestep_norm(
-        x, bos_mask, prev_count, prev_mean, prev_var, norm_w, norm_b,
-        y_grad, mean_grad, var_grad, num_groups, 0.999, 0.9999,
-        1e-5, epochs, 'cub'
-    )
+    # test_decay_timestep_norm(
+    #     x, bos_mask, prev_count, prev_mean, prev_var, norm_w, norm_b,
+    #     y_grad, mean_grad, var_grad, num_groups, 0.999, 0.9999,
+    #     1e-5, epochs, 'cub'
+    # )
     test_decay_timestep_norm(
         x, bos_mask, prev_count, prev_mean, prev_var, norm_w, norm_b,
         y_grad, mean_grad, var_grad, num_groups, 0.999, 0.9999,
         1e-5, epochs, 'lookback'
     )
-    ##################################################
-    test_scan_cema(x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, 'cub')
-    test_scan_cema(x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, 'seq')
-    ###########################################################
-    test_causal_conv1d(x, None, conv_w, None, y_grad, final_state_grad, bos_mask, epochs, 'fla')
-    test_causal_conv1d(x, None, conv_w, None, y_grad, final_state_grad, bos_mask, epochs, 'triton')
+    #####################################################
+    # test_causal_conv1d(x, None, conv_w, None, y_grad, final_state_grad, bos_mask, epochs, 'fla')
+    test_causal_conv1d(q_grad, None, conv_q, None, q_grad, q_state_grad, bos_mask, epochs, 'triton')
+    test_causal_conv1d(k_grad, None, conv_k, None, k_grad, k_state_grad, bos_mask, epochs, 'triton')
+    test_causal_conv1d(v_grad, None, conv_v, None, v_grad, v_state_grad, bos_mask, epochs, 'triton')
     # test_causal_conv1d(x, init_states, conv_w, None, y_grad, final_state_grad, bos_mask, epochs, 'fla')
     #####################################################
+    qkv = torch.cat([q_grad, k_grad, v_grad], dim=-1)
+    # test_scan_cema(x, hx, p, q, gamma, y_grad, h_grad, bos_mask, epochs, 'cub')
+    test_scan_cema(
+        qkv, hx, p, q, gamma, qkv, h_grad, bos_mask, epochs, 'seq'
+    )
+    ###########################################################
     # test_sliding_chunk_attention(query, key, value, out_grad, chunk_size, bos_mask, segment_idx, 'swift', epochs)
 
     if S <= 256 and V <= 256:
