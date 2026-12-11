@@ -96,6 +96,7 @@ class GatedChunkAttention(nn.Module):
         assert self.num_heads % self.num_kv_heads == 0
         assert 0 <= self.rope_head_dim <= self.head_dim
 
+        qdim = self.head_dim * self.num_heads
         kdim = self.head_dim * self.num_kv_heads
         vdim = self.v_head_dim * self.num_kv_heads
         hdim = self.v_head_dim * self.num_heads
@@ -127,17 +128,17 @@ class GatedChunkAttention(nn.Module):
 
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
 
-        # query project
+        # query
         self.wq = ColumnParallelLinear(
             mdim,
-            self.num_heads * self.head_dim,
+            qdim,
             bias=False,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
             init_method=init_fn
         )
-        # key & value projections
+        # key & value
         self.wk = ColumnParallelLinear(
             mdim,
             kdim,
@@ -147,19 +148,18 @@ class GatedChunkAttention(nn.Module):
             gather_output=False,
             init_method=init_fn
         )
-        self.wv = ColumnParallelLinear(
+        self.wv = RowParallelLinear(
             mdim,
             vdim,
-            bias=True,
-            input_is_parallel=False,
-            disable_input_reduce=True,
-            gather_output=False,
+            bias=False,
+            input_is_parallel=True,
+            parallel_output=True,
             init_method=init_fn
         )
 
         # qkv shortconvs
         self.q_conv = CausalConv1d(
-            self.num_heads * self.head_dim,
+            qdim,
             causal_conv_width,
             bias=False,
             apply_weight_normalization=causal_conv_weight_normalization,
@@ -276,7 +276,7 @@ class GatedChunkAttention(nn.Module):
         # forget gate, stored [in, out], one per kv head's head_dim output columns); wo is whole
         register_muon(self.wq, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
-        register_muon(self.wv, layout="(h d) m", fan_out="d", fan_in="m", d=self.v_head_dim, tp_dim=0)
+        register_muon(self.wv, layout="(h d) m", fan_out="d", fan_in="m", d=self.v_head_dim, tp_dim=1)
         register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=self.v_head_dim, tp_dim=0)
         if self.forget_gate is not None:
             register_muon(self.forget_gate, layout="m (h d)", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
@@ -429,6 +429,12 @@ class GatedChunkAttention(nn.Module):
         # B x L x D/TP
         x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
 
+        # B x L x V/TP
+        output_final_state = cache is not None or should_send_to_next()
+        v, conv_state_v = self.v_conv(
+            self.wv(x), conv_state_v, bos_mask_curr, output_final_state, deterministic
+        )
+
         # awm gate
         prev_length = prev_akk.shape[2] if prev_akk is not None else 0
         ag = self.forget_gate(x, prev_length) if self.awm_forget_gate else None
@@ -436,7 +442,6 @@ class GatedChunkAttention(nn.Module):
         # B x L x D
         mx = gather_copy_model_parallel_region(x)
 
-        output_final_state = cache_conv is not None or should_send_to_next()
         # B x L x Q/TP
         xq, conv_state_q = self.q_conv(
             self.wq(mx), conv_state_q, bos_mask_curr, output_final_state, deterministic
@@ -444,10 +449,6 @@ class GatedChunkAttention(nn.Module):
         # B x L x K/TP
         xk, conv_state_k = self.k_conv(
             self.wk(mx), conv_state_k, bos_mask_curr, output_final_state, deterministic
-        )
-        # B x L x V/TP
-        v, conv_state_v = self.v_conv(
-            self.wv(mx), conv_state_v, bos_mask_curr, output_final_state, deterministic
         )
 
         # qk-norm
