@@ -1,4 +1,6 @@
 import abc
+import contextlib
+import json
 import os
 import re
 import shutil
@@ -27,6 +29,37 @@ regex = re.compile(rf"{PREFIX}(?P<step>\d+)")
 LOG_INTERVAL = 60
 
 logger = getLogger()
+
+
+def _write_config_atomic(checkpoint_dir: Path, payload: str) -> Path:
+    """Publish config.json atomically via same-directory temp file, fsync, and os.replace."""
+    tmp_path = checkpoint_dir / ".config.json.tmp"
+    final_path = checkpoint_dir / "config.json"
+    try:
+        with tmp_path.open("w", encoding="utf-8") as fp:
+            fp.write(payload)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, final_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return final_path
+
+
+def _is_valid_config_json(config_path: Path) -> bool:
+    """Return True iff config_path contains a non-empty JSON object.
+
+    Missing or malformed markers return False; operational read errors (such as
+    EIO or PermissionError) propagate so transient filesystem failures never
+    trigger broken-checkpoint deletion.
+    """
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, IsADirectoryError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and bool(data)
 
 
 class Checkpointer(abc.ABC):
@@ -211,24 +244,40 @@ def save_latest_checkpoint(
     torch.distributed.barrier()
     logger.info("Checkpointing done for all gpus.")
 
+    commit_exc: Optional[Exception] = None
+    commit_error: List[Optional[str]] = [None]
     if global_rank == 0:
-        all_training_states: List[Tuple[int, Path]] = []
-        for this_rank in range(world_size):
-            all_training_states.append((this_rank, training_checkpoint_dir / training_state_name(rank=this_rank)))
+        try:
+            all_training_states: List[Tuple[int, Path]] = []
+            for this_rank in range(world_size):
+                all_training_states.append(
+                    (this_rank, training_checkpoint_dir / training_state_name(rank=this_rank))
+                )
 
-        wait_for_all_files_to_be_in_dir(
-            root_dir=training_checkpoint_dir,
-            filename_to_rank={p.name: r for r, p in all_training_states},
-            log_interval=LOG_INTERVAL,
-            sleep_interval=sleep_interval,
-            timeout=timeout_all_shard_exists,
+            wait_for_all_files_to_be_in_dir(
+                root_dir=training_checkpoint_dir,
+                filename_to_rank={p.name: r for r, p in all_training_states},
+                log_interval=LOG_INTERVAL,
+                sleep_interval=sleep_interval,
+                timeout=timeout_all_shard_exists,
+            )
+
+            # Atomically publish config.json as the commit marker for async eval and resume.
+            _write_config_atomic(checkpoint_dir, cfg.to_json())
+
+            logger.info(f"Final checkpointing dir is done: {checkpoint_dir}")
+        except Exception as exc:
+            commit_exc = exc
+            commit_error[0] = f"{type(exc).__name__}: {exc}"
+
+    # Synchronize commit outcome across all ranks before peers return or exit.
+    torch.distributed.broadcast_object_list(commit_error, src=0)
+    if commit_error[0] is not None:
+        if commit_exc is not None:
+            raise commit_exc
+        raise RuntimeError(
+            f"Rank 0 failed to commit checkpoint {checkpoint_dir}: {commit_error[0]}"
         )
-
-        # dumping config for async eval
-        with (checkpoint_dir / "config.json").open("w") as fp:
-            fp.write(cfg.to_json())
-
-        logger.info(f"Final checkpointing dir is done: {checkpoint_dir}")
 
     # remove stale checkpoints (master rank only)
     if global_rank != 0:
@@ -258,6 +307,7 @@ def save_latest_checkpoint(
     )
     for to_delete_checkpoint_path in to_delete:
         logger.info(f"Deleting: {to_delete_checkpoint_path} ...")
+        (to_delete_checkpoint_path / "config.json").unlink(missing_ok=True)
         shutil.rmtree(to_delete_checkpoint_path)
 
     logger.info(f"Deleted {len(to_delete)} past checkpoints.")
@@ -315,7 +365,7 @@ def get_latest_checkpoint_path(dump_dir: str, global_rank: int, strict: bool) ->
     sorted_checkpoints = _get_sorted_checkpoints(checkpoint_folder)
     for checkpoint_dir in reversed(sorted_checkpoints):
         config_path = checkpoint_dir / "config.json"
-        if config_path.exists():
+        if _is_valid_config_json(config_path):
             return str(checkpoint_dir)
         elif strict:
             raise RuntimeError(
