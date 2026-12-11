@@ -27,6 +27,7 @@ from xllm.models.fused_blocks import (
     TransformerOutputLayerFunction,
     GekkoOutputLayerFunction
 )
+from xllm.models.fused_blocks.cross_entropy import FusedLinearCrossEntropyFunction
 from xllm.utils import get_init_fn
 from xllm.optim.roles import register_role
 
@@ -91,6 +92,10 @@ class TransformerOutputLayer(nn.Module):
         x = self.final_norm(x)
         if not self.final_norm.gather_input:
             x = gather_copy_model_parallel_region(x)
+        if self.training:
+            assert y is not None
+            return FusedLinearCrossEntropyFunction.apply(x, self.output.weight, y, mask, self.recompute_logits), None
+
         logits = self.output(x).float()
         collector = get_active_health_collector()
         if collector is not None and collector.enable_logits_stats and y is not None:
@@ -147,7 +152,8 @@ class GekkoOutputLayer(nn.Module):
         self.final_norm = TimestepDecayNorm(
             self.model_dim, cfg.timenorm_num_groups, cfg.timenorm_beta1, cfg.timenorm_beta2,
             eps=cfg.timenorm_eps * cfg.stream_eps_scale, backend=cfg.timenorm_backend,
-            memory_efficient=cfg.memory_efficient_norm
+            memory_efficient=cfg.memory_efficient_norm,
+            centered_rms=cfg.timenorm_centered_rms,
         )
 
         init_fn = get_init_fn('gaussian', dim=self.model_dim, std=cfg.init_logits_std)
@@ -200,7 +206,7 @@ class GekkoOutputLayer(nn.Module):
         if bos_mask is not None:
             bos_mask = bos_mask[:, -seq_len:]
 
-        if self.training:
+        if self.training and not self.final_norm.centered_rms:
             assert y is not None
             fn = GekkoOutputLayerFunction
             return fn.apply(
@@ -241,6 +247,10 @@ class GekkoOutputLayer(nn.Module):
             prev_tensor = self._pack_prev_tensors(prev_mean, prev_var)
             prev_tensor = send_to_next_context_parallel_region(prev_tensor)
             x = x + finite_zero_anchor(prev_tensor, x)
+
+        if self.training:
+            assert y is not None
+            return FusedLinearCrossEntropyFunction.apply(x, self.output.weight, y, mask, self.recompute_logits), None
 
         logits = self.output(x).float()
         if y is None:

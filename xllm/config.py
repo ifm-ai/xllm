@@ -227,7 +227,7 @@ class ModelConf(Config):
     timenorm_beta1: float = 0.999  # Used in timestep decay normalization.
     timenorm_beta2: float = 0.9999  # Used in timestep decay normalization.
     timenorm_backend: str = 'lookback'  # cub or lookback
-    timenorm_centered_rms: bool = field(default=False, kw_only=True)  # Centered-RMS TimeNorm in attention blocks (GekkoOutputLayer unchanged)
+    timenorm_centered_rms: bool = field(default=False, kw_only=True)  # Centered-RMS TimeNorm in attention blocks and GekkoOutputLayer
     timenorm_qkv_surprise_scale: float = field(default=0.0, kw_only=True)  # Detached bounded pre-QKV surprise gain exp(c * tanh(delta)) when > 0
     layernorm_num_groups: int = 1  # Num of groups of features in LayerNorm/RMSNorm.
     memory_efficient_norm: bool = False  # Whether to use norm output for backward to save activation memory. Unsupported by 'cub' timestep norm backend.
