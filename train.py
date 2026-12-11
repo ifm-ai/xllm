@@ -375,7 +375,7 @@ def main(cfg: TrainerConf):
             set_sharded_optimizer_state(model, optimizer, reloaded_optim_state_dict, cfg.dcp_for_optimizer)
             del reloaded_optim_state_dict
 
-    if cfg.optim.optimizer == "muon":
+    if cfg.optim.optimizer == "muon" or cfg.optim.adamw.roles_set():
         restore_optimizer_config(optimizer, cfg.optim)
         # Full resume uses the restored scheduler position; base-model loading
         # keeps the newly constructed schedule, including its warmup LR.
