@@ -11,7 +11,7 @@ AdamW's: the same role groups, and the default group, which holds the matrices r
 set: the optimizer's plain groups, as before.
 """
 from logging import getLogger
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from torch import nn
 
@@ -100,3 +100,14 @@ def _log(cfg: OptimConf, groups: List[Dict]):
     logger.info("roles: " + "; ".join(
         f"{g.get('role', g['algorithm'])} ({len(g['params'])} tensors): lr {g['lr']:.6g}, "
         f"eps {g.get('eps', cfg.adamw.epsilon):.6g}, weight_decay {g['weight_decay']:.6g}" for g in groups))
+
+
+def logged_lrs(optimizer, cfg: OptimConf) -> Tuple[float, Dict[str, float]]:
+    """The current lrs to log: the base group's as lr (Muon's, or standalone AdamW's default group) and, with Muon or
+    roles, every other group's as <role>_lr (adamw_lr: the default AdamW group next to Muon)."""
+    if cfg.optimizer != "muon" and not cfg.adamw.roles_set():
+        return float(optimizer.param_groups[0]["lr"]), {}
+    lrs = {group.get("role") or group["algorithm"]: float(group["lr"]) for group in optimizer.param_groups}
+    base = "muon" if cfg.optimizer == "muon" else "adamw"
+    lr = lrs.pop(base)  # standalone AdamW: the default group holds the register_muon matrices, so it always exists
+    return lr, {f"{name}_lr": value for name, value in lrs.items()}

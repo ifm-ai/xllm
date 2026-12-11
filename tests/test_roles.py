@@ -271,3 +271,22 @@ def test_roles_require_fsdp2():
         trainer(ADAMW, ddp_backend="fsdp1")
     trainer(ADAMW)
     trainer(OptimConf(optimizer="adamw", adamw=PLAIN), ddp_backend="fsdp1")  # no roles: FSDP1 is fine
+
+
+def test_logged_lrs(cpu_transport):
+    """train.py logs the base group's lr as lr: Muon's, or standalone AdamW's default group (not param_groups[0],
+    the embedding's), and each other group's as <role>_lr."""
+    from xllm.optim import build_optimizer
+    from xllm.optim.roles import logged_lrs
+    opt, _ = build_optimizer(build("moe"), ADAMW, 10, "fp32")
+    for group in opt.param_groups:
+        group["lr"] = group["initial_lr"]
+    lr, others = logged_lrs(opt, ADAMW)
+    assert opt.param_groups[0]["role"] == "embed" and lr == 2e-3
+    assert others == {"embed_lr": 6.4e-2, "router_lr": 1e-3, "affine_vector_lr": 1.6e-2, "bias_vector_lr": 8e-3,
+                      "final_norm_lr": 2e-3, "readout_lr": 2.75e-3}
+    opt = muon.build_muon(sharded("transformer"), CFG)
+    lr, others = logged_lrs(opt, CFG)
+    assert lr == 8e-3 and "muon_lr" not in others and others["embed_lr"] == 6.4e-2
+    opt, _ = build_optimizer(build("transformer"), OptimConf(optimizer="adamw", adamw=PLAIN), 10, "fp32")
+    assert logged_lrs(opt, OptimConf(optimizer="adamw", adamw=PLAIN))[1] == {}

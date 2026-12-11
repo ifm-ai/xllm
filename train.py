@@ -58,6 +58,7 @@ from xllm.utils import (
 )
 from xllm.models import build_model
 from xllm.optim import build_optimizer, rescale_grads, restore_optimizer_config
+from xllm.optim.roles import logged_lrs
 from xllm.monitor import GPUMonitor, Timings
 from xllm.metrics import MetricLogger, build_mlogger
 from xllm.health_metrics import HealthMetricCollector
@@ -531,12 +532,7 @@ def main(cfg: TrainerConf):
             aux_loss = aux_loss.item()
             aux_losses.append(aux_loss)
         grad_norms.append(grad_norm)
-        if cfg.optim.optimizer == "muon":
-            # muon and adamw, or with roles muon and one AdamW group per role
-            group_lrs = {group.get("role") or group["algorithm"]: float(group["lr"]) for group in optimizer.param_groups}
-            curr_lr = group_lrs.pop("muon")
-        else:
-            curr_lr = float(optimizer.param_groups[0]["lr"])
+        curr_lr, group_lrs = logged_lrs(optimizer, cfg.optim)  # the base group's lr, and the other groups'
         assert math.isfinite(curr_loss), f"loss is not finite:{curr_loss}"
 
         n_tokens = float(cfg.global_batch_size) * cfg.seq_len / 1e9 * state.step
@@ -544,7 +540,7 @@ def main(cfg: TrainerConf):
         optim_metrics = {
             "step": state.step,
             "lr": curr_lr,
-            **({f"{name}_lr": lr for name, lr in group_lrs.items()} if cfg.optim.optimizer == "muon" else {}),
+            **group_lrs,
             "avg_loss": reduce_scalar(curr_loss, op='mean'),
             "max_loss": reduce_scalar(curr_loss, op='max'),
         }
