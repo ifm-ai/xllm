@@ -416,7 +416,7 @@ class MovingAverageGatedAttention(nn.Module):
         nq = self.num_heads // self.num_kv_heads
         xq = rearrange(xq, 'b l (k ns) -> b l k ns', k=self.local_kv_heads)
         xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
-        xv = rearrange(xv, 'b l (k v -> b l k v', k=self.local_kv_heads)
+        xv = rearrange(xv, 'b l (k v) -> b l k v', k=self.local_kv_heads)
         qkv = rearrange(torch.cat([xq, xk, xv], dim=-1), 'b l k d -> b l (k d)')
         qkv, hx = self.cema(qkv, hx, bos_mask_curr)
         qkv = rearrange(qkv, 'b l (k d) -> b l k d', k=self.local_kv_heads)
