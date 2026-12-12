@@ -12,6 +12,7 @@ from xllm.distributed import (
     get_model_parallel_world_size,
 )
 from xllm.distributed.utils import reshape_gathered_tensor_along_specific_dim
+from xllm.health_metrics import get_active_health_collector
 from .distributed import (
     all_gather,
     all_reduce,
@@ -320,3 +321,23 @@ def fused_linear_cross_entropy_bwd(
     return _fused_linear_cross_entropy_bwd(
         loss_grad, grad_input, grad_weight, input_, weight, target, mask, class_weight, ignore_index, label_smoothing, gather_input
     )
+
+
+class FusedLinearCrossEntropyFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: Tensor, weight: Tensor, y: Tensor, mask: Optional[Tensor], recompute_logits: bool) -> Tensor:
+        collector = get_active_health_collector()
+        out = fused_linear_cross_entropy_fwd(
+            x, weight, y, mask, compute_grad=not recompute_logits,
+            collect_logits_stats=bool(collector and collector.enable_logits_stats),
+        )
+        if out.logits_stats is not None:
+            collector.record_logits_stats(*out.logits_stats)
+        saved = (x, weight, y, mask) if recompute_logits else (None, None, None, None)
+        ctx.save_for_backward(*saved, out.grad_input, out.grad_weight)
+        return out.loss
+
+    @staticmethod
+    def backward(ctx, loss_grad: Tensor):
+        x, weight, y, mask, grad_x, grad_w = ctx.saved_tensors
+        return (*fused_linear_cross_entropy_bwd(loss_grad, grad_x, grad_w, x, weight, y, mask), None, None, None)

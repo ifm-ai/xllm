@@ -6,6 +6,7 @@ import torch
 import torch.distributed as dist
 
 from xllm.config import ModelConf
+from xllm.models.blocks.llm_head import GekkoOutputLayer
 from xllm.distributed import (
     destroy_model_parallel,
     initialize_model_parallel,
@@ -263,6 +264,64 @@ def test_gain_applied_to_qkv_only():
         assert torch.equal(s_mova["router"], s_mova["norm"])
         assert torch.equal(s_mova["cema"], s_mova["norm"])
         assert torch.equal(s_mova["wq"], s_mova["wr"] * s_mova["gain"])
+    finally:
+        if created_mp:
+            destroy_model_parallel()
+        if created_pg:
+            dist.destroy_process_group()
+
+
+@requires_cuda
+@pytest.mark.parametrize("backend", ["cub", "lookback"])
+def test_gekko_output_layer_centered_rms(backend):
+    device = torch.device("cuda")
+    created_pg, created_mp = not dist.is_initialized(), not model_parallel_is_initialized()
+    if created_pg:
+        dist.init_process_group("nccl", rank=0, world_size=1, store=dist.HashStore())
+    if created_mp:
+        initialize_model_parallel(1, 1, 60)
+    try:
+        torch.manual_seed(29)
+        x0 = torch.randn(2, 16, 64, device=device, dtype=torch.bfloat16)
+        x0[:, 10:, :] *= 4.0
+        y = torch.randint(0, 32, (2, 16), device=device, dtype=torch.int64)
+        bos = torch.zeros(2, 16, device=device, dtype=torch.bool)
+        bos[:, 0], bos[0, 7] = True, True
+
+        def run(centered_rms, beta2, recomp=False, bm=bos):
+            torch.manual_seed(31)
+            layer = GekkoOutputLayer(ModelConf(
+                arch="gekko", model_dim=64, vocab_size=32, num_heads=2, timenorm_num_groups=4,
+                timenorm_beta1=0.99, timenorm_beta2=beta2, timenorm_backend=backend,
+                timenorm_centered_rms=centered_rms, recompute_logits=recomp,
+            )).to(device=device, dtype=torch.bfloat16)
+            x = x0.clone().requires_grad_(True)
+            layer.train(); loss, _ = layer(x, y, bos_mask=bm); loss.sum().backward()
+            layer.eval()
+            with torch.no_grad():
+                loss_ev, _ = layer(x0, y, bos_mask=bm)
+            return loss.detach(), loss_ev, (x.grad, layer.final_norm.weight.grad, layer.final_norm.bias.grad, layer.output.weight.grad), layer
+
+        for recomp in (False, True):
+            for bm in (None, bos):
+                lt, le, _, _ = run(True, 0.9999, recomp, bm)
+                torch.testing.assert_close(lt, le, rtol=1e-2, atol=1e-2)
+        l_slow, _, g_slow, layer_slow = run(True, 0.9999)
+        l_fast, _, g_fast, _ = run(True, 1e-6)
+        assert torch.equal(l_slow, l_fast) and all(torch.equal(a, b) for a, b in zip(g_slow, g_fast))
+
+        ref_n = TimestepDecayNorm(64, 4, beta1=0.99, beta2=0.9999, backend=backend, centered_rms=True, use_compile=False).to(device=device, dtype=torch.bfloat16)
+        ref_n.load_state_dict(layer_slow.final_norm.state_dict())
+        ref_w, x_ref = layer_slow.output.weight.detach().clone().requires_grad_(True), x0.clone().requires_grad_(True)
+        loss_ref = torch.nn.functional.cross_entropy(torch.nn.functional.linear(ref_n(x_ref, bos_mask=bos)[0], ref_w).float().view(-1, 32), y.view(-1), reduction="none").view_as(y)
+        loss_ref.sum().backward()
+        torch.testing.assert_close(l_slow, loss_ref, rtol=1e-2, atol=1e-2)
+        for a, b in zip(g_slow, (x_ref.grad, ref_n.weight.grad, ref_n.bias.grad, ref_w.grad)):
+            torch.testing.assert_close(a, b, rtol=5e-2, atol=5e-2)
+
+        lv_slow, lv_ev, _, _ = run(False, 0.9999)
+        assert not torch.allclose(lv_slow, run(False, 1e-6)[0])
+        torch.testing.assert_close(lv_slow, lv_ev, rtol=1e-2, atol=1e-2)
     finally:
         if created_mp:
             destroy_model_parallel()
