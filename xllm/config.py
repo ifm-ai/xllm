@@ -6,7 +6,6 @@ from typing import List, Dict
 import math
 import os
 import json
-import math
 
 from xllm.configuration import Config
 from xllm.distributed import (
@@ -228,6 +227,8 @@ class ModelConf(Config):
     timenorm_beta1: float = 0.999  # Used in timestep decay normalization.
     timenorm_beta2: float = 0.9999  # Used in timestep decay normalization.
     timenorm_backend: str = 'lookback'  # cub or lookback
+    timenorm_centered_rms: bool = field(default=False, kw_only=True)  # Centered-RMS TimeNorm in attention blocks and GekkoOutputLayer
+    timenorm_qkv_surprise_scale: float = field(default=0.0, kw_only=True)  # Detached bounded pre-QKV surprise gain exp(c * tanh(delta)) when > 0
     layernorm_num_groups: int = 1  # Num of groups of features in LayerNorm/RMSNorm.
     memory_efficient_norm: bool = False  # Whether to use norm output for backward to save activation memory. Unsupported by 'cub' timestep norm backend.
     norm_affine: bool = True  # Enable learnable scaling in attention/FFN input norms (plus bias for LayerNorm).
@@ -289,6 +290,12 @@ class ModelConf(Config):
         assert self.moe_expert_backend in ['sequential', 'nested', 'torch', 'te']
         assert self.moe_permutation_backend in ['torch', 'triton']
         assert self.timenorm_backend in ['cub', 'lookback']
+        assert math.isfinite(self.timenorm_qkv_surprise_scale) and self.timenorm_qkv_surprise_scale >= 0.0, \
+            f'timenorm_qkv_surprise_scale must be finite and >= 0, got {self.timenorm_qkv_surprise_scale}'
+        if self.timenorm_qkv_surprise_scale > 0.0:
+            assert self.timenorm_centered_rms, 'timenorm_qkv_surprise_scale requires timenorm_centered_rms=True'
+        if self.timenorm_centered_rms:
+            assert not self.fused_block, 'fused_block does not support timenorm_centered_rms'
         assert self.causal_conv_backend in ['fla', 'triton']
         assert self.cema_backend in ['cub', 'seq']
 

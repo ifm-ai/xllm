@@ -86,6 +86,9 @@ class MovingAverageGatedAttention(nn.Module):
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
+        *,
+        timenorm_centered_rms: bool = False,
+        timenorm_qkv_surprise_scale: float = 0.0,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -133,7 +136,9 @@ class MovingAverageGatedAttention(nn.Module):
         self.timenorm = TimestepDecayNorm(
             mdim, timenorm_num_groups, timenorm_beta1, timenorm_beta2,
             eps=timenorm_eps * stream_eps_scale, backend=timenorm_backend,
-            memory_efficient=memory_efficient_norm
+            memory_efficient=memory_efficient_norm,
+            centered_rms=timenorm_centered_rms,
+            qkv_surprise_scale=timenorm_qkv_surprise_scale,
         )
 
         self.cema = MultiHeadComplexEMA(
@@ -424,10 +429,12 @@ class MovingAverageGatedAttention(nn.Module):
             bos_mask_curr = None
 
         # B x L x D
-        x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
+        x, prev_count, prev_mean, prev_var, g_qkv = self.timenorm(
+            x, bos_mask_curr, prev_count, prev_mean, prev_var, return_gain=True,
+        )
         cema, hx = self.cema(x, hx, bos_mask_curr)
 
-        v = self.wv(x)
+        v = self.wv(self.timenorm.apply_gain(x, g_qkv))
         # B x L x V/TP
         if self.causal_conv:
             output_final_state = cache is not None or should_send_to_next()
@@ -447,8 +454,9 @@ class MovingAverageGatedAttention(nn.Module):
 
         # B x L x D
         mx = gather_copy_model_parallel_region(mx)
-        xq = self.wq(mx)
-        xk = self.wk(mx)
+        mx_qkv = self.timenorm.apply_gain(mx, g_qkv)
+        xq = self.wq(mx_qkv)
+        xk = self.wk(mx_qkv)
 
         # qk-norm
         sq = self.query_norm(xq)

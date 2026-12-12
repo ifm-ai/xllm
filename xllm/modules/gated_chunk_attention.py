@@ -80,6 +80,9 @@ class GatedChunkAttention(nn.Module):
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
+        *,
+        timenorm_centered_rms: bool = False,
+        timenorm_qkv_surprise_scale: float = 0.0,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -122,7 +125,9 @@ class GatedChunkAttention(nn.Module):
         self.timenorm = TimestepDecayNorm(
             mdim, timenorm_num_groups, timenorm_beta1, timenorm_beta2,
             eps=timenorm_eps * stream_eps_scale, backend=timenorm_backend,
-            memory_efficient=memory_efficient_norm
+            memory_efficient=memory_efficient_norm,
+            centered_rms=timenorm_centered_rms,
+            qkv_surprise_scale=timenorm_qkv_surprise_scale,
         )
 
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
@@ -427,7 +432,9 @@ class GatedChunkAttention(nn.Module):
             bos_mask_curr = None
 
         # B x L x D/TP
-        x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
+        x, prev_count, prev_mean, prev_var, g_qkv = self.timenorm(
+            x, bos_mask_curr, prev_count, prev_mean, prev_var, return_gain=True,
+        )
 
         # awm gate
         prev_length = prev_akk.shape[2] if prev_akk is not None else 0
@@ -435,19 +442,20 @@ class GatedChunkAttention(nn.Module):
 
         # B x L x D
         mx = gather_copy_model_parallel_region(x)
+        mx_qkv = self.timenorm.apply_gain(mx, g_qkv)
 
         output_final_state = cache_conv is not None or should_send_to_next()
         # B x L x Q/TP
         xq, conv_state_q = self.q_conv(
-            self.wq(mx), conv_state_q, bos_mask_curr, output_final_state, deterministic
+            self.wq(mx_qkv), conv_state_q, bos_mask_curr, output_final_state, deterministic
         )
         # B x L x K/TP
         xk, conv_state_k = self.k_conv(
-            self.wk(mx), conv_state_k, bos_mask_curr, output_final_state, deterministic
+            self.wk(mx_qkv), conv_state_k, bos_mask_curr, output_final_state, deterministic
         )
         # B x L x V/TP
         v, conv_state_v = self.v_conv(
-            self.wv(mx), conv_state_v, bos_mask_curr, output_final_state, deterministic
+            self.wv(mx_qkv), conv_state_v, bos_mask_curr, output_final_state, deterministic
         )
 
         # qk-norm
