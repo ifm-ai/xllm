@@ -92,10 +92,6 @@ class TransformerOutputLayer(nn.Module):
         x = self.final_norm(x)
         if not self.final_norm.gather_input:
             x = gather_copy_model_parallel_region(x)
-        if self.training:
-            assert y is not None
-            return FusedLinearCrossEntropyFunction.apply(x, self.output.weight, y, mask, self.recompute_logits), None
-
         logits = self.output(x).float()
         collector = get_active_health_collector()
         if collector is not None and collector.enable_logits_stats and y is not None:
