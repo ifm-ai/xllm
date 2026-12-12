@@ -24,7 +24,6 @@ class GekkoBlock(nn.Module):
         self.recompute_awk = cfg.recompute_awk
         self.recompute_fc1_out = cfg.recompute_fc1_out
         self.recompute_fc3_out = cfg.recompute_fc3_out
-        self.apply_causal_conv = cfg.apply_conv_in_sca,
         self.apply_rmsnorm = cfg.apply_rmsnorm
         self.rmsnorm_eps = cfg.rmsnorm_eps
 
@@ -45,10 +44,6 @@ class GekkoBlock(nn.Module):
             cema_backend=cfg.cema_backend,
             cema_residual=cfg.cema_residual,
             sca_backend=cfg.sca_backend,
-            apply_causal_conv=cfg.apply_conv_in_sca,
-            causal_conv_width=cfg.causal_conv_width,
-            causal_conv_backend=cfg.causal_conv_backend,
-            causal_conv_weight_normalization=cfg.causal_conv_weight_normalization,
             dropout=cfg.dropout,
             attention_dropout=cfg.attention_dropout,
             hidden_dropout=cfg.hidden_dropout,
@@ -99,8 +94,7 @@ class GekkoBlock(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor],
-                              Tensor, Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             raise NotImplementedError
@@ -120,15 +114,13 @@ class GekkoBlock(nn.Module):
         n_kv_heads = self.mega.num_kv_heads
         apply_bias_term = self.mega.apply_bias_term
         fgate = self.mega.awm_forget_gate
-        apply_causal_conv = self.mega.causal_conv
-        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         attn_act_func = self.mega.attn_act_func
         ffn_hidden_dim = self.nffn.hidden_dim
         swiglu = self.nffn.swiglu
         # MEGA
         mega_params = mega_num_params(
             model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            fgate, conv_width, apply_bias_term, self.residual_func, self.residual_heads
+            fgate, apply_bias_term, self.residual_func, self.residual_heads
         )
         # FFN
         ffn_params = ffn_num_params(
@@ -145,15 +137,13 @@ class GekkoBlock(nn.Module):
         v_head_dim = self.mega.v_head_dim
         n_heads = self.mega.num_heads
         n_kv_heads = self.mega.num_kv_heads
-        apply_causal_conv = self.mega.causal_conv
-        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         attn_act_func = self.mega.attn_act_func
 
         # TFLoPs
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + mega_non_matmul_flops_per_token(
-            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            conv_width, self.residual_func, self.residual_heads
+            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim,
+            n_heads, n_kv_heads, self.residual_func, self.residual_heads
         )
 
         return tflops_per_token
@@ -161,11 +151,12 @@ class GekkoBlock(nn.Module):
 
 def mega_num_params(
     model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-    fgate, conv_width, apply_bias_term, residual_func, residual_heads
+    fgate, apply_bias_term, residual_func, residual_heads
 ):
     # MEGA
     mega_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
-    cema_params = model_dim * cema_ndim * 4 + model_dim
+    cdim = n_heads * head_dim + n_kv_heads * (head_dim + v_head_dim)
+    cema_params = cdim * cema_ndim * 4 + cdim
     # AWM forget gate
     if fgate:
         mega_params += (model_dim + 2) * n_kv_heads * head_dim
@@ -176,17 +167,14 @@ def mega_num_params(
         mega_params += n_heads * v_head_dim
     # residual
     mega_params += num_params_in_residual(residual_func, model_dim, residual_heads, n_heads * v_head_dim)
-    # conv params
-    conv_params = conv_width * n_kv_heads * v_head_dim
     # norm params
     norm_params = model_dim * 2 + head_dim * (n_heads + n_kv_heads)
 
-    return mega_params + cema_params + conv_params + norm_params
+    return mega_params + cema_params + norm_params
 
 
 def mega_non_matmul_flops_per_token(
-    chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-    conv_width, residual_func, residual_heads
+    chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, residual_func, residual_heads
 ):
     qdim = n_heads * head_dim
     kdim = n_kv_heads * head_dim
@@ -194,8 +182,6 @@ def mega_non_matmul_flops_per_token(
     hdim = n_heads * v_head_dim
     # norm flops
     norm_flops = model_dim * 8 + hdim * 2 + qdim + kdim
-    # conv flops
-    conv_flops = conv_width * vdim * 2
     # SCA flops
     if attn_act_func == 'softmax':
         tflops_per_token = (qdim + hdim) * chunk_size * 1.5
@@ -209,5 +195,5 @@ def mega_non_matmul_flops_per_token(
     # TODO
     res_flops = 0.0
 
-    tflops_per_token += norm_flops + conv_flops + res_flops
+    tflops_per_token += norm_flops + res_flops
     return tflops_per_token

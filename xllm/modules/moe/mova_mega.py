@@ -67,12 +67,8 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         dropout: float = 0.0,
         attention_dropout: float = 0.0,
         hidden_dropout: float = 0.0,
-        cema_backend: str = 'cub',
-        cema_residual: bool = True,
-        apply_causal_conv: bool = False,
-        causal_conv_width: int = 4,
-        causal_conv_backend: str = 'triton',
-        causal_conv_weight_normalization: bool = True,
+        cema_backend: str = 'seq',
+        cema_residual: bool = False,
         sca_backend: str = 'xattn',
         value_backend: str = 'torch',
         permutation_backend: str = 'triton',
@@ -106,7 +102,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         self.rope_head_dim = self.head_dim if rope_head_dim is None else rope_head_dim
         self.attn_act_func = attn_act_func
         self.apply_bias_term = apply_bias_term
-        self.causal_conv = apply_causal_conv
         self.n_values = num_values
         self.topk = num_activated_values
 
@@ -123,7 +118,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         self.timenorm_backend = timenorm_backend
         self.cema_backend = cema_backend
         self.cema_residual = cema_residual
-        self.causal_conv_backend = causal_conv_backend
         self.sca_backend = sca_backend
         self.attn_gate_fn = attn_gate_func
         self.awm_forget_gate = awm_forget_gate
@@ -200,15 +194,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             parallel_output=True,
             init_method=init_fn
         )
-        # v shortconv
-        self.v_conv = CausalConv1d(
-            vdim,
-            causal_conv_width,
-            bias=False,
-            apply_weight_normalization=causal_conv_weight_normalization,
-            activation=None,
-            backend=causal_conv_backend,
-        ) if apply_causal_conv else None
 
         # qk-norm
         self.query_norm = GroupRMSNorm(
@@ -334,15 +319,14 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor],
-                              Tensor, Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
         load_balancing_type: Optional[str] = None
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         bsz, seq_len, _ = x.size()
         residual = x
 
         if cache is not None:
-            cache_sca, cache_awk, cache_norm, hx, conv_state_v = cache
+            cache_sca, cache_awk, cache_norm, hx = cache
             prev_count, prev_mean, prev_var = cache_norm
             prev_sk, prev_v, kv_count = cache_sca
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = cache_awk
@@ -350,7 +334,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             prev_count = self._receive_prev_count(x, bos_mask)
             prev_tensor = self._receive_prev_tensors(x)
             (
-                prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk,
+                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk,
                 prev_v, memory, log_norm_term, prev_ag
             ) = self._unpack_prev_tensors(x, prev_tensor)
             kv_count = None
@@ -359,7 +343,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             prev_count, prev_mean, prev_var = None, None, None
             prev_sk, prev_v, kv_count = None, None, None
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = None, None, None, None, None
-            cache_sca, cache_awk, cache_norm, hx, conv_state_v = None, None, None, None, None
+            cache_sca, cache_awk, cache_norm, hx = None, None, None, None
 
         if bos_mask is not None:
             full_length = bos_mask.shape[1]
@@ -395,12 +379,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         v = F.silu(self.wv(permuted_sx, group_sizes))
         # permute xv
         v = fused_permute_y(sorted_indices, v, routing_scores, bsz, seq_len, self.topk, self.permutation_backend)
-        # B x L x V/TP
-        if self.causal_conv:
-            output_final_state = cache is not None or should_send_to_next()
-            v, conv_state_v = self.v_conv(
-                v, conv_state_v, bos_mask_curr, output_final_state, deterministic
-            )
 
         # B x L x D
         mx = self.cema_norm(cema)
@@ -446,7 +424,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         if cache is not None:
             cache_norm = (prev_count.detach(), prev_mean.detach(), prev_var.detach())
             hx = hx.detach()
-            conv_state_v = conv_state_v.detach() if self.causal_conv else None
             prev_sk = prev_sk.detach()
             prev_v = prev_v.detach()
             prev_aqk = prev_aqk.detach()

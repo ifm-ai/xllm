@@ -27,7 +27,6 @@ class GekkoMoVABlock(nn.Module):
         self.recompute_awk = cfg.recompute_awk
         self.recompute_fc1_out = cfg.recompute_fc1_out
         self.recompute_fc3_out = cfg.recompute_fc3_out
-        self.apply_causal_conv = cfg.apply_conv_in_sca
         self.apply_rmsnorm = cfg.apply_rmsnorm
         self.rmsnorm_eps = cfg.rmsnorm_eps
 
@@ -52,10 +51,6 @@ class GekkoMoVABlock(nn.Module):
             cema_residual=cfg.cema_residual,
             value_backend=cfg.mova_backend,
             permutation_backend=cfg.moe_permutation_backend,
-            apply_causal_conv=cfg.apply_conv_in_sca,
-            causal_conv_width=cfg.causal_conv_width,
-            causal_conv_backend=cfg.causal_conv_backend,
-            causal_conv_weight_normalization=cfg.causal_conv_weight_normalization,
             dropout=cfg.dropout,
             attention_dropout=cfg.attention_dropout,
             hidden_dropout=cfg.hidden_dropout,
@@ -117,9 +112,8 @@ class GekkoMoVABlock(nn.Module):
         attn_stability_control: int = 0,
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
-        Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-        Tuple[Tensor, Tensor, Tensor],
-        Tensor, Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
+                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             raise NotImplementedError
@@ -144,8 +138,6 @@ class GekkoMoVABlock(nn.Module):
         n_kv_heads = self.mega.num_kv_heads
         apply_bias_term = self.mega.apply_bias_term
         fgate = self.mega.awm_forget_gate
-        apply_causal_conv = self.mega.causal_conv
-        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         n_values = self.mega.n_values
         n_activated_values = self.mega.topk
         attn_act_func = self.mega.attn_act_func
@@ -157,7 +149,7 @@ class GekkoMoVABlock(nn.Module):
         # MEGA
         total_mega_params, activated_mega_params = mega_mova_num_params(
             model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            fgate, conv_width, n_values, n_activated_values, apply_bias_term,
+            fgate, n_values, n_activated_values, apply_bias_term,
             self.residual_func, self.residual_heads
         )
 
@@ -179,15 +171,13 @@ class GekkoMoVABlock(nn.Module):
         v_head_dim = self.mega.v_head_dim
         n_heads = self.mega.num_heads
         n_kv_heads = self.mega.num_kv_heads
-        apply_causal_conv = self.mega.causal_conv
-        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         attn_act_func = self.mega.attn_act_func
 
         # TFLoPs
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + mega_non_matmul_flops_per_token(
-            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            conv_width, self.residual_func, self.residual_heads
+            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim,
+            n_heads, n_kv_heads, self.residual_func, self.residual_heads
         )
 
         return tflops_per_token
@@ -195,11 +185,12 @@ class GekkoMoVABlock(nn.Module):
 
 def mega_mova_num_params(
     model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-    fgate, conv_width, n_values, n_activated_values, apply_bias_term, residual_func, residual_heads
+    fgate, n_values, n_activated_values, apply_bias_term, residual_func, residual_heads
 ):
     # MEGA: wq, wk, wr (the value projection is routed and counted below)
     mega_params = model_dim * (n_heads * (head_dim + v_head_dim) + n_kv_heads * head_dim)
-    cema_params = model_dim * cema_ndim * 4 + model_dim
+    cdim = n_heads * head_dim + n_kv_heads * (head_dim + v_head_dim)
+    cema_params = cdim * cema_ndim * 4 + cdim
     # AWM forget gate
     if fgate:
         mega_params += (model_dim + 2) * n_kv_heads * head_dim
@@ -215,12 +206,10 @@ def mega_mova_num_params(
     router_params = model_dim * n_values
     # residual
     mega_params += num_params_in_residual(residual_func, model_dim, residual_heads, n_heads * v_head_dim)
-    # conv params
-    conv_params = conv_width * n_kv_heads * v_head_dim
     # norm params
     norm_params = model_dim * 2 + head_dim * (n_heads + n_kv_heads)
 
-    activated_params = mega_params + cema_params + conv_params + norm_params + activated_value_params + router_params
-    total_params = mega_params + cema_params + conv_params + norm_params + routed_value_params + router_params
+    activated_params = mega_params + cema_params + norm_params + activated_value_params + router_params
+    total_params = mega_params + cema_params + norm_params + routed_value_params + router_params
 
     return total_params, activated_params

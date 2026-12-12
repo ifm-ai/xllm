@@ -67,8 +67,8 @@ class MovingAverageGatedAttention(nn.Module):
         dropout: float = 0.0,
         attention_dropout: float = 0.0,
         hidden_dropout: float = 0.0,
-        cema_backend: str = 'cub',
-        cema_residual: bool = True,
+        cema_backend: str = 'seq',
+        cema_residual: bool = False,
         sca_backend: str = 'xattn',
         timenorm_num_groups: Optional[int] = None,
         timenorm_beta1: float = 0.999,
@@ -290,28 +290,23 @@ class MovingAverageGatedAttention(nn.Module):
         bsz, seq_len, _ = x.size()
         n_groups = self.timenorm.groups_per_partition
         ndim = self.cema.ndim
-        dim = self.local_mdim
-        width = self.v_conv.kernel_size - 1 if self.causal_conv else 0
-        cdim = width * self.local_kv_heads * self.v_head_dim
+        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim + self.v_head_dim)
         csize = self.chunk_size
         sdim = self.local_kv_heads * (self.head_dim * 3 + self.v_head_dim)
         adim = self.local_kv_heads * (self.head_dim * self.v_head_dim + self.head_dim + (self.head_dim if self.awm_forget_gate else 0))
         prev_tensor = torch.empty(
-            (bsz, n_groups * 2 + dim * ndim * 2 + cdim + csize * sdim + adim),
+            (bsz, n_groups * 2 + cdim * ndim * 2 + csize * sdim + adim),
             dtype=torch.float32, device=x.device, requires_grad=self.training
         )
         prev_tensor = recv_from_prev_context_parallel_region(prev_tensor)
         return prev_tensor
 
     def _pack_prev_tensors(
-        self, prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
+        self, prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
     ):
         # B x D x N x 2 -> B x (D*N*2)
         h = _c2r(hx).flatten(1)
         tensors = [prev_mean, prev_var, h]
-        if self.causal_conv:
-            conv_v = conv_state_v.flatten(1)
-            tensors.append(conv_v)
         k1 = prev_sk.flatten(1)
         k2 = prev_aqk.flatten(1)
         k3 = prev_akk.flatten(1)
@@ -330,23 +325,20 @@ class MovingAverageGatedAttention(nn.Module):
         bsz = x.size(0)
         n_groups = self.timenorm.groups_per_partition
         ndim = self.cema.ndim
-        dim = self.local_mdim
-        width = self.v_conv.kernel_size - 1 if self.causal_conv else 0
+        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim + self.v_head_dim)
         csize = self.chunk_size
         n_kv_heads = self.local_kv_heads
         kdim = self.head_dim
         vdim = self.v_head_dim
-        conv_v_size = width * n_kv_heads * vdim
         ksize = csize * n_kv_heads * kdim
         vsize = csize * n_kv_heads * vdim
         agsize = n_kv_heads * kdim if self.awm_forget_gate else 0
         msize = n_kv_heads * kdim * vdim
         lntsize = n_kv_heads * kdim
-        prev_mean, prev_var, hx, conv_v, prev_sk, prev_aqk, prev_akk, prev_v, mem, lnt, prev_ag = torch.split(
-            prev_tensor, [n_groups, n_groups, 2 * dim * ndim, conv_v_size, ksize, ksize, ksize, vsize, msize, lntsize, agsize], dim=-1
+        prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, mem, lnt, prev_ag = torch.split(
+            prev_tensor, [n_groups, n_groups, 2 * cdim * ndim, ksize, ksize, ksize, vsize, msize, lntsize, agsize], dim=-1
         )
-        hx = _r2c(hx.view(bsz, dim, ndim, 2))
-        conv_v = conv_v.view(bsz, width, n_kv_heads * vdim).to(x) if self.causal_conv else None
+        hx = _r2c(hx.view(bsz, cdim, ndim, 2))
         prev_sk = prev_sk.view(bsz, csize, n_kv_heads, kdim).to(x)
         prev_aqk = prev_aqk.view(bsz, n_kv_heads, csize, kdim).to(x)
         prev_akk = prev_akk.view(bsz, n_kv_heads, csize, kdim).to(x)
@@ -354,7 +346,7 @@ class MovingAverageGatedAttention(nn.Module):
         mem = mem.view(bsz, n_kv_heads, kdim, vdim).to(x)
         lnt = lnt.view(bsz, n_kv_heads, kdim)
         prev_ag = prev_ag.view(bsz, n_kv_heads, kdim) if self.awm_forget_gate else None
-        return prev_mean, prev_var, hx, conv_v, prev_sk, prev_aqk, prev_akk, prev_v, mem, lnt, prev_ag
+        return prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, mem, lnt, prev_ag
 
     def forward(
         self,

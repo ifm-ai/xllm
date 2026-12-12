@@ -80,8 +80,7 @@ class Gekko(XLLModel):
         deterministic: bool = True,
         cache: Optional[Tuple[List[Tuple[Tuple[Tensor, Tensor, int],
                                          Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                                         Tuple[Tensor, Tensor, Tensor],
-                                         Tensor, Tensor]],
+                                         Tuple[Tensor, Tensor, Tensor], Tensor]],
                               Tuple[Tensor, Tensor, Tensor],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
     ):
