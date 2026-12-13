@@ -107,9 +107,17 @@ def group_hparams(cfg: OptimConf, algorithm: str) -> dict:
     return {"lr": a.lr, "betas": (a.beta1, a.beta2), "weight_decay": a.weight_decay}
 
 
-def muon_group(cfg: OptimConf, params: list) -> dict:
-    """The Muon matrices' param group, at optim.muon's values. Muon has no roles: one group, one set of values."""
-    return dict(params=params, algorithm="muon", **group_hparams(cfg, "muon"))
+def muon_group(cfg: OptimConf, params: list, lr: float | None = None, weight_decay: float | None = None,
+               adjust_lr: str | None = None, role: str | None = None) -> dict:
+    """A Muon param group at optim.muon's values; lr / weight_decay / adjust_lr replace them when given. role: the
+    Muon role's name (--optim.muon.<role>.*); None: the base group, which has no role key."""
+    group = dict(params=params, algorithm="muon", **group_hparams(cfg, "muon"))
+    for key, value in (("lr", lr), ("weight_decay", weight_decay), ("adjust_lr", adjust_lr)):
+        if value is not None:
+            group[key] = value
+    if role is not None:
+        group["role"] = role
+    return group
 
 
 def adamw_group(cfg: OptimConf, params: list, lr: float | None = None, eps: float | None = None,
@@ -135,12 +143,17 @@ class Muon(Optimizer):
                  mesh: DeviceMesh, cfg: OptimConf, tp_group: dist.ProcessGroup | None = None,
                  param_groups: list[dict] | None = None):
         """specs[i]: muon_params[i]'s Blocks (register_muon); tp_group: the TP group, if any (params are then TP-local).
-        param_groups: the optimizer's groups, the Muon group (of muon_params) first; roles build one per role
-        (xllm/optim/roles.py). Default: the Muon group and one AdamW group, at the configured values."""
+        param_groups: the optimizer's groups, the Muon groups first: together they hold muon_params, each once; roles
+        build one per role (xllm/optim/roles.py). Default: the Muon group and one AdamW group, at the configured
+        values. The Muon groups share one plan: one all-to-all and Newton-Schulz pass over all of them per step."""
         if param_groups is None:
             param_groups = [muon_group(cfg, muon_params), adamw_group(cfg, adamw_params)]
-        assert param_groups[0]["algorithm"] == "muon" and len(param_groups[0]["params"]) == len(muon_params)
         super().__init__(param_groups, {"eps": cfg.adamw.epsilon})
+        self.index = {id(p): i for i, p in enumerate(muon_params)}  # param -> its place in the plan
+        grouped = [id(p) for g in self.param_groups if g["algorithm"] == "muon" for p in g["params"]]
+        assert self.param_groups[0]["algorithm"] == "muon" and sorted(grouped) == sorted(self.index), \
+            "the Muon groups must come first and hold muon_params, each once"
+        self.muon_params = muon_params
         self._ranks(mesh, tp_group)
         self.w = [_local(p) for p in muon_params]  # shards: weights, momenta (state, from the first gradient), directions
         self.m: list[Tensor | None] = [None] * len(muon_params)
@@ -149,8 +162,7 @@ class Muon(Optimizer):
 
     def load_state_dict(self, state_dict: dict):
         super().load_state_dict(state_dict)
-        self.m = [_local(self.state[p]["momentum"]) if "momentum" in self.state[p] else None
-                  for p in self.param_groups[0]["params"]]
+        self.m = [_local(self.state[p]["momentum"]) if "momentum" in self.state[p] else None for p in self.muon_params]
 
     def _ranks(self, mesh: DeviceMesh, tp_group: dist.ProcessGroup | None):
         """The process group over the dp x TP plane that shards a weight, my rank in it, each rank's (dp index, tp index)."""
@@ -223,17 +235,21 @@ class Muon(Optimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        muon_groups = [group for group in self.param_groups if group["algorithm"] == "muon"]
+        if muon_groups:
+            self._muon_step(muon_groups)
         for group in self.param_groups:
-            if group["algorithm"] == "muon":
-                self._muon_step(group)
-            else:
+            if group["algorithm"] != "muon":
                 self._adamw_step(group)
         return loss
 
-    def _muon_step(self, group: dict):
+    def _muon_step(self, groups: list[dict]):
+        """Momentum per group, one Newton-Schulz pass over every Muon weight, then each group's update."""
         eps = NS_EPS
-        live = [i for i, p in enumerate(group["params"]) if p.grad is not None]
-        self._momentum(group, live)
+        live = []  # [g]: the plan indices of group g's params with a gradient
+        for group in groups:
+            live.append([self.index[id(p)] for p in group["params"] if p.grad is not None])
+            self._momentum(group, live[-1])
         gather = None
         if self.has_remote:  # my slices of the remote blocks go to their owners while the local blocks are done
             xllm_ops.batched_copy_(self.mine_packed, self.mine)
@@ -251,19 +267,21 @@ class Muon(Optimizer):
             xllm_ops.batched_copy_(self.theirs_packed, self.theirs)  # and back the way they came
             dist.all_to_all_single(self.mine_buf, self.theirs_buf, self.mine_sizes, self.theirs_sizes, group=self.group)
             xllm_ops.batched_copy_(self.mine, self.mine_packed)
-        self._update(group, live)
+        for group, group_live in zip(groups, live):
+            self._update(group, group_live)
 
     def _momentum(self, group: dict, live: list[int]):
-        """m <- mu m + g on the shards (fp32); the bf16 directions (Nesterov: g + mu m) into u, for the params with a
-        gradient (live). No gradient: zeros, no state, no decay (as with AdamW); the plan stays fixed."""
-        params = group["params"]
-        for i, p in enumerate(params):
+        """m <- mu m + g on the shards (fp32); the bf16 directions (Nesterov: g + mu m) into u, for the group's params
+        with a gradient (live: their plan indices). No gradient: zeros, no state, no decay (as with AdamW); the plan
+        stays fixed."""
+        for p in group["params"]:
+            i = self.index[id(p)]
             if p.grad is None:
                 self.u[i].zero_()
             elif self.m[i] is None:
                 self.state[p]["momentum"] = torch.zeros_like(p, dtype=torch.float32)
                 self.m[i] = _local(self.state[p]["momentum"])
-        xllm_ops.muon_momentum_([self.m[i] for i in live], [_local(params[i].grad) for i in live],
+        xllm_ops.muon_momentum_([self.m[i] for i in live], [_local(self.muon_params[i].grad) for i in live],
                                 [self.u[i] for i in live], group["momentum"], group["nesterov"])
 
     def _update(self, group: dict, live: list[int]):
@@ -319,14 +337,39 @@ def _buffer(views: list[list[Tensor]]) -> tuple[list[Tensor], Tensor, list[Tenso
     return flat, buf, packed, [sum(t.numel() for t in ts) for ts in views]
 
 
+def _with_routers(model: nn.Module, muon_params: list, specs: list, names: list, muon_role_of: dict):
+    """optim.router_optimizer=muon: the weights with the router AdamW role join Muon as one matrix each, in the router
+    Muon role, the model untouched. Returns the Muon params, specs, names (in the model's order), the AdamW params and
+    the Muon roles."""
+    from .muon_spec import muon_spec
+    from .roles import param_roles
+    role_of = param_roles(model)
+    names_of = {id(p): name_pattern(n) for n, p in model.named_parameters()}
+    routers = {id(p) for p in model.parameters() if role_of[id(p)] == "router"}
+    if not routers:
+        raise ValueError("optim.router_optimizer=muon, but the model has no router (num_experts / num_values = 0).")
+    registered = {id(p): (spec, name) for p, spec, name in zip(muon_params, specs, names)}
+    registered |= {i: (muon_spec(tp_dim=1), names_of[i]) for i in routers}
+    muon_params = [p for p in model.parameters() if id(p) in registered]
+    adamw_params = [p for p in model.parameters() if id(p) not in registered]
+    return (muon_params, [registered[id(p)][0] for p in muon_params], [registered[id(p)][1] for p in muon_params],
+            adamw_params, muon_role_of | {i: "router" for i in routers})
+
+
 def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
     """The model must be wrapped with FSDP2; Muon works over the shard dimension of the mesh its parameters live on.
-    With --optim.adamw.<role>.* set, AdamW steps one group per role (xllm/optim/roles.py) and Muon its matrices at
-    optim.muon's values; unset: the two plain groups."""
+    With --optim.adamw.<role>.* or --optim.muon.<role>.* set, or the routers in Muon (optim.router_optimizer=muon),
+    AdamW and Muon step one group per role (xllm/optim/roles.py), Muon's groups over one plan; unset: the two plain
+    groups."""
     from xllm.distributed import get_model_parallel_group, get_model_parallel_world_size
     from xllm.modules.model_parallel import ColumnParallelLinear, RowParallelLinear
     tp = get_model_parallel_world_size()
     muon_params, specs, names, adamw_params = split_muon_params(model)
+    from .muon_spec import muon_roles
+    muon_role_of = muon_roles(model)
+    if cfg.router_optimizer == "muon":  # the routers ([E, d], split over TP along d) move from AdamW into Muon
+        muon_params, specs, names, adamw_params, muon_role_of = _with_routers(
+            model, muon_params, specs, names, muon_role_of)
     if not muon_params or not hasattr(muon_params[0], "device_mesh"):
         raise ValueError("Muon requires a model wrapped with FSDP2 and at least one registered weight.")
     seen = set()
@@ -346,9 +389,9 @@ def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
         logger.warning(f"Muon: unregistered weights use AdamW: {dict(missed)}")
     mesh = muon_params[0].device_mesh
     groups = None  # the two plain groups
-    if cfg.adamw.roles_set():
+    if cfg.adamw.roles_set() or cfg.muon.roles_set() or cfg.router_optimizer == "muon":
         from .roles import param_groups
-        groups = param_groups(model, cfg, muon_params, adamw_params)
+        groups = param_groups(model, cfg, muon_params, adamw_params, muon_role_of)
     optimizer = Muon(muon_params, specs, adamw_params, mesh if mesh.ndim == 1 else mesh["dp"], cfg,
                      tp_group=get_model_parallel_group() if tp > 1 else None, param_groups=groups)
     logger.info(f"Muon: {len(muon_params)} matrices / {len(optimizer.blocks)} blocks / "

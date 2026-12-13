@@ -132,7 +132,7 @@ def test_a_muon_weight_with_a_role_is_rejected(cpu_transport):
     readout = next(m for m in model.modules()
                    if getattr(m, "weight", None) is not None and tags.get(id(m.weight)) == "readout")
     register_muon(readout, tp_dim=None)
-    with pytest.raises(ValueError, match="must carry no role"):
+    with pytest.raises(ValueError, match="must carry no AdamW role"):
         muon.build_muon(model, CFG)
 
 

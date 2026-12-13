@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.optim import AdamW
 
-from xllm.config import AdamWRoleConf, OptimConf
+from xllm.config import AdamWRoleConf, MuonRoleConf, OptimConf
 from .lr_scheduler import build_lr_scheduler
 
 
@@ -54,20 +54,22 @@ def restore_optimizer_config(optimizer, cfg: OptimConf):
     Loading the optimizer alone restores checkpoint values. Training calls this
     after loading state; the scheduler separately determines the current LRs.
     Standalone AdamW without roles retains upstream's existing resume behavior.
-    With per-role AdamW values (optim.adamw.<role>.*), an AdamW group's values are its role's; the Muon group is
-    optim.muon's. cfg carries the roles, so a resume cannot lose them.
+    With per-role values (optim.adamw.<role>.*, optim.muon.<role>.*), a group's values are its role's; the base
+    Muon group is optim.muon's. cfg carries the roles, so a resume cannot lose them.
     """
     if cfg.optimizer != "muon" and not cfg.adamw.roles_set():
         return
     from .muon import adamw_group, muon_group
     for group in optimizer.param_groups:
         if group["algorithm"] == "muon":
-            configured = muon_group(cfg, [])
+            r = getattr(cfg.muon, group["role"]) if "role" in group else MuonRoleConf()
+            configured = muon_group(cfg, [], lr=r.lr, weight_decay=r.weight_decay, adjust_lr=r.adjust_lr,
+                                    role=group.get("role"))
             configured["eps"] = cfg.adamw.epsilon  # Muon's Newton-Schulz eps
         else:
             r = getattr(cfg.adamw, group["role"], AdamWRoleConf()) if "role" in group else AdamWRoleConf()
             configured = adamw_group(cfg, [], lr=r.lr, eps=r.epsilon, weight_decay=r.weight_decay)
-        values = {key: value for key, value in configured.items() if key not in ("params", "algorithm")}
+        values = {key: value for key, value in configured.items() if key not in ("params", "algorithm", "role")}
         values["initial_lr"] = values.pop("lr")
         changed = {key: (group.get(key), value) for key, value in values.items() if group.get(key) != value}
         if changed:

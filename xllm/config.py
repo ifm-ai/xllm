@@ -133,6 +133,14 @@ class AdamWConf(Config):
 
 
 @dataclass
+class MuonRoleConf(Config):
+    """One Muon role's values. None: the configured optim.muon.* one."""
+    lr: Optional[float] = None  # In place of optim.muon.lr
+    weight_decay: Optional[float] = None  # In place of optim.muon.weight_decay; 0 turns it off
+    adjust_lr: Optional[str] = None  # In place of optim.muon.adjust_lr: spectral_norm, rms_norm or none
+
+
+@dataclass
 class MuonConf(Config):
     # Muon: the linear weights in the blocks (optimizer=muon). Defaults = the gekko4-0.9B recipe (lr 1e-3, wd 0.1,
     # Kimi rms_norm scale, no Nesterov): best of the 16.8M-token-batch lr x wd sweeps.
@@ -142,11 +150,33 @@ class MuonConf(Config):
     adjust_lr: str = "rms_norm"  # update scale: spectral_norm sqrt(fan_out / fan_in), rms_norm 0.2 sqrt(max(fan_out, fan_in)), or none (1)
     scale_shape: str = "block"  # shape whose fans give adjust_lr's scale: block (each Newton-Schulz block, e.g. one head) or whole (the whole weight)
     weight_decay: float = 0.1  # decoupled weight decay
+    # Per-role values: modules tag some Muon weights with a role (register_muon(role=...), xllm/optim/muon_spec.py);
+    # Muon then steps one param group per role, at the values above unless the role replaces them, over the same
+    # Newton-Schulz plan. All unset: one Muon group, as before.
+    router: MuonRoleConf = field(default_factory=MuonRoleConf)  # the MoE / MoVA routers' weights, with optim.router_optimizer=muon
+    routed_expert: MuonRoleConf = field(default_factory=MuonRoleConf)  # the routed experts' weight1/2/3 (not the shared experts)
+    mova_expert: MuonRoleConf = field(default_factory=MuonRoleConf)  # MoVA's value experts (wv)
+
+    def roles(self) -> Dict[str, "MuonRoleConf"]:
+        """role -> its values, for the roles Muon steps."""
+        return {f.name: getattr(self, f.name) for f in fields(self)
+                if isinstance(getattr(self, f.name), MuonRoleConf)}
+
+    def roles_set(self) -> bool:
+        """Whether any role replaces a value; if not, Muon keeps its one group."""
+        return any(role != MuonRoleConf() for role in self.roles().values())
 
     def __post_init__(self):
         assert self.adjust_lr in ["spectral_norm", "rms_norm", "none"]
         assert self.scale_shape in ["block", "whole"]
         assert self.lr >= 0 and self.weight_decay >= 0
+        for name, role in self.roles().items():
+            for value_name in ("lr", "weight_decay"):  # 0 is allowed: frozen / no decay
+                value = getattr(role, value_name)
+                if value is not None and not (math.isfinite(value) and value >= 0):
+                    raise ValueError(f"optim.muon.{name}.{value_name} must be finite and >= 0, got {value}")
+            if role.adjust_lr is not None and role.adjust_lr not in ("spectral_norm", "rms_norm", "none"):
+                raise ValueError(f"optim.muon.{name}.adjust_lr must be spectral_norm, rms_norm or none, got {role.adjust_lr!r}")
 
 
 @dataclass
@@ -154,6 +184,9 @@ class OptimConf(Config):
     optimizer: str = "adamw"  # adamw, or muon (Muon for linear weights in the blocks, AdamW for the rest)
     adamw: AdamWConf = field(default_factory=AdamWConf)
     muon: MuonConf = field(default_factory=MuonConf)
+    # the MoE / MoVA routers' optimizer with optimizer=muon: adamw (the router AdamW role, --optim.adamw.router.*), or
+    # muon (the router Muon role, --optim.muon.router.*; e.g. adjust_lr=spectral_norm for a d -> E weight)
+    router_optimizer: str = "adamw"
     warmup: int = 3000  # Num of steps for LR warmup. 0 means no warmup
     clip: float = 1.0  # Global gradient L2 norm clipping threshold, before applying loss scale.
     scheduler: str = "constant"  # LR scheduler: linear, cosine, constant, or wsd (warmup-stable-decay)
@@ -165,6 +198,16 @@ class OptimConf(Config):
 
     def __post_init__(self):
         assert self.optimizer in ['adamw', 'muon']
+        assert self.router_optimizer in ['adamw', 'muon']
+        if (self.muon.roles_set() or self.router_optimizer == "muon") and self.optimizer != "muon":
+            raise ValueError("per-role Muon values (--optim.muon.<role>.*) and optim.router_optimizer=muon require "
+                             "optim.optimizer=muon.")
+        if self.muon.router != MuonRoleConf() and self.router_optimizer != "muon":
+            raise ValueError("--optim.muon.router.* needs optim.router_optimizer=muon; with adamw the routers' values "
+                             "are --optim.adamw.router.*.")
+        if self.adamw.router != AdamWRoleConf() and self.router_optimizer != "adamw":
+            raise ValueError("--optim.adamw.router.* needs optim.router_optimizer=adamw; with muon the routers' values "
+                             "are --optim.muon.router.*.")
         assert self.scheduler in ['linear', 'cosine', 'constant', 'wsd']
         assert self.warmup >= 0
         if self.scheduler == 'wsd':
