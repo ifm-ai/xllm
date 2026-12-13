@@ -10,6 +10,7 @@ way train.py does it (DCP, or torch.save per rank) must continue bit for bit lik
 """
 import copy
 import math
+from dataclasses import replace
 import os
 import shutil
 import tempfile
@@ -27,7 +28,7 @@ from tests.optim_conf import optim_conf
 from xllm.config import OptimConf
 from xllm.distributed import initialize_model_parallel
 from xllm.distributed.wrap import enable_wrap, wrap
-from xllm.optim.muon import Muon, build_muon, newton_schulz, split_muon_params
+from xllm.optim.muon import Muon, build_muon, muon_group, newton_schulz, split_muon_params
 from xllm.optim.muon_spec import muon_spec, register_muon
 from xllm.optim import restore_optimizer_config
 from xllm.utils import get_model_state, get_sharded_optimizer_state, set_model_state, set_sharded_optimizer_state
@@ -389,6 +390,28 @@ def check_reshard_checkpoint(mesh):
               f"{', '.join(f'{r} x {d}' for r, d in shapes)} with weights, momenta and moments equal bit for bit")
 
 
+def check_role_groups(mesh):
+    """Two Muon groups (a role, --optim.muon.<role>.*) over one plan, their weights interleaved in it: each weight
+    steps at its group's lr / weight decay / adjust_lr, as the dense reference does with that group's values."""
+    n = len(MATRICES)
+    specs = [spec for _, spec in MATRICES]
+    full, _, grads, params = make(mesh, seed=2)
+    in_role = [i % 2 == 1 for i in range(n)]
+    role_cfg = replace(CFG, muon=replace(CFG.muon, lr=0.005, weight_decay=0.05, adjust_lr="rms_norm"))
+    groups = [muon_group(CFG, [p for p, r in zip(params[:n], in_role) if not r]),
+              muon_group(CFG, [p for p, r in zip(params[:n], in_role) if r], lr=0.005, weight_decay=0.05,
+                         adjust_lr="rms_norm", role="routed_expert")]
+    got = run_sharded(Muon, mesh, params[:n], [g[:n] for g in grads], muon_params=params[:n], specs=specs,
+                      adamw_params=[], mesh=mesh, cfg=CFG, param_groups=groups)
+    want = [None] * n
+    for flag, cfg in ((False, CFG), (True, role_cfg)):
+        idx = [i for i in range(n) if in_role[i] == flag]
+        for i, x in zip(idx, dense_muon([full[i].clone() for i in idx], [specs[i] for i in idx],
+                                        [[g[i] for i in idx] for g in grads], cfg)):
+            want[i] = x
+    check("muon two role groups vs dense reference per group", got, want, full, 3e-2)
+
+
 def check_tensor_parallel(rep=1, tp=2):
     """TP x FSDP (x replicas, as with context parallel): each TP rank holds its TP-local shard of every weight,
     sharded on dim 0 over its dp group and replicated over `rep` groups (the FSDP mesh's replicate dim, where
@@ -418,6 +441,7 @@ def check_tensor_parallel(rep=1, tp=2):
         ((1536, 4096), 1, dict()),                                                       # fc2: TP cuts the matrix
         ((2048, 1536), 0, dict(layout="(h d) m", fan_out="h d", fan_in="m", d=256)),    # all heads one matrix, TP cuts it
         ((768, 1536), 0, dict(layout="(h d) m", fan_out="d", fan_in="m", d=256)),       # a block straddles the TP boundary
+        ((3, 1536), 1, dict()),                    # a router [E, d] (optim.router_optimizer=muon): TP cuts d, E < dp
     ]
     local_specs = [muon_spec(tp_dim=d, **kw) for _, d, kw in cases]
     global_specs = [muon_spec(**kw) for _, _, kw in cases]
@@ -521,6 +545,7 @@ def main():
         )
         check("muon whole-matrix vs dion.Muon", got, want, full[:k], 3e-2)
 
+    check_role_groups(mesh)
     check_registration(mesh)
     initialize_model_parallel(1, 1, timeout=600)
     check_model_blocks()
