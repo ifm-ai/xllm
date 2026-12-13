@@ -135,12 +135,17 @@ class Muon(Optimizer):
                  mesh: DeviceMesh, cfg: OptimConf, tp_group: dist.ProcessGroup | None = None,
                  param_groups: list[dict] | None = None):
         """specs[i]: muon_params[i]'s Blocks (register_muon); tp_group: the TP group, if any (params are then TP-local).
-        param_groups: the optimizer's groups, the Muon group (of muon_params) first; roles build one per role
-        (xllm/optim/roles.py). Default: the Muon group and one AdamW group, at the configured values."""
+        param_groups: the optimizer's groups, the Muon groups first: together they hold muon_params, each once; roles
+        build one per role (xllm/optim/roles.py). Default: the Muon group and one AdamW group, at the configured
+        values. The Muon groups share one plan: one all-to-all and Newton-Schulz pass over all of them per step."""
         if param_groups is None:
             param_groups = [muon_group(cfg, muon_params), adamw_group(cfg, adamw_params)]
-        assert param_groups[0]["algorithm"] == "muon" and len(param_groups[0]["params"]) == len(muon_params)
         super().__init__(param_groups, {"eps": cfg.adamw.epsilon})
+        self.index = {id(p): i for i, p in enumerate(muon_params)}  # param -> its place in the plan
+        grouped = [id(p) for g in self.param_groups if g["algorithm"] == "muon" for p in g["params"]]
+        assert self.param_groups[0]["algorithm"] == "muon" and sorted(grouped) == sorted(self.index), \
+            "the Muon groups must come first and hold muon_params, each once"
+        self.muon_params = muon_params
         self._ranks(mesh, tp_group)
         self.w = [_local(p) for p in muon_params]  # shards: weights, momenta (state, from the first gradient), directions
         self.m: list[Tensor | None] = [None] * len(muon_params)
@@ -149,8 +154,7 @@ class Muon(Optimizer):
 
     def load_state_dict(self, state_dict: dict):
         super().load_state_dict(state_dict)
-        self.m = [_local(self.state[p]["momentum"]) if "momentum" in self.state[p] else None
-                  for p in self.param_groups[0]["params"]]
+        self.m = [_local(self.state[p]["momentum"]) if "momentum" in self.state[p] else None for p in self.muon_params]
 
     def _ranks(self, mesh: DeviceMesh, tp_group: dist.ProcessGroup | None):
         """The process group over the dp x TP plane that shards a weight, my rank in it, each rank's (dp index, tp index)."""
@@ -223,17 +227,21 @@ class Muon(Optimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        muon_groups = [group for group in self.param_groups if group["algorithm"] == "muon"]
+        if muon_groups:
+            self._muon_step(muon_groups)
         for group in self.param_groups:
-            if group["algorithm"] == "muon":
-                self._muon_step(group)
-            else:
+            if group["algorithm"] != "muon":
                 self._adamw_step(group)
         return loss
 
-    def _muon_step(self, group: dict):
+    def _muon_step(self, groups: list[dict]):
+        """Momentum per group, one Newton-Schulz pass over every Muon weight, then each group's update."""
         eps = NS_EPS
-        live = [i for i, p in enumerate(group["params"]) if p.grad is not None]
-        self._momentum(group, live)
+        live = []  # [g]: the plan indices of group g's params with a gradient
+        for group in groups:
+            live.append([self.index[id(p)] for p in group["params"] if p.grad is not None])
+            self._momentum(group, live[-1])
         gather = None
         if self.has_remote:  # my slices of the remote blocks go to their owners while the local blocks are done
             xllm_ops.batched_copy_(self.mine_packed, self.mine)
@@ -251,19 +259,21 @@ class Muon(Optimizer):
             xllm_ops.batched_copy_(self.theirs_packed, self.theirs)  # and back the way they came
             dist.all_to_all_single(self.mine_buf, self.theirs_buf, self.mine_sizes, self.theirs_sizes, group=self.group)
             xllm_ops.batched_copy_(self.mine, self.mine_packed)
-        self._update(group, live)
+        for group, group_live in zip(groups, live):
+            self._update(group, group_live)
 
     def _momentum(self, group: dict, live: list[int]):
-        """m <- mu m + g on the shards (fp32); the bf16 directions (Nesterov: g + mu m) into u, for the params with a
-        gradient (live). No gradient: zeros, no state, no decay (as with AdamW); the plan stays fixed."""
-        params = group["params"]
-        for i, p in enumerate(params):
+        """m <- mu m + g on the shards (fp32); the bf16 directions (Nesterov: g + mu m) into u, for the group's params
+        with a gradient (live: their plan indices). No gradient: zeros, no state, no decay (as with AdamW); the plan
+        stays fixed."""
+        for p in group["params"]:
+            i = self.index[id(p)]
             if p.grad is None:
                 self.u[i].zero_()
             elif self.m[i] is None:
                 self.state[p]["momentum"] = torch.zeros_like(p, dtype=torch.float32)
                 self.m[i] = _local(self.state[p]["momentum"])
-        xllm_ops.muon_momentum_([self.m[i] for i in live], [_local(params[i].grad) for i in live],
+        xllm_ops.muon_momentum_([self.m[i] for i in live], [_local(self.muon_params[i].grad) for i in live],
                                 [self.u[i] for i in live], group["momentum"], group["nesterov"])
 
     def _update(self, group: dict, live: list[int]):
