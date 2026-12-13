@@ -64,13 +64,19 @@ gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels need
 @pytest.fixture(scope="module", autouse=True)
 def tensor_parallel():
     """Under torchrun, every test runs with tensor (default) or context parallel (STREAM_EPS_PARALLEL=cp) = the
-    number of processes."""
+    number of processes. On one process, a one-process group."""
     if WORLD > 1:
         from xllm.distributed import initialize_model_parallel
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         torch.distributed.init_process_group("nccl")
         initialize_model_parallel(WORLD // CP, CP, timeout=600)
-    yield
+        yield
+    elif torch.distributed.is_initialized():
+        yield
+    else:  # one process: Gekko's CEMA init broadcasts, so it needs a process group
+        torch.distributed.init_process_group("gloo", store=torch.distributed.HashStore(), rank=0, world_size=1)
+        yield
+        torch.distributed.destroy_process_group()
 
 
 def build(cfg, branch_scale=1.0, unscale_stream_eps=False):
