@@ -337,14 +337,39 @@ def _buffer(views: list[list[Tensor]]) -> tuple[list[Tensor], Tensor, list[Tenso
     return flat, buf, packed, [sum(t.numel() for t in ts) for ts in views]
 
 
+def _with_routers(model: nn.Module, muon_params: list, specs: list, names: list, muon_role_of: dict):
+    """optim.router_optimizer=muon: the weights with the router AdamW role join Muon as one matrix each, in the router
+    Muon role, the model untouched. Returns the Muon params, specs, names (in the model's order), the AdamW params and
+    the Muon roles."""
+    from .muon_spec import muon_spec
+    from .roles import param_roles
+    role_of = param_roles(model)
+    names_of = {id(p): name_pattern(n) for n, p in model.named_parameters()}
+    routers = {id(p) for p in model.parameters() if role_of[id(p)] == "router"}
+    if not routers:
+        raise ValueError("optim.router_optimizer=muon, but the model has no router (num_experts / num_values = 0).")
+    registered = {id(p): (spec, name) for p, spec, name in zip(muon_params, specs, names)}
+    registered |= {i: (muon_spec(tp_dim=1), names_of[i]) for i in routers}
+    muon_params = [p for p in model.parameters() if id(p) in registered]
+    adamw_params = [p for p in model.parameters() if id(p) not in registered]
+    return (muon_params, [registered[id(p)][0] for p in muon_params], [registered[id(p)][1] for p in muon_params],
+            adamw_params, muon_role_of | {i: "router" for i in routers})
+
+
 def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
     """The model must be wrapped with FSDP2; Muon works over the shard dimension of the mesh its parameters live on.
-    With --optim.adamw.<role>.* or --optim.muon.<role>.* set, AdamW and Muon step one group per role
-    (xllm/optim/roles.py), Muon's groups over one plan; unset: the two plain groups."""
+    With --optim.adamw.<role>.* or --optim.muon.<role>.* set, or the routers in Muon (optim.router_optimizer=muon),
+    AdamW and Muon step one group per role (xllm/optim/roles.py), Muon's groups over one plan; unset: the two plain
+    groups."""
     from xllm.distributed import get_model_parallel_group, get_model_parallel_world_size
     from xllm.modules.model_parallel import ColumnParallelLinear, RowParallelLinear
     tp = get_model_parallel_world_size()
     muon_params, specs, names, adamw_params = split_muon_params(model)
+    from .muon_spec import muon_roles
+    muon_role_of = muon_roles(model)
+    if cfg.router_optimizer == "muon":  # the routers ([E, d], split over TP along d) move from AdamW into Muon
+        muon_params, specs, names, adamw_params, muon_role_of = _with_routers(
+            model, muon_params, specs, names, muon_role_of)
     if not muon_params or not hasattr(muon_params[0], "device_mesh"):
         raise ValueError("Muon requires a model wrapped with FSDP2 and at least one registered weight.")
     seen = set()
@@ -364,10 +389,9 @@ def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
         logger.warning(f"Muon: unregistered weights use AdamW: {dict(missed)}")
     mesh = muon_params[0].device_mesh
     groups = None  # the two plain groups
-    if cfg.adamw.roles_set() or cfg.muon.roles_set():
-        from .muon_spec import muon_roles
+    if cfg.adamw.roles_set() or cfg.muon.roles_set() or cfg.router_optimizer == "muon":
         from .roles import param_groups
-        groups = param_groups(model, cfg, muon_params, adamw_params, muon_roles(model))
+        groups = param_groups(model, cfg, muon_params, adamw_params, muon_role_of)
     optimizer = Muon(muon_params, specs, adamw_params, mesh if mesh.ndim == 1 else mesh["dp"], cfg,
                      tp_group=get_model_parallel_group() if tp > 1 else None, param_groups=groups)
     logger.info(f"Muon: {len(muon_params)} matrices / {len(optimizer.blocks)} blocks / "

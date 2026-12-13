@@ -184,6 +184,9 @@ class OptimConf(Config):
     optimizer: str = "adamw"  # adamw, or muon (Muon for linear weights in the blocks, AdamW for the rest)
     adamw: AdamWConf = field(default_factory=AdamWConf)
     muon: MuonConf = field(default_factory=MuonConf)
+    # the MoE / MoVA routers' optimizer with optimizer=muon: adamw (the router AdamW role, --optim.adamw.router.*), or
+    # muon (the router Muon role, --optim.muon.router.*; e.g. adjust_lr=spectral_norm for a d -> E weight)
+    router_optimizer: str = "adamw"
     warmup: int = 3000  # Num of steps for LR warmup. 0 means no warmup
     clip: float = 1.0  # Global gradient L2 norm clipping threshold, before applying loss scale.
     scheduler: str = "constant"  # LR scheduler: linear, cosine, constant, or wsd (warmup-stable-decay)
@@ -195,8 +198,16 @@ class OptimConf(Config):
 
     def __post_init__(self):
         assert self.optimizer in ['adamw', 'muon']
-        if self.muon.roles_set() and self.optimizer != "muon":
-            raise ValueError("per-role Muon values (--optim.muon.<role>.*) require optim.optimizer=muon.")
+        assert self.router_optimizer in ['adamw', 'muon']
+        if (self.muon.roles_set() or self.router_optimizer == "muon") and self.optimizer != "muon":
+            raise ValueError("per-role Muon values (--optim.muon.<role>.*) and optim.router_optimizer=muon require "
+                             "optim.optimizer=muon.")
+        if self.muon.router != MuonRoleConf() and self.router_optimizer != "muon":
+            raise ValueError("--optim.muon.router.* needs optim.router_optimizer=muon; with adamw the routers' values "
+                             "are --optim.adamw.router.*.")
+        if self.adamw.router != AdamWRoleConf() and self.router_optimizer != "adamw":
+            raise ValueError("--optim.adamw.router.* needs optim.router_optimizer=adamw; with muon the routers' values "
+                             "are --optim.muon.router.*.")
         assert self.scheduler in ['linear', 'cosine', 'constant', 'wsd']
         assert self.warmup >= 0
         if self.scheduler == 'wsd':
