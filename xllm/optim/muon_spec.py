@@ -137,8 +137,13 @@ def muon_spec(layout: str = "o i", *, fan_out: str = "o", fan_in: str = "i", tp_
 _UNSET = object()
 
 
+# the Muon roles: MuonConf's role fields (tests/test_muon_roles.py pins the two together). router is AdamW's role unless
+# optim.router_optimizer=muon moves the routers into Muon (build_muon); the others are tagged by register_muon.
+MUON_ROLES = ("router", "routed_expert", "mova_expert")
+
+
 def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", *,
-                  fan_out: str = "o", fan_in: str = "i", tp_dim=_UNSET, **sizes: int):
+                  fan_out: str = "o", fan_in: str = "i", tp_dim=_UNSET, role: str | None = None, **sizes: int):
     """Mark module.<name> as a Muon weight; call it in the module's __init__.
 
     layout: the axes of the weight's two dims, named as the forward rearranges them (parentheses
@@ -149,6 +154,8 @@ def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", 
     tp_dim: the dim of the weight that tensor parallelism splits (0 or 1; None: not split). Required when
         the tensor-parallel size is above 1: the weight is then this rank's chunk along tp_dim, and the
         whole weight is tp times larger there.
+    role: the weight's Muon role (MUON_ROLES), whose --optim.muon.<role>.* values replace optim.muon's; None: the
+        base Muon group. Not an AdamW role (register_role).
     """
     import xllm.distributed as xd
     param = getattr(module, name)
@@ -165,6 +172,14 @@ def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", 
     except AssertionError as e:
         raise AssertionError(f"{where}: {e}") from None
     vars(module).setdefault("muon_specs", {})[name] = spec
+    if role is not None:
+        assert role in MUON_ROLES, f"{where}: unknown Muon role {role!r}, not in {MUON_ROLES}"
+        vars(module).setdefault("muon_roles", {})[name] = role
+
+
+def muon_roles(model: nn.Module) -> dict[int, str]:
+    """id(param) -> Muon role, for the registered weights that have one (register_muon(role=...))."""
+    return {id(getattr(m, name)): role for m in model.modules() for name, role in vars(m).get("muon_roles", {}).items()}
 
 
 def box_index(box: Box, origin: Box) -> Index:

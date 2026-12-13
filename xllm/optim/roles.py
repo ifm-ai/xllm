@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Tuple
 from torch import nn
 
 from xllm.config import OptimConf
+from .muon_spec import MUON_ROLES
 
 logger = getLogger()
 # the roles AdamW steps: exactly AdamWConf's role fields (tests/test_roles.py pins the two together). Muon's
@@ -46,19 +47,34 @@ def param_roles(model: nn.Module) -> Dict[int, Optional[str]]:
 
 
 def param_groups(model: nn.Module, cfg: OptimConf, muon_params: List[nn.Parameter],
-                 adamw_params: List[nn.Parameter]) -> List[Dict]:
-    """Muon's param groups with roles: the Muon matrices in one group at optim.muon's values, one AdamW group per
-    role that has parameters (at optim.adamw's values unless the role replaces them), and one plain AdamW group (no
-    role key) for any untagged AdamW parameters."""
-    from .muon import muon_group
+                 adamw_params: List[nn.Parameter], muon_role_of: Dict[int, str]) -> List[Dict]:
+    """Muon's param groups with roles: the base Muon group (no role key) at optim.muon's values, one Muon group per
+    Muon role that has weights (muon_role_of; at optim.muon's values unless --optim.muon.<role>.* replaces them), and,
+    with --optim.adamw.<role>.* set, one AdamW group per role that has parameters (at optim.adamw's values unless the
+    role replaces them) and one plain AdamW group (no role key) for any untagged AdamW parameters; unset, one plain
+    AdamW group."""
+    from .muon import adamw_group, muon_group
     role_of = param_roles(model)
     muon_ids = {id(p) for p in muon_params}
 
-    mistagged = {n: role_of[id(p)] for n, p in model.named_parameters() if id(p) in muon_ids and role_of[id(p)] is not None}
+    # an AdamW role on a Muon weight is a mistake, except for the router moved into Muon (optim.router_optimizer=muon)
+    mistagged = {n: role_of[id(p)] for n, p in model.named_parameters() if id(p) in muon_ids
+                 and role_of[id(p)] is not None and not (role_of[id(p)] == "router" == muon_role_of.get(id(p)))}
     if mistagged:
-        raise ValueError(f"roles: Muon steps these at optim.muon's values, so they must carry no role: {mistagged}")
+        raise ValueError(f"roles: Muon steps these at optim.muon's values, so they must carry no AdamW role: {mistagged}")
 
-    groups = [muon_group(cfg, muon_params)] + _adamw_groups(model, cfg, role_of, adamw_params, muon_ids)
+    if not cfg.muon.roles_set():  # no --optim.muon.<role>.*: one Muon group, but the routers moved into Muon
+        muon_role_of = {i: role for i, role in muon_role_of.items() if role == "router"}
+    groups = [muon_group(cfg, [p for p in muon_params if id(p) not in muon_role_of])]
+    for role in MUON_ROLES:
+        role_params = [p for p in muon_params if muon_role_of.get(id(p)) == role]
+        if role_params:
+            r = getattr(cfg.muon, role)
+            groups.append(muon_group(cfg, role_params, lr=r.lr, weight_decay=r.weight_decay, adjust_lr=r.adjust_lr, role=role))
+    if cfg.adamw.roles_set():
+        groups += _adamw_groups(model, cfg, role_of, adamw_params, muon_ids)
+    elif adamw_params:  # only Muon roles: AdamW keeps its one plain group
+        groups.append(adamw_group(cfg, adamw_params))
     _log(cfg, groups)
     return groups
 
@@ -98,8 +114,9 @@ def _adamw_groups(model: nn.Module, cfg: OptimConf, role_of: Dict[int, Optional[
 
 def _log(cfg: OptimConf, groups: List[Dict]):
     logger.info("roles: " + "; ".join(
-        f"{g.get('role', g['algorithm'])} ({len(g['params'])} tensors): lr {g['lr']:.6g}, "
-        f"eps {g.get('eps', cfg.adamw.epsilon):.6g}, weight_decay {g['weight_decay']:.6g}" for g in groups))
+        f"{g['algorithm']} {g.get('role', '')} ({len(g['params'])} tensors): lr {g['lr']:.6g}, "
+        + (f"adjust_lr {g['adjust_lr']}" if g["algorithm"] == "muon" else f"eps {g['eps']:.6g}")
+        + f", weight_decay {g['weight_decay']:.6g}" for g in groups))
 
 
 def logged_lrs(optimizer, cfg: OptimConf) -> Tuple[float, Dict[str, float]]:

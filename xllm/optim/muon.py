@@ -107,9 +107,17 @@ def group_hparams(cfg: OptimConf, algorithm: str) -> dict:
     return {"lr": a.lr, "betas": (a.beta1, a.beta2), "weight_decay": a.weight_decay}
 
 
-def muon_group(cfg: OptimConf, params: list) -> dict:
-    """The Muon matrices' param group, at optim.muon's values. Muon has no roles: one group, one set of values."""
-    return dict(params=params, algorithm="muon", **group_hparams(cfg, "muon"))
+def muon_group(cfg: OptimConf, params: list, lr: float | None = None, weight_decay: float | None = None,
+               adjust_lr: str | None = None, role: str | None = None) -> dict:
+    """A Muon param group at optim.muon's values; lr / weight_decay / adjust_lr replace them when given. role: the
+    Muon role's name (--optim.muon.<role>.*); None: the base group, which has no role key."""
+    group = dict(params=params, algorithm="muon", **group_hparams(cfg, "muon"))
+    for key, value in (("lr", lr), ("weight_decay", weight_decay), ("adjust_lr", adjust_lr)):
+        if value is not None:
+            group[key] = value
+    if role is not None:
+        group["role"] = role
+    return group
 
 
 def adamw_group(cfg: OptimConf, params: list, lr: float | None = None, eps: float | None = None,
@@ -331,8 +339,8 @@ def _buffer(views: list[list[Tensor]]) -> tuple[list[Tensor], Tensor, list[Tenso
 
 def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
     """The model must be wrapped with FSDP2; Muon works over the shard dimension of the mesh its parameters live on.
-    With --optim.adamw.<role>.* set, AdamW steps one group per role (xllm/optim/roles.py) and Muon its matrices at
-    optim.muon's values; unset: the two plain groups."""
+    With --optim.adamw.<role>.* or --optim.muon.<role>.* set, AdamW and Muon step one group per role
+    (xllm/optim/roles.py), Muon's groups over one plan; unset: the two plain groups."""
     from xllm.distributed import get_model_parallel_group, get_model_parallel_world_size
     from xllm.modules.model_parallel import ColumnParallelLinear, RowParallelLinear
     tp = get_model_parallel_world_size()
@@ -356,9 +364,10 @@ def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
         logger.warning(f"Muon: unregistered weights use AdamW: {dict(missed)}")
     mesh = muon_params[0].device_mesh
     groups = None  # the two plain groups
-    if cfg.adamw.roles_set():
+    if cfg.adamw.roles_set() or cfg.muon.roles_set():
+        from .muon_spec import muon_roles
         from .roles import param_groups
-        groups = param_groups(model, cfg, muon_params, adamw_params)
+        groups = param_groups(model, cfg, muon_params, adamw_params, muon_roles(model))
     optimizer = Muon(muon_params, specs, adamw_params, mesh if mesh.ndim == 1 else mesh["dp"], cfg,
                      tp_group=get_model_parallel_group() if tp > 1 else None, param_groups=groups)
     logger.info(f"Muon: {len(muon_params)} matrices / {len(optimizer.blocks)} blocks / "
