@@ -58,6 +58,8 @@ BRANCH_OUT = (
     "moe.fc2.weight",
     "moe.experts.weight2",
 )
+# the norms that read the residual stream: their eps carries cfg.stream_eps_scale
+STREAM_NORMS = ("attention.norm", "mova.norm", "nffn.norm", "moe.norm", "timenorm", "final_norm", "residual.norm")
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels need a GPU")
 
 
@@ -92,20 +94,9 @@ def build(cfg, branch_scale=1.0, unscale_stream_eps=False):
                 if n.endswith(BRANCH_OUT):
                     p.mul_(branch_scale)
     if unscale_stream_eps:
-        scale = cfg.stream_eps_scale
-        for mod in model.modules():
-            if hasattr(mod, "norm_eps"):
-                mod.norm_eps /= scale
-                if hasattr(mod, "norm"):
-                    mod.norm.eps /= scale
-                if hasattr(mod, "final_norm"):
-                    mod.final_norm.eps /= scale
-            if hasattr(mod, "timenorm"):
-                mod.timenorm.eps /= scale
-            if hasattr(mod, "final_norm") and not hasattr(mod, "norm_eps"):
-                mod.final_norm.eps /= scale
-            if hasattr(mod, "residual") and hasattr(mod.residual, "norm"):
-                mod.residual.norm.eps /= scale
+        for n, mod in model.named_modules():
+            if n.endswith(STREAM_NORMS):
+                mod.eps /= cfg.stream_eps_scale
     return model.cuda().to(torch.bfloat16)
 
 
@@ -163,23 +154,26 @@ def test_stream_vs_inbranch_norm_eps(base, norm):
             assert math.isclose(layer.gca.adaptive_working_memory.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
         if hasattr(layer, "attention"):
             assert math.isclose(layer.attention.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.attention.norm_eps, want_norm, rel_tol=1e-12)
             assert math.isclose(layer.attention.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
             assert math.isclose(layer.attention.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
         if hasattr(layer, "mova"):
             assert math.isclose(layer.mova.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.mova.norm_eps, want_norm, rel_tol=1e-12)
             assert math.isclose(layer.mova.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
             assert math.isclose(layer.mova.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
         if hasattr(layer, "nffn"):
             assert math.isclose(layer.nffn.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.nffn.norm_eps, want_norm, rel_tol=1e-12)
         if hasattr(layer, "moe"):
             assert math.isclose(layer.moe.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.moe.norm_eps, want_norm, rel_tol=1e-12)
 
     want_final = want_time if cfg.arch in ("gekko", "hybrid") else want_norm
     assert math.isclose(model.output.final_norm.eps, want_final, rel_tol=1e-12)
+
+    # STREAM_NORMS, which unscale_stream_eps undoes, are exactly the norms embed_multiplier changes
+    def eps(m):
+        return {n: mod.eps for n, mod in m.named_modules() if isinstance(getattr(mod, "eps", None), float)}
+    plain = eps(build(replace(cfg, embed_multiplier=1.0)))
+    changed = {n for n, e in eps(model).items() if e != plain[n]}
+    assert changed == {n for n, _ in model.named_modules() if n.endswith(STREAM_NORMS)}, changed
 
 
 @gpu
