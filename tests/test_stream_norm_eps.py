@@ -189,6 +189,8 @@ def test_stream_vs_inbranch_norm_eps(base, norm):
 @pytest.mark.parametrize("norm", NORMS, ids=["rmsnorm", "layernorm"])
 @pytest.mark.parametrize("base", ARCHS, ids=ARCH_IDS)
 def test_training_matches_branch_scale(base, norm, fused):
+    if fused and base.arch in ("gekko", "hybrid"):
+        pytest.skip("Gekko's MEGA block has no fused training path (NotImplementedError)")
     base = replace(base, fused_block=fused, **norm)
     want_loss, want = loss_and_grads(base, branch_scale=C)
     got_loss, got = loss_and_grads(replace(base, embed_multiplier=M))
