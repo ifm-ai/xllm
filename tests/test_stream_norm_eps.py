@@ -1,6 +1,7 @@
 """model.embed_multiplier automatically scales residual-stream norm eps by embed_multiplier^2.
 
-A model whose branch outputs are scaled by c (each block's wo, fc2 and routed experts' weight2 × c), and the same
+A model whose branch outputs are scaled by c (each block's wo, fc2 and routed experts' weight2 × c, and MEGA's
+output, wo's plus the CEMA's), and the same
 model with embed_multiplier m = 1/c: the second model's residual stream is the first's × m, every read of the stream
 is a norm, and with each stream norm's eps automatically scaled by m² every norm computes the same output while
 in-branch norms keep rmsnorm_eps. With c a power of 2 the loss, every gradient and the inference logits match bit for
@@ -51,13 +52,14 @@ TRANSFORMER_MOVA = replace(
     TRANSFORMER_MOE, num_values=4, num_activated_values=2, mova_backend="torch",
 )
 BRANCH_OUT = (
-    "gda.wo.weight",
     "attention.wo.weight",
     "mova.wo.weight",
     "nffn.fc2.weight",
     "moe.fc2.weight",
     "moe.experts.weight2",
 )
+# Gekko's MEGA adds its CEMA output after wo (h = wo(attn) + cema), so its branch is scaled at the residual's input h
+BRANCH_IN = ("mega.residual",)
 # the norms that read the residual stream: their eps carries cfg.stream_eps_scale
 STREAM_NORMS = ("attention.norm", "mova.norm", "nffn.norm", "moe.norm", "timenorm", "final_norm", "residual.norm")
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels need a GPU")
@@ -93,6 +95,9 @@ def build(cfg, branch_scale=1.0, unscale_stream_eps=False):
             for n, p in model.named_parameters():
                 if n.endswith(BRANCH_OUT):
                     p.mul_(branch_scale)
+        for n, m in model.named_modules():
+            if n.endswith(BRANCH_IN):
+                m.register_forward_pre_hook(lambda m, args: (args[0] * branch_scale,) + args[1:])
     if unscale_stream_eps:
         for n, mod in model.named_modules():
             if n.endswith(STREAM_NORMS):
@@ -146,12 +151,13 @@ def test_stream_vs_inbranch_norm_eps(base, norm):
     model = build(cfg)
 
     for layer in model.layers:
-        if hasattr(layer, "gda"):
-            assert math.isclose(layer.gca.timenorm.eps, want_time, rel_tol=1e-12)
-            assert math.isclose(layer.gca.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
-            assert math.isclose(layer.gca.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
-            assert math.isclose(layer.gca.attn_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
-            assert math.isclose(layer.gca.adaptive_working_memory.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+        if hasattr(layer, "mega"):
+            assert math.isclose(layer.mega.timenorm.eps, want_time, rel_tol=1e-12)
+            assert math.isclose(layer.mega.cema_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+            assert math.isclose(layer.mega.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+            assert math.isclose(layer.mega.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+            assert math.isclose(layer.mega.attn_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+            assert math.isclose(layer.mega.adaptive_working_memory.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
         if hasattr(layer, "attention"):
             assert math.isclose(layer.attention.norm.eps, want_norm, rel_tol=1e-12)
             assert math.isclose(layer.attention.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
