@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from xllm.config import ModelConf
+from xllm.modules.fused_ops.attention.softmax.sca import XATTN_SCA_ENABLED
 
 C = 0.5  # the depth factor; m = 1/C
 M = 1 / C
@@ -32,7 +33,8 @@ SEQ = 2 * CHUNK * CP  # two Gekko chunks per context-parallel rank
 GEKKO = ModelConf(  # the 30M recipe's Gekko at d768, 2 layers
     arch="gekko", model_dim=768, num_layers=2, num_heads=4, num_kv_heads=2, head_dim=256, v_head_dim=256,
     rope_head_dim=128, rope_base=500000, ffn_hidden_dim=2048, swiglu=True, qknorm=True, attn_gate_func="softplus",
-    causal_conv_width=4, causal_conv_weight_normalization=True, causal_conv_backend="triton", sca_backend="xattn",
+    causal_conv_width=4, causal_conv_weight_normalization=True, causal_conv_backend="triton",
+    sca_backend="xattn" if XATTN_SCA_ENABLED else "swift",  # xattn when installed
     apply_rmsnorm=True, layernorm_num_groups=2, timenorm_num_groups=16, timenorm_beta1=0.999, timenorm_beta2=0.9999,
     init_mode="he", vocab_size=1024, chunk_size=CHUNK, ddp_backend="fsdp2",
 )
