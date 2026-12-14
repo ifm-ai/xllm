@@ -6,6 +6,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
+from xllm.data import IGNORE_INDEX
 from xllm.distributed.initialize import get_model_parallel_rank
 from xllm.metrics.matrix_norms import (
     MatrixSlice,
@@ -216,7 +217,7 @@ def record_logits(logits: torch.Tensor, targets: Optional[torch.Tensor], mask: O
         return
     # Diagnostics must not change tensors saved for checkpoint recomputation.
     logits = logits.detach()
-    valid = targets.ne(-100)
+    valid = targets.ne(IGNORE_INDEX)
     if mask is not None:
         valid.logical_and_(mask.to(torch.bool))
     minimums, maximums = torch.aminmax(logits, dim=-1)
