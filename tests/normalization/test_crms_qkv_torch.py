@@ -67,6 +67,8 @@ def test_new_timenorm_options_are_keyword_only():
         params = inspect.signature(cls).parameters
         for name in ("timenorm_centered_rms", "timenorm_qkv_surprise_scale"):
             assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
+    for cls in (ModelConf, GatedChunkAttention):
+        assert inspect.signature(cls).parameters["timenorm_qkv_surprise_post_conv"].kind is inspect.Parameter.KEYWORD_ONLY
 
 
 def test_config_and_module_validation():
@@ -84,6 +86,13 @@ def test_config_and_module_validation():
         TimestepDecayNorm(64, 4, centered_rms=False, qkv_surprise_scale=0.5)
     with pytest.raises(AssertionError):
         TimestepDecayNorm(64, 4, centered_rms=True, qkv_surprise_scale=-0.1)
+    with pytest.raises(AssertionError):
+        ModelConf(timenorm_centered_rms=True, timenorm_qkv_surprise_post_conv=True)
+    with pytest.raises(AssertionError):
+        ModelConf(timenorm_qkv_surprise_post_conv=True)
+    assert ModelConf(
+        timenorm_centered_rms=True, timenorm_qkv_surprise_scale=0.5, timenorm_qkv_surprise_post_conv=True,
+    ).timenorm_qkv_surprise_post_conv
 
 
 @requires_cuda
@@ -255,19 +264,30 @@ def test_gain_applied_to_qkv_only():
         assert torch.equal(s_mega["wq"], s_mega["wr"] * s_mega["gain"])
         assert torch.equal(s_mega["wv"], s_mega["cema"] * s_mega["gain"])
 
-        gca = GatedChunkAttention(**common).to(device=device, dtype=torch.bfloat16)
-        conv_out, awm_in = {}, {}
-        gca_hooks = [
-            *(lambda c=c: getattr(gca, c).register_forward_hook(lambda _m, _a, out, k=c: conv_out.__setitem__(k, out[0].detach().clone())) for c in ("q_conv", "k_conv", "v_conv")),
-            lambda: gca.adaptive_working_memory.register_forward_pre_hook(lambda _m, args: awm_in.update(q=args[0].detach().clone(), k=args[1].detach().clone(), v=args[2].detach().clone())),
-        ]
-        s_gca = run_hooks(gca, ("wq", "wk", "wv", "wr"), gca_hooks)
-        for key in ("wq", "wk", "wv", "wr"):
-            assert torch.equal(s_gca[key], s_gca["norm"])
-        g_tok = s_gca["g_raw"].float().mean(dim=-1, keepdim=True).to(xm.dtype)
-        assert (g_tok != 1).any()
-        for ak, ck in (("q", "q_conv"), ("k", "k_conv"), ("v", "v_conv")):
-            assert torch.equal(awm_in[ak], conv_out[ck] * g_tok)
+        with pytest.raises(AssertionError):
+            GatedChunkAttention(**{**common, "timenorm_qkv_surprise_scale": 0.0, "timenorm_qkv_surprise_post_conv": True})
+
+        for post_conv in (False, True):
+            gca = GatedChunkAttention(**common, timenorm_qkv_surprise_post_conv=post_conv).to(device=device, dtype=torch.bfloat16)
+            conv_out, awm_in = {}, {}
+            gca_hooks = [
+                *(lambda c=c, g=gca, co=conv_out: getattr(g, c).register_forward_hook(lambda _m, _a, out, k=c, co=co: co.__setitem__(k, out[0].detach().clone())) for c in ("q_conv", "k_conv", "v_conv")),
+                lambda g=gca, ai=awm_in: g.adaptive_working_memory.register_forward_pre_hook(lambda _m, args, ai=ai: ai.update(q=args[0].detach().clone(), k=args[1].detach().clone(), v=args[2].detach().clone())),
+            ]
+            s_gca = run_hooks(gca, ("wq", "wk", "wv", "wr"), gca_hooks)
+            assert torch.equal(s_gca["wr"], s_gca["norm"])
+            if post_conv:
+                for key in ("wq", "wk", "wv"):
+                    assert torch.equal(s_gca[key], s_gca["norm"])
+                g_tok = s_gca["g_raw"].float().mean(dim=-1, keepdim=True).to(xm.dtype)
+                assert (g_tok != 1).any()
+                for ak, ck in (("q", "q_conv"), ("k", "k_conv"), ("v", "v_conv")):
+                    assert torch.equal(awm_in[ak], conv_out[ck] * g_tok)
+            else:
+                for key in ("wq", "wk", "wv"):
+                    assert torch.equal(s_gca[key], s_gca["wr"] * s_gca["gain"])
+                for ak, ck in (("q", "q_conv"), ("k", "k_conv"), ("v", "v_conv")):
+                    assert torch.equal(awm_in[ak], conv_out[ck])
 
         mova = MovingAverageGatedMoVAttention(ndim=4, num_values=4, num_activated_values=2, **common).to(device=device, dtype=torch.bfloat16)
         s_mova = run_hooks(mova, ("cema", "router", "wq", "wk", "wr"))

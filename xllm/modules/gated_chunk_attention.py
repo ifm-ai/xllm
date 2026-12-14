@@ -83,6 +83,7 @@ class GatedChunkAttention(nn.Module):
         *,
         timenorm_centered_rms: bool = False,
         timenorm_qkv_surprise_scale: float = 0.0,
+        timenorm_qkv_surprise_post_conv: bool = False,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -121,6 +122,11 @@ class GatedChunkAttention(nn.Module):
         self.dropout = dropout
         self.attention_dropout = attention_dropout
         self.hidden_dropout = hidden_dropout
+
+        if timenorm_qkv_surprise_post_conv:
+            assert timenorm_qkv_surprise_scale > 0.0, \
+                'timenorm_qkv_surprise_post_conv requires timenorm_qkv_surprise_scale > 0'
+        self.timenorm_qkv_surprise_post_conv = timenorm_qkv_surprise_post_conv
 
         self.timenorm = TimestepDecayNorm(
             mdim, timenorm_num_groups, timenorm_beta1, timenorm_beta2,
@@ -442,23 +448,25 @@ class GatedChunkAttention(nn.Module):
 
         # B x L x D
         mx = gather_copy_model_parallel_region(x)
+        mx_qkv = mx if self.timenorm_qkv_surprise_post_conv else self.timenorm.apply_gain(mx, g_qkv)
 
         output_final_state = cache_conv is not None or should_send_to_next()
         # B x L x Q/TP
         xq, conv_state_q = self.q_conv(
-            self.wq(mx), conv_state_q, bos_mask_curr, output_final_state, deterministic
+            self.wq(mx_qkv), conv_state_q, bos_mask_curr, output_final_state, deterministic
         )
         # B x L x K/TP
         xk, conv_state_k = self.k_conv(
-            self.wk(mx), conv_state_k, bos_mask_curr, output_final_state, deterministic
+            self.wk(mx_qkv), conv_state_k, bos_mask_curr, output_final_state, deterministic
         )
         # B x L x V/TP
         v, conv_state_v = self.v_conv(
-            self.wv(mx), conv_state_v, bos_mask_curr, output_final_state, deterministic
+            self.wv(mx_qkv), conv_state_v, bos_mask_curr, output_final_state, deterministic
         )
-        g_tok = self.timenorm.token_gain(g_qkv)
-        if g_tok is not None:
-            xq, xk, v = xq * g_tok, xk * g_tok, v * g_tok
+        if self.timenorm_qkv_surprise_post_conv:
+            g_tok = self.timenorm.token_gain(g_qkv)
+            if g_tok is not None:
+                xq, xk, v = xq * g_tok, xk * g_tok, v * g_tok
 
         # qk-norm
         sq = self.query_norm(xq)
