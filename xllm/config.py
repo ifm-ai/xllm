@@ -327,7 +327,6 @@ class ModelConf(Config):
 
         if self.arch == 'hybrid':
             assert self.efficient_attention_layer in ['gekko', 'hare']
-            assert self.full_attn_layer_list is not None
 
         if self.fused_block:
             assert self.causal_attn_backend is not None, 'requiring efficient attention when using fused block'
