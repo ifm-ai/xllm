@@ -218,11 +218,12 @@ def test_gain_applied_to_qkv_only():
         freqs = RotaryEmbedding(32, 32, base=500000).get_freqs_cis(0, 16, device)
         seg = torch.zeros(1, 16, device=device, dtype=torch.int64)
 
-        def run_hooks(mod, attrs):
+        def run_hooks(mod, attrs, extra_hooks=()):
             seen = {}
 
             def save_gain(module, args, output):
                 seen["norm"] = output[0].detach().clone()
+                seen["g_raw"] = output[-1].detach().clone()
                 seen["gain"] = output[-1].repeat_interleave(xm.size(-1) // module.num_groups, dim=-1)
 
             def capture(name):
@@ -234,6 +235,8 @@ def test_gain_applied_to_qkv_only():
                 hooks.enter_context(mod.timenorm.register_forward_hook(save_gain))
                 for name in attrs:
                     hooks.enter_context(getattr(mod, name).register_forward_pre_hook(capture(name)))
+                for reg in extra_hooks:
+                    hooks.enter_context(reg())
                 mod(xm, freqs_cis=freqs, bos_mask=bos, segment_idx=seg)
             assert (seen["gain"] != 1).any()
             return seen
@@ -253,16 +256,16 @@ def test_gain_applied_to_qkv_only():
         assert torch.equal(s_mega["wv"], s_mega["cema"] * s_mega["gain"])
 
         gca = GatedChunkAttention(**common).to(device=device, dtype=torch.bfloat16)
-        s_gca = run_hooks(gca, ("wq", "wk", "wv", "wr"))
+        conv_out, awm_in = {}, {}
+        gca_hooks = [
+            *(lambda c=c: getattr(gca, c).register_forward_hook(lambda _m, _a, out, k=c: conv_out.__setitem__(k, out[0].detach().clone())) for c in ("q_conv", "k_conv", "v_conv")),
+            lambda: gca.adaptive_working_memory.register_forward_pre_hook(lambda _m, args: awm_in.update(q=args[0].detach().clone(), k=args[1].detach().clone(), v=args[2].detach().clone())),
+        ]
+        s_gca = run_hooks(gca, ("wq", "wk", "wv", "wr"), gca_hooks)
         for key in ("wq", "wk", "wv", "wr"):
             assert torch.equal(s_gca[key], s_gca["norm"])
-        conv_out, awm_in = {}, {}
-        with ExitStack() as hooks:
-            for c in ("q_conv", "k_conv", "v_conv"):
-                hooks.enter_context(getattr(gca, c).register_forward_hook(lambda _m, _a, out, k=c: conv_out.__setitem__(k, out[0].detach().clone())))
-            hooks.enter_context(gca.adaptive_working_memory.register_forward_pre_hook(lambda _m, args: awm_in.update(q=args[0].detach().clone(), k=args[1].detach().clone(), v=args[2].detach().clone())))
-            gca(xm, freqs_cis=freqs, bos_mask=bos, segment_idx=seg)
-        g_tok = s_gca["gain"].view(1, 16, 4, -1)[:, :, :, 0].float().mean(dim=-1, keepdim=True).to(xm.dtype)
+        g_tok = s_gca["g_raw"].float().mean(dim=-1, keepdim=True).to(xm.dtype)
+        assert (g_tok != 1).any()
         for ak, ck in (("q", "q_conv"), ("k", "k_conv"), ("v", "v_conv")):
             assert torch.equal(awm_in[ak], conv_out[ck] * g_tok)
 
