@@ -254,9 +254,17 @@ def test_gain_applied_to_qkv_only():
 
         gca = GatedChunkAttention(**common).to(device=device, dtype=torch.bfloat16)
         s_gca = run_hooks(gca, ("wq", "wk", "wv", "wr"))
-        assert torch.equal(s_gca["wr"], s_gca["norm"])
-        assert torch.equal(s_gca["wq"], s_gca["wk"]) and torch.equal(s_gca["wq"], s_gca["wv"])
-        assert torch.equal(s_gca["wq"], s_gca["wr"] * s_gca["gain"])
+        for key in ("wq", "wk", "wv", "wr"):
+            assert torch.equal(s_gca[key], s_gca["norm"])
+        conv_out, awm_in = {}, {}
+        with ExitStack() as hooks:
+            for c in ("q_conv", "k_conv", "v_conv"):
+                hooks.enter_context(getattr(gca, c).register_forward_hook(lambda _m, _a, out, k=c: conv_out.__setitem__(k, out[0].detach().clone())))
+            hooks.enter_context(gca.adaptive_working_memory.register_forward_pre_hook(lambda _m, args: awm_in.update(q=args[0].detach().clone(), k=args[1].detach().clone(), v=args[2].detach().clone())))
+            gca(xm, freqs_cis=freqs, bos_mask=bos, segment_idx=seg)
+        g_tok = s_gca["gain"].view(1, 16, 4, -1)[:, :, :, 0].float().mean(dim=-1, keepdim=True).to(xm.dtype)
+        for ak, ck in (("q", "q_conv"), ("k", "k_conv"), ("v", "v_conv")):
+            assert torch.equal(awm_in[ak], conv_out[ck] * g_tok)
 
         mova = MovingAverageGatedMoVAttention(ndim=4, num_values=4, num_activated_values=2, **common).to(device=device, dtype=torch.bfloat16)
         s_mova = run_hooks(mova, ("cema", "router", "wq", "wk", "wr"))

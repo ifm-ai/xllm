@@ -366,6 +366,13 @@ class TimestepDecayNorm(nn.Module):
             num_groups = self.num_groups
         return (x.view(x.size(0), x.size(1), num_groups, -1) * gain.unsqueeze(-1)).view_as(x)
 
+    def token_gain(self, g_qkv: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if g_qkv is None:
+            return None
+        with torch.no_grad():
+            gain = gather_from_model_parallel_region(g_qkv)
+            return gain.float().mean(dim=-1, keepdim=True).to(g_qkv.dtype)
+
     def extra_repr(self) -> str:
         base = (
             'num_features={num_features} ({features_per_partition}), '
