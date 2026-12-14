@@ -224,7 +224,7 @@ def gca_num_params(
     model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
     conv_width, fgate, apply_bias_term, residual_func, residual_heads
 ):
-    # GDA
+    # GCA
     gca_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
     # AWM forget gate
     if fgate:

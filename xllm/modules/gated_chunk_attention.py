@@ -3,7 +3,6 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
-from einops import rearrange
 
 from xllm.distributed import (
     get_model_parallel_world_size,
@@ -43,7 +42,7 @@ from xllm.optim.roles import register_role
 
 class GatedChunkAttention(nn.Module):
     """
-        Gated Chunk Attention: gated sliding chunk attention with AWM
+    Gated Chunk Attention: gated sliding chunk attention with AWM
     """
 
     def __init__(

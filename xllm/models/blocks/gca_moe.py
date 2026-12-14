@@ -94,19 +94,19 @@ class GekkoMoEBlock(nn.Module):
         )
 
     def forward(
-            self,
-            x: Tensor,
-            freqs_cis: Optional[Tensor],
-            bos_mask: Optional[Tensor] = None,
-            segment_idx: Optional[Tensor] = None,
-            prev_segment_count: Optional[Tensor] = None,
-            moe_router_load_balancing_type: Optional[str] = None,
-            attn_stability_control: int = 0,
-            deterministic: bool = True,
-            cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
-            Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-            Tuple[Tensor, Tensor, Tensor],
-            Tuple[Tensor, Tensor, Tensor]]] = None,
+        self,
+        x: Tensor,
+        freqs_cis: Optional[Tensor],
+        bos_mask: Optional[Tensor] = None,
+        segment_idx: Optional[Tensor] = None,
+        prev_segment_count: Optional[Tensor] = None,
+        moe_router_load_balancing_type: Optional[str] = None,
+        attn_stability_control: int = 0,
+        deterministic: bool = True,
+        cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
+                              Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
+                              Tuple[Tensor, Tensor, Tensor],
+                              Tuple[Tensor, Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
 
         if self.fused_block and self.training:
