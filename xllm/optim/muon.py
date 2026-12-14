@@ -71,9 +71,9 @@ def newton_schulz(X: Tensor, eps: float = NS_EPS) -> Tensor:
     - X is scaled by s = ||A^2||_F^(1/4) >= s_max, 5% more for rounding: within k^(1/8) of s_max where ||X||_F is
       within k^(1/2) (k = min(m, n)), so the small singular values start higher. s comes from the first step's A^2
       and folds into that step: p(X / s) = (a X + (b / s^2 A + c / s^4 A^2) X) / s.
-    - The first step runs in bf16, whose range holds any X; the others in fp16, whose 3 more mantissa bits bring the
-      singular values above 5e-6 of the largest to 1 within ~1e-3 (smaller ones stay proportionally small: noise
-      directions are not lifted). The sums run in cuBLAS epilogues (baddbmm's alpha / beta), in fp32."""
+    - The first polynomial peaks at 1.665, close to the next polynomial's unstable fixed point at 1.683.
+      Rounding A and A^2 to bf16 can push a singular value past it and cause later steps to overflow.
+      Use fp32 tensors for the first step and fp16 for the remaining nine."""
     tall = X.shape[-2] > X.shape[-1]
 
     def gram(X):
@@ -85,11 +85,12 @@ def newton_schulz(X: Tensor, eps: float = NS_EPS) -> Tensor:
     X = X.to(torch.bfloat16)
     n = X.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1e-30)  # max|x|: nothing is squared, cannot underflow
     X = X / torch.exp2(torch.floor(torch.log2(n)))                  # a power of two: exact in bf16, no second rounding
+    X = X.float()
     A = gram(X)
     AA = A @ A
-    s = AA.float().norm(dim=(-2, -1), keepdim=True).pow(0.25) * 1.05 + eps
+    s = AA.norm(dim=(-2, -1), keepdim=True).pow(0.25) * 1.05 + eps
     (a, b, c), *rest = NS_COEFFS
-    B = (AA.float() * (c / s**4) + A.float() * (b / s**2)).bfloat16()
+    B = AA * (c / s**4) + A * (b / s**2)
     X = torch.div(step(X, B, a), s, out=torch.empty_like(X, dtype=torch.half))
     for a, b, c in rest:
         A = gram(X)
