@@ -24,11 +24,11 @@ def _step(collector, step, layers=None):
     """One step: begin, record an activation per layer, end forward, flush. Returns (was active, logged)."""
     logged = []
     collector.begin_step(step)
-    active = health.active_collector() is collector
+    active = health._ACTIVE_COLLECTOR is collector
     for layer_idx in range(collector.num_layers) if layers is None else layers:
         collector.record_activation(layer_idx, torch.tensor([float(step)]))
     collector.end_forward()
-    assert health.active_collector() is None
+    assert health._ACTIVE_COLLECTOR is None
     collector.flush(SimpleNamespace(log=lambda metrics, step: logged.append((step, metrics))), step)
     return active, logged
 
@@ -105,6 +105,47 @@ def test_matrix_norms_are_recorded_once_per_step():
     collector.record_matrix_norms(model)
     with pytest.raises(RuntimeError, match="Duplicate matrix norm records"):
         collector.record_matrix_norms(model)
+
+
+# Module hooks: nothing without an active collector, forwarded to the one begin_step made active
+
+A, B, C, D = (object() for _ in range(4))
+HOOKS = [  # hook, its arguments, what the collector method receives
+    ("record_activation", (0, A), ((0, A), {})),
+    ("record_query_key_stats", (0, A, B), ((0, A, B), {"kq": None})),
+    ("record_router_stats", ("moe", 0, A, B), (("moe", 0, A, B, None, None), {})),
+    ("record_logits_stats", (health.LogitsStats(A, B, C, D),), ((A, B, C, D), {})),
+    ("record_gekko_query_key_stats", (0, A, B, C, D), ((0, A, B, C, D), {})),
+    ("record_gekko_update_ratio", (0, A), ((0, A), {})),
+    ("record_gekko_branches", (0, A, B, C), ((0, A, B, C), {})),
+]
+
+
+@pytest.mark.parametrize("name, args, forwarded", HOOKS)
+def test_module_hooks_reach_only_the_active_collector(monkeypatch, name, args, forwarded):
+    monkeypatch.setattr(health, "_ACTIVE_COLLECTOR", None)  # a collector an earlier test left active
+    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1)
+    calls = []
+    monkeypatch.setattr(collector, name, lambda *a, **k: calls.append((a, k)))
+    getattr(health, name)(*args)
+    collector.begin_step(1)
+    getattr(health, name)(*args)
+    collector.end_forward()
+    getattr(health, name)(*args)
+    assert calls == [forwarded]
+
+
+@pytest.mark.parametrize("query, flag", [
+    ("logits_stats_enabled", "enable_logits_stats"), ("gekko_stats_enabled", "enable_gekko_stats"),
+])
+def test_enabled_queries_follow_the_active_collector(monkeypatch, query, flag):
+    monkeypatch.setattr(health, "_ACTIVE_COLLECTOR", None)
+    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1, **{flag: True})
+    assert not getattr(health, query)()
+    collector.begin_step(1)
+    assert getattr(health, query)()
+    collector.end_forward()
+    assert not getattr(health, query)()
 
 
 # Steps and families that are off

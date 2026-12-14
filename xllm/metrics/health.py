@@ -183,10 +183,6 @@ def _layer_matrix_counts(layer: Any, paths: _MatrixParameterPaths) -> Tuple[int,
     return matrix_counts(layer, len(_MATRIX_PARAMETER_PATHS))
 
 
-def active_collector() -> Optional["HealthMetricCollector"]:
-    return _ACTIVE_COLLECTOR
-
-
 def record_activation(layer_idx: int, x: torch.Tensor) -> None:
     if _ACTIVE_COLLECTOR is not None:
         _ACTIVE_COLLECTOR.record_activation(layer_idx, x)
@@ -205,6 +201,27 @@ def record_router_stats(
 ) -> None:
     if _ACTIVE_COLLECTOR is not None:
         _ACTIVE_COLLECTOR.record_router_stats(family, layer_idx, tokens_per_route, topk_scores, router_bias, aux_loss)
+
+
+def gekko_stats_enabled() -> bool:
+    return _ACTIVE_COLLECTOR is not None and _ACTIVE_COLLECTOR.enable_gekko_stats
+
+
+def record_gekko_query_key_stats(
+    layer_idx: int, query: torch.Tensor, key: torch.Tensor, sca_query: torch.Tensor, sca_key_l2: Optional[torch.Tensor],
+) -> None:
+    if _ACTIVE_COLLECTOR is not None:
+        _ACTIVE_COLLECTOR.record_gekko_query_key_stats(layer_idx, query, key, sca_query, sca_key_l2)
+
+
+def record_gekko_update_ratio(layer_idx: Optional[int], ratio: torch.Tensor) -> None:
+    if _ACTIVE_COLLECTOR is not None and layer_idx is not None:
+        _ACTIVE_COLLECTOR.record_gekko_update_ratio(layer_idx, ratio)
+
+
+def record_gekko_branches(layer_idx: int, sca: torch.Tensor, awk: torch.Tensor, output_gate: torch.Tensor) -> None:
+    if _ACTIVE_COLLECTOR is not None:
+        _ACTIVE_COLLECTOR.record_gekko_branches(layer_idx, sca, awk, output_gate)
 
 
 def logits_stats_enabled() -> bool:

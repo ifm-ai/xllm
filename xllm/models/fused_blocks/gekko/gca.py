@@ -250,10 +250,9 @@ class GCABlockFunction(torch.autograd.Function):
 
         sk, _ = rmsnorm_fwd(xk_, knorm_w, local_kv_heads, rmsnorm_eps)
         sk = rearrange(sk, 'b l (k s) -> b l k s', k=local_kv_heads)
-        health_collector = health.active_collector()
         # Partial RoPE mutates sk; reduce its pre-RoPE vectors before that update.
         health_sca_key_l2 = None
-        if health_collector is not None and health_collector.enable_gekko_stats:
+        if health.gekko_stats_enabled():
             health_sca_key_l2 = torch.linalg.vector_norm(sk, dim=-1, dtype=torch.float32)
         # apply rotary embeddings
         sk = apply_rope(sk, freqs_cis, head_dim, rope_head_dim, False)
@@ -287,13 +286,12 @@ class GCABlockFunction(torch.autograd.Function):
 
         sq, _ = rmsnorm_fwd(xq_, qnorm_w, local_heads, rmsnorm_eps)
         sq = rearrange(sq, 'b l (h s) -> b l h s', h=local_heads)
-        if health_collector is not None:
-            # Both SCA norms are measured before RoPE.
-            health_collector.record_gekko_query_key_stats(
-                layer_id, xq_.reshape(bsz, seq_len, local_heads, head_dim),
-                xk_.reshape(bsz, seq_len, local_kv_heads, head_dim),
-                sq, sca_key_l2=health_sca_key_l2,
-            )
+        # Both SCA norms are measured before RoPE.
+        health.record_gekko_query_key_stats(
+            layer_id, xq_.reshape(bsz, seq_len, local_heads, head_dim),
+            xk_.reshape(bsz, seq_len, local_kv_heads, head_dim),
+            sq, sca_key_l2=health_sca_key_l2,
+        )
         del health_sca_key_l2
         # apply rotary embeddings
         sq = apply_rope(sq, freqs_cis, head_dim, rope_head_dim, False)
@@ -372,8 +370,7 @@ class GCABlockFunction(torch.autograd.Function):
         # B x L x E
         sca_out = rearrange(sca_out, 'b l h v -> b l (h v)')
         awk_out = rearrange(awk_out, 'b h l v -> b l (h v)')
-        if health_collector is not None:
-            health_collector.record_gekko_branches(layer_id, sca_out, awk_out, r)
+        health.record_gekko_branches(layer_id, sca=sca_out, awk=awk_out, output_gate=r)
         attn, _ = rmsnorm_fwd(sca_out + awk_out, None, local_heads, rmsnorm_eps)
         attn = torch.mul(attn, r, out=attn)
         attn, attn_out_rng_state = memory_efficient_dropout_fwd(attn, hidden_dropout, True)
