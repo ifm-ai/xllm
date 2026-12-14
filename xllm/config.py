@@ -51,6 +51,49 @@ class DataLoaderConfig(Config):
     drop_datasets: str = ""  # Comma-separated dataset paths, as written in the checkpoint's --data, to discard on resume
 
 
+CHAT_BRICKS_MIN_VERSION = "0.2.0"
+
+
+def _check_chat_bricks_installed() -> None:
+    """Fail at config time, not at the first record in a dataloader worker."""
+    from importlib.metadata import PackageNotFoundError, version
+    from packaging.version import Version
+
+    hint = f'pip install "chat-bricks>={CHAT_BRICKS_MIN_VERSION}"'
+    try:
+        installed = version("chat-bricks")
+    except PackageNotFoundError:
+        raise ValueError(f"chat_template.backend 'chat_bricks' needs the chat-bricks package: {hint}") from None
+    if Version(installed) < Version(CHAT_BRICKS_MIN_VERSION):
+        raise ValueError(
+            f"chat_template.backend 'chat_bricks' needs chat-bricks>={CHAT_BRICKS_MIN_VERSION}, "
+            f"found {installed}: {hint}"
+        )
+
+
+@dataclass
+class ChatTemplateConf(Config):
+    # How chat data is turned into tokens and a training mask.
+    # "hf": the tokenizer's apply_chat_template (default). "chat_bricks": the chat-bricks library.
+    backend: str = "hf"
+    # The chat-bricks template used for every chat source (e.g. "k2-horizon").
+    # Required for backend "chat_bricks"; not used by "hf".
+    template_name: Optional[str] = None
+
+    def __post_init__(self):
+        if self.backend not in ("hf", "chat_bricks"):
+            raise ValueError(f"chat_template.backend must be 'hf' or 'chat_bricks', got {self.backend!r}")
+        if self.backend == "chat_bricks" and not self.template_name:
+            raise ValueError("chat_template.backend 'chat_bricks' needs chat_template.template_name")
+        if self.backend == "chat_bricks":
+            _check_chat_bricks_installed()
+
+    @property
+    def chat_bricks_template(self) -> Optional[str]:
+        """The chat-bricks template to use, or None for the hf backend."""
+        return self.template_name if self.backend == "chat_bricks" else None
+
+
 @dataclass
 class SlurmConf(Config):
     is_slurm_job: bool = False
@@ -412,6 +455,7 @@ class TrainerConf(Config):
     valid: ValidConf
     tokenizer: TokenizerConf
     dataloader: DataLoaderConfig  # Configs for multi-source data loading.
+    chat_template: ChatTemplateConf = field(default_factory=ChatTemplateConf)  # How chat data is tokenized.
 
     # Training data / iterator
     data: str = ""  # Comma seperated data mix. Each mix is formatted as path:weight:json_key:source_format. Weights need not sum to 1.
