@@ -229,6 +229,7 @@ class ModelConf(Config):
     timenorm_backend: str = 'lookback'  # cub or lookback
     timenorm_centered_rms: bool = field(default=False, kw_only=True)  # Centered-RMS TimeNorm in attention blocks and GekkoOutputLayer
     timenorm_qkv_surprise_scale: float = field(default=0.0, kw_only=True)  # Detached bounded pre-QKV surprise gain exp(c * tanh(delta)) when > 0
+    timenorm_qkv_surprise_post_conv: bool = field(default=False, kw_only=True)  # In GatedChunkAttention, apply scalar surprise gain after q/k/v conv instead of pre-QKV
     layernorm_num_groups: int = 1  # Num of groups of features in LayerNorm/RMSNorm.
     memory_efficient_norm: bool = False  # Whether to use norm output for backward to save activation memory. Unsupported by 'cub' timestep norm backend.
     norm_affine: bool = True  # Enable learnable scaling in attention/FFN input norms (plus bias for LayerNorm).
@@ -294,6 +295,9 @@ class ModelConf(Config):
             f'timenorm_qkv_surprise_scale must be finite and >= 0, got {self.timenorm_qkv_surprise_scale}'
         if self.timenorm_qkv_surprise_scale > 0.0:
             assert self.timenorm_centered_rms, 'timenorm_qkv_surprise_scale requires timenorm_centered_rms=True'
+        if self.timenorm_qkv_surprise_post_conv:
+            assert self.timenorm_qkv_surprise_scale > 0.0, \
+                'timenorm_qkv_surprise_post_conv requires timenorm_qkv_surprise_scale > 0'
         if self.timenorm_centered_rms:
             assert not self.fused_block, 'fused_block does not support timenorm_centered_rms'
         assert self.causal_conv_backend in ['fla', 'triton']
