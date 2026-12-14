@@ -67,7 +67,7 @@ def _gather(input_: torch.Tensor, dim: Optional[int] = None) -> torch.Tensor:
     # shape and dimension.
     gather_dim = input_.dim() - 1 if dim is None else dim
     output = torch.empty(world_size, *input_.shape, dtype=input_.dtype, device=input_.device)
-    torch.distributed.all_gather_into_tensor(output, input_, group=group)
+    torch.distributed.all_gather_into_tensor(output, input_.contiguous(), group=group)
     output = reshape_gathered_tensor_along_specific_dim(output, gather_dim)
 
     return output
