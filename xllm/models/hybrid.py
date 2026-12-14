@@ -277,13 +277,43 @@ ConfStore["hybrid-gekko-4B"] = ModelConf(
 )
 
 ConfStore["hybrid-gekko-7B"] = ModelConf(
-    arch='hybrid', efficient_attention_layer='gekko', num_layers=46, full_attn_layer_list='5,15,25,35,45',
+    arch='hybrid', efficient_attention_layer='gekko', num_layers=46, full_attn_layer_list='9,18,27,36,45',
     chunk_size=4096, model_dim=3584, num_heads=40, num_kv_heads=8, head_dim=128, v_head_dim=128,
     qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
     rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
     causal_conv_width=4, causal_conv_weight_normalization=True,
     apply_conv_in_causal_attn=False, ffn_hidden_dim=8192, swiglu=True,
     layernorm_num_groups=4, timenorm_num_groups=56, apply_rmsnorm=True,
+    timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
+)
+
+ConfStore["hybrid-gekko-mova-28B-a3B"] = ModelConf(
+    arch='hybrid', efficient_attention_layer='gekko', num_layers=48, num_dense_layers=3,
+    full_attn_layer_list='7,17,27,37,47',
+    chunk_size=4096, model_dim=2048, num_heads=24, num_kv_heads=8, head_dim=128, v_head_dim=128,
+    qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
+    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
+    causal_conv_width=4, causal_conv_weight_normalization=True,
+    apply_conv_in_causal_attn=False, ffn_hidden_dim=6144, swiglu=True,
+    num_values=96, num_activated_values=6, num_experts=128, num_activated_experts=8,
+    num_shared_experts=1, expert_inter_dim=512, moe_router_score_func='sigmoid',
+    moe_router_bias=True, moe_router_bias_update_rate=1e-3, moe_router_scaling_factor=2.5,
+    layernorm_num_groups=4, timenorm_num_groups=32, apply_rmsnorm=True,
+    timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
+)
+
+ConfStore["hybrid-gekko-mova-560B-a21B"] = ModelConf(
+    arch='hybrid', efficient_attention_layer='gekko', num_layers=75, num_dense_layers=4,
+    full_attn_layer_list='3,11,20,29,38,47,56,65,74',
+    chunk_size=4096, model_dim=4096, num_heads=48, num_kv_heads=8, head_dim=128, v_head_dim=128,
+    qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
+    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
+    causal_conv_width=4, causal_conv_weight_normalization=True,
+    apply_conv_in_causal_attn=False, ffn_hidden_dim=12288, swiglu=True,
+    num_values=128, num_activated_values=8, num_experts=384, num_activated_experts=8,
+    num_shared_experts=1, expert_inter_dim=1536, moe_router_score_func='sigmoid',
+    moe_router_bias=True, moe_router_bias_update_rate=1e-3, moe_router_scaling_factor=2.5,
+    layernorm_num_groups=8, timenorm_num_groups=64, apply_rmsnorm=True,
     timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
 )
 
@@ -310,7 +340,7 @@ ConfStore["hybrid-hare-4B"] = ModelConf(
 )
 
 ConfStore["hybrid-hare-7B"] = ModelConf(
-    arch='hybrid', efficient_attention_layer='hare', num_layers=46, full_attn_layer_list='5,15,25,35,45',
+    arch='hybrid', efficient_attention_layer='hare', num_layers=46, full_attn_layer_list='9,18,27,36,45',
     chunk_size=4096, model_dim=3584, cema_ndim=16, num_heads=40, num_kv_heads=8, head_dim=128, v_head_dim=128,
     qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
     apply_nope_in_causal_attn=True, rope_head_dim=128, rope_base=500000,
