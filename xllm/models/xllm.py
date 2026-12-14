@@ -25,6 +25,7 @@ class XLLModel(nn.Module):
         super().__init__()
 
         self.arch = cfg.arch
+        self.efficient_attention_layer = cfg.efficient_attention_layer
         self.layers = None
         self.output = None
 

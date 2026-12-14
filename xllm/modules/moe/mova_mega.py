@@ -3,6 +3,7 @@ import math
 import torch
 from torch import Tensor
 import torch.nn.functional as F
+from einops import rearrange
 
 from xllm.health_metrics import get_active_health_collector
 from xllm.utils import get_init_fn
@@ -25,7 +26,6 @@ from xllm.modules.context_parallel import (
 from xllm.modules.rms_norm import GroupRMSNorm
 from xllm.modules.timestep_decay_norm import TimestepDecayNorm
 from xllm.modules.complex_exponential_moving_average import MultiHeadComplexEMA
-from xllm.modules.causal_conv import CausalConv1d
 from xllm.modules.sliding_chunk_attention import (
     SlidingChunkSoftmaxAttention,
     SlidingChunkSoftdeltaAttention,
@@ -141,17 +141,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             memory_efficient=memory_efficient_norm
         )
 
-        self.cema = MultiHeadComplexEMA(
-            mdim, ndim, cema_backend, cema_residual
-        )
-        self.cema_norm = GroupRMSNorm(
-            mdim,
-            num_groups=self.num_kv_heads,
-            elementwise_affine=False,
-            eps=rmsnorm_eps,
-            memory_efficient=True,
-        )
-
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
         # router
         self.router = TopKRouter(
@@ -193,6 +182,10 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             input_is_parallel=True,
             parallel_output=True,
             init_method=init_fn
+        )
+
+        self.cema = MultiHeadComplexEMA(
+            kdim + vdim, ndim, cema_backend, cema_residual
         )
 
         # qk-norm
@@ -357,7 +350,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
 
         # B x L x D
         x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
-        cema, hx = self.cema(x, hx, bos_mask_curr)
 
         sx = x
         # B x L x K
@@ -376,22 +368,31 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         # B*L*K x D/TP
         permuted_sx = torch.index_select(sx.view(bsz * seq_len, -1), 0, permute_indices)
         # B*L*K x V/TP
-        v = F.silu(self.wv(permuted_sx, group_sizes))
+        xv = F.silu(self.wv(permuted_sx, group_sizes))
         # permute xv
-        v = fused_permute_y(sorted_indices, v, routing_scores, bsz, seq_len, self.topk, self.permutation_backend)
-
-        # B x L x D
-        mx = self.cema_norm(cema)
-        mx = memory_efficient_dropout(mx, self.hidden_dropout, self.training)
+        xv = fused_permute_y(sorted_indices, xv, routing_scores, bsz, seq_len, self.topk, self.permutation_backend)
 
         # awm gate
         prev_length = prev_akk.shape[2] if prev_akk is not None else 0
-        ag = self.forget_gate(mx, prev_length) if self.awm_forget_gate else None
+        ag = self.forget_gate(x, prev_length) if self.awm_forget_gate else None
 
         # B x L x D
-        mx = gather_copy_model_parallel_region(mx)
+        mx = gather_copy_model_parallel_region(x)
+        # B x L x Q/TP
         xq = self.wq(mx)
+        # B x L x K/TP
         xk = self.wk(mx)
+
+        # CEMA on KV
+        xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
+        xv = rearrange(xv, 'b l (k v) -> b l k v', k=self.local_kv_heads)
+        kv = rearrange(torch.cat([xk, xv], dim=-1), 'b l k d -> b l (k d)')
+        kv, hx = self.cema(kv, hx, bos_mask_curr)
+        # unpack KV
+        kv = rearrange(kv, 'b l (k d) -> b l k d', k=self.local_kv_heads)
+        xk, xv = torch.split(kv, [self.head_dim, self.v_head_dim], dim=-1)
+        xk = rearrange(xk, 'b l k s -> b l (k s)')
+        xv = rearrange(xv, 'b l k v -> b l (k v)')
 
         # qk-norm
         sq = self.query_norm(xq)
@@ -409,12 +410,12 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         prev_av = prev_v.transpose(1, 2) if prev_v is not None else None
         # SCA
         sca, prev_sk, prev_v = self.sliding_chunk_attention(
-            sq, sk, v, freqs_cis, prev_sk, prev_sv,
+            sq, sk, xv, freqs_cis, prev_sk, prev_sv,
             bos_mask, segment_idx, stability_control, deterministic
         )
         # AWM
         awk, memory, log_norm_term, prev_aqk, prev_akk, _, prev_ag = self.adaptive_working_memory(
-            xq, xk, v, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
+            xq, xk, xv, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
         )
 
         # B x L x E/TP
@@ -443,26 +444,26 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             if bos_mask is not None:
                 send_to_next_context_parallel_region(prev_count)
             prev_tensor = self._pack_prev_tensors(
-                prev_mean, prev_var, hx, conv_state_v, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
+                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
             )
             prev_tensor = send_to_next_context_parallel_region(prev_tensor)
             attn = attn + finite_zero_anchor(prev_tensor, attn)
 
         # B x L x D/TP
-        h = self.wo(attn) + cema
+        h = self.wo(attn)
         h = memory_efficient_dropout(h, self.dropout, self.training)
         # residual
         out = self.residual(h, residual, c=attn)
 
         if cache is not None:
-            cache = (cache_sca, cache_awk, cache_norm, hx, conv_state_v)
+            cache = (cache_sca, cache_awk, cache_norm, hx)
 
         return out, aux_loss, cache
 
     def extra_repr(self) -> str:
         return 'dim={}, heads={} ({}), head_dim={} ({}), v_head_dim={}, values={} ({}), chunk={}, ' \
-               'backends=({}, {}, {}, {}, {}, {}), gate={}, init={} ({})'.format(
+               'backends=({}, {}, {}, {}, {}), gate={}, init={} ({})'.format(
             self.mdim, self.num_heads, self.num_kv_heads, self.head_dim, self.rope_head_dim, self.v_head_dim,
-            self.n_values, self.topk, self.chunk_size, self.timenorm_backend, self.cema_backend, self.causal_conv_backend,
-            self.sca_backend, self.value_backend, self.permutation_backend, self.attn_gate_fn, self.init_mode, self.init_std
+            self.n_values, self.topk, self.chunk_size, self.timenorm_backend, self.cema_backend, self.sca_backend,
+            self.value_backend, self.permutation_backend, self.attn_gate_fn, self.init_mode, self.init_std
         )

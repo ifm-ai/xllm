@@ -8,7 +8,6 @@ from einops import rearrange
 from .rms_norm import GroupRMSNorm
 from .timestep_decay_norm import TimestepDecayNorm
 from .complex_exponential_moving_average import MultiHeadComplexEMA
-from xllm.modules.causal_conv import CausalConv1d
 from xllm.modules.sliding_chunk_attention import (
     SlidingChunkSoftmaxAttention,
     SlidingChunkSoftdeltaAttention,
@@ -163,7 +162,7 @@ class MovingAverageGatedAttention(nn.Module):
         )
 
         self.cema = MultiHeadComplexEMA(
-            qdim + kdim + vdim, ndim, cema_backend, cema_residual
+            kdim + vdim, ndim, cema_backend, cema_residual
         )
 
         # qk-norm
@@ -290,7 +289,7 @@ class MovingAverageGatedAttention(nn.Module):
         bsz, seq_len, _ = x.size()
         n_groups = self.timenorm.groups_per_partition
         ndim = self.cema.ndim
-        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim + self.v_head_dim)
+        cdim = self.local_kv_heads * (self.head_dim + self.v_head_dim)
         csize = self.chunk_size
         sdim = self.local_kv_heads * (self.head_dim * 3 + self.v_head_dim)
         adim = self.local_kv_heads * (self.head_dim * self.v_head_dim + self.head_dim + (self.head_dim if self.awm_forget_gate else 0))
@@ -325,7 +324,7 @@ class MovingAverageGatedAttention(nn.Module):
         bsz = x.size(0)
         n_groups = self.timenorm.groups_per_partition
         ndim = self.cema.ndim
-        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim + self.v_head_dim)
+        cdim = self.local_kv_heads * (self.head_dim + self.v_head_dim)
         csize = self.chunk_size
         n_kv_heads = self.local_kv_heads
         kdim = self.head_dim
@@ -406,26 +405,21 @@ class MovingAverageGatedAttention(nn.Module):
 
         # B x L x D
         mx = gather_copy_model_parallel_region(x)
-
         # B x L x Q/TP
         xq = self.wq(mx)
         # B x L x K/TP
         xk = self.wk(mx)
 
-        # CEMA
-        nq = self.num_heads // self.num_kv_heads
-        xq = rearrange(xq, 'b l (k ns) -> b l k ns', k=self.local_kv_heads)
+        # CEMA on KV
         xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
         xv = rearrange(xv, 'b l (k v) -> b l k v', k=self.local_kv_heads)
-        qkv = rearrange(torch.cat([xq, xk, xv], dim=-1), 'b l k d -> b l (k d)')
-        qkv, hx = self.cema(qkv, hx, bos_mask_curr)
-        qkv = rearrange(qkv, 'b l (k d) -> b l k d', k=self.local_kv_heads)
-        xq, xk, xv = torch.split(
-            qkv, [nq * self.head_dim, self.head_dim, self.v_head_dim], dim=-1
-        )
-        xq = rearrange(xq, 'b l k ns -> b l (k ns)')
+        kv = rearrange(torch.cat([xk, xv], dim=-1), 'b l k d -> b l (k d)')
+        kv, hx = self.cema(kv, hx, bos_mask_curr)
+        # unpack KV
+        kv = rearrange(kv, 'b l (k d) -> b l k d', k=self.local_kv_heads)
+        xk, xv = torch.split(kv, [self.head_dim, self.v_head_dim], dim=-1)
         xk = rearrange(xk, 'b l k s -> b l (k s)')
-        v = F.silu(rearrange(xv, 'b l k v -> b l (k v)'))
+        xv = F.silu(rearrange(xv, 'b l k v -> b l (k v)'))
 
         # qk-norm
         sq = self.query_norm(xq)
@@ -443,12 +437,12 @@ class MovingAverageGatedAttention(nn.Module):
         prev_av = prev_v.transpose(1, 2) if prev_v is not None else None
         # SCA
         sca, prev_sk, prev_v = self.sliding_chunk_attention(
-            sq, sk, v, freqs_cis, prev_sk, prev_sv,
+            sq, sk, xv, freqs_cis, prev_sk, prev_sv,
             bos_mask, segment_idx, stability_control, deterministic
         )
         # AWM
         awk, memory, log_norm_term, prev_aqk, prev_akk, _, prev_ag = self.adaptive_working_memory(
-            xq, xk, v, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
+            xq, xk, xv, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
         )
 
         # B x L x E/TP

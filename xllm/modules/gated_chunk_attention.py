@@ -431,7 +431,7 @@ class GatedChunkAttention(nn.Module):
 
         # B x L x V/TP
         output_final_state = cache is not None or should_send_to_next()
-        v, conv_state_v = self.v_conv(
+        xv, conv_state_v = self.v_conv(
             self.wv(x), conv_state_v, bos_mask_curr, output_final_state, deterministic
         )
 
@@ -482,12 +482,12 @@ class GatedChunkAttention(nn.Module):
         prev_av = prev_v.transpose(1, 2) if prev_v is not None else None
         # SCA
         sca, prev_sk, prev_v = self.sliding_chunk_attention(
-            sq, sk, v, freqs_cis, prev_sk, prev_sv,
+            sq, sk, xv, freqs_cis, prev_sk, prev_sv,
             bos_mask, segment_idx, stability_control, deterministic
         )
         # AWM
         awk, memory, log_norm_term, prev_aqk, prev_akk, _, prev_ag = self.adaptive_working_memory(
-            xq, xk, v, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
+            xq, xk, xv, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
         )
 
         if health_collector is not None:

@@ -42,7 +42,7 @@ def build(arch):
         from xllm.models.gekko import Gekko as cls
         cfg = ModelConf(**(MODEL | dict(arch="gekko", init_mode="he")))
     elif arch == "hybrid":
-        from xllm.models.hybrid import HybridGekko as cls
+        from xllm.models.hybrid import HybridModel as cls
         cfg = ModelConf(**(MODEL | dict(arch="hybrid", init_mode="he", full_attn_layer_list="1",
                                         apply_conv_in_causal_attn=True, apply_attn_gate=True, qknorm=True)))
     else:

@@ -14,7 +14,7 @@ from xllm.models.blocks.mega_ffn import (
 from xllm.models.blocks.mha_moe import moe_num_params
 
 
-class GekkoMoVABlock(nn.Module):
+class HareMoVABlock(nn.Module):
     def __init__(self, cfg: ModelConf, layer_id: int):
         super().__init__()
         self.layer_id = layer_id
@@ -189,7 +189,7 @@ def mega_mova_num_params(
 ):
     # MEGA: wq, wk, wr (the value projection is routed and counted below)
     mega_params = model_dim * (n_heads * (head_dim + v_head_dim) + n_kv_heads * head_dim)
-    cdim = n_heads * head_dim + n_kv_heads * (head_dim + v_head_dim)
+    cdim = n_kv_heads * (head_dim + v_head_dim)
     cema_params = cdim * cema_ndim * 4 + cdim
     # AWM forget gate
     if fgate:

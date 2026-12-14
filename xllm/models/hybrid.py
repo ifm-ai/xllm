@@ -28,6 +28,9 @@ from xllm.models.blocks import (
     GekkoBlock,
     GekkoMoEBlock,
     GekkoMoVABlock,
+    HareBlock,
+    HareMoEBlock,
+    HareMoVABlock,
     GekkoOutputLayer
 )
 from xllm.models.transformer import Transformer
@@ -35,9 +38,9 @@ from xllm.utils import get_init_fn
 from xllm.optim.roles import register_role
 
 
-class HybridGekko(XLLModel):
+class HybridModel(XLLModel):
     """
-        Gekko Architecture in
+        Hybrid architecture with efficient layers
         """
 
     def __init__(self, cfg: ModelConf, tokenizer: Tokenizer):
@@ -77,9 +80,15 @@ class HybridGekko(XLLModel):
         if layer_id in self.full_attention_layers:
             block_cls = TransformerBlock if layer_id < self.num_dense_layers else \
                 (TransformerMoVABlock if self.num_values > 0 else TransformerMoEBlock)
-        else:
+        elif self.efficient_attention_layer == 'gekko':
             block_cls = GekkoBlock if layer_id < self.num_dense_layers else \
                 (GekkoMoVABlock if self.num_values > 0 else GekkoMoEBlock)
+        elif self.efficient_attention_layer == 'hare':
+            block_cls = HareBlock if layer_id < self.num_dense_layers else \
+                (HareMoVABlock if self.num_values > 0 else HareMoEBlock)
+        else:
+            raise ValueError('Unknown architecture')
+
         return block_cls
 
     def forward(

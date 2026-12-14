@@ -173,6 +173,7 @@ class ModelConf(Config):
     ddp_backend: str = 'fsdp2'  # Distributed parameter sharding implementation: fsdp1 or fsdp2
     num_layers: int = 8
     model_dim: int = 1024  # Dimensions of token hidden state and residual stream
+    efficient_attention_layer: Optional[str] = None  # efficient attention layer in hybrid models
     full_attn_layer_list: Optional[str] = None  # Comma separated list of full attention layer indices
     # Attention
     chunk_size: int = 2048  # Used for local attention, memory update in Gekko and prefilling.
@@ -277,7 +278,7 @@ class ModelConf(Config):
         return self.embed_multiplier * self.embed_multiplier
 
     def __post_init__(self):
-        assert self.arch in ['transformer', 'gekko', 'hybrid']
+        assert self.arch in ['transformer', 'hybrid']
         assert self.ddp_backend in ['fsdp1', 'fsdp2']
         assert self.embed_multiplier > 0 and math.isfinite(self.stream_eps_scale), \
             f'model.embed_multiplier must be finite and > 0, got {self.embed_multiplier}'
@@ -325,11 +326,11 @@ class ModelConf(Config):
             assert self.arch == 'hybrid', 'NoPE requires hybrid architecture'
 
         if self.arch == 'hybrid':
+            assert self.efficient_attention_layer in ['gekko', 'hare']
             assert self.full_attn_layer_list is not None
 
-        if self.arch in ['transformer', 'hybrid']:
-            if self.fused_block:
-                assert self.causal_attn_backend is not None, 'requiring efficient attention when using fused block'
+        if self.fused_block:
+            assert self.causal_attn_backend is not None, 'requiring efficient attention when using fused block'
 
 
 @dataclass
@@ -534,9 +535,9 @@ class TrainerConf(Config):
         assert self.eval_freq < 0 or (self.eval_freq % self.log_freq == 0)
         if self.health_metrics:
             assert self.health_log_freq > 0
-            assert self.model.arch in ("transformer", "gekko"), "Health metrics require Transformer or Gekko"
-            if self.model.arch == "gekko":
-                assert self.model.attn_act_func == "softmax", "Gekko health metrics currently require softmax attention"
+            assert self.model.arch in ("transformer", "hybrid"), "Health metrics require Transformer or Hybrid"
+            if self.model.arch == "hybrid":
+                assert self.model.attn_act_func == "softmax", "Hybrid health metrics currently require softmax attention"
                 assert self.model.num_experts == 0 and self.model.num_values == 0, "Gekko health metrics currently require dense layers"
         if self.health_gekko_stats:
             assert self.health_metrics, "Gekko statistics require health_metrics=true"
@@ -575,6 +576,6 @@ class TrainerConf(Config):
         assert self.model.num_heads % self.model_parallel_size == 0, f"{self.model.num_heads}/{self.model_parallel_size}"
         assert self.model.layernorm_num_groups == 1 or self.model.layernorm_num_groups % self.model_parallel_size == 0, \
             f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"
-        if self.model.arch in ['gekko', 'hybrid'] or self.model.num_values > 0:
+        if self.model.arch in ['hybrid'] or self.model.num_values > 0:
             assert self.model.layernorm_num_groups % self.model_parallel_size == 0, \
                 f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"

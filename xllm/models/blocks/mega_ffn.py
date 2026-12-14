@@ -11,7 +11,7 @@ from xllm.config import ModelConf
 from xllm.models.blocks.mha_ffn import ffn_num_params
 
 
-class GekkoBlock(nn.Module):
+class HareBlock(nn.Module):
     def __init__(self, cfg: ModelConf, layer_id: int):
         super().__init__()
         self.layer_id = layer_id
@@ -155,7 +155,7 @@ def mega_num_params(
 ):
     # MEGA
     mega_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
-    cdim = n_heads * head_dim + n_kv_heads * (head_dim + v_head_dim)
+    cdim = n_kv_heads * (head_dim + v_head_dim)
     cema_params = cdim * cema_ndim * 4 + cdim
     # AWM forget gate
     if fgate:

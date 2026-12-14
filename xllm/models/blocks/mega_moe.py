@@ -14,7 +14,7 @@ from xllm.models.blocks.mega_ffn import (
 from xllm.models.blocks.mha_moe import moe_num_params
 
 
-class GekkoMoEBlock(nn.Module):
+class HareMoEBlock(nn.Module):
     def __init__(self, cfg: ModelConf, layer_id: int):
         super().__init__()
         self.layer_id = layer_id
@@ -107,6 +107,7 @@ class GekkoMoEBlock(nn.Module):
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
                               Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
+
         if self.fused_block and self.training:
             raise NotImplementedError
 

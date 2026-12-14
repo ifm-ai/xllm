@@ -19,9 +19,8 @@ from xllm.utils import (
 )
 from xllm.data.dataset_streamer.tokenizer import Tokenizer
 from xllm.models.xllm import XLLModel
-from xllm.models.gekko import Gekko
 from xllm.models.transformer import Transformer
-from xllm.models.hybrid import HybridGekko
+from xllm.models.hybrid import HybridModel
 
 logger = getLogger()
 
@@ -29,8 +28,7 @@ logger = getLogger()
 def get_model_cls(arch: str):
     return {
         "transformer": Transformer,
-        "gekko": Gekko,
-        "hybrid": HybridGekko
+        "hybrid": HybridModel
     }[arch]
 
 
@@ -157,8 +155,6 @@ def init_cache(model: nn.Module):
 
     if model.arch == 'transformer':
         return init_transformer_cache(model)
-    elif model.arch == 'gekko':
-        return init_gekko_cache(model)
     elif model.arch == 'hybrid':
         return init_hybrid_cache(model)
     else:
@@ -170,20 +166,16 @@ def init_transformer_cache(model):
     return cache
 
 
-def init_gekko_cache(model):
-    cache_layers = [((None, None, 0), (None, None, None, None, None), (None, None, None), None) for _ in range(model.num_layers)]
-    cache_norm = (None, None, None)
-    cache_segment = (None, None, None)
-    cache = (cache_layers, cache_norm, cache_segment)
-    return cache
-
-
 def init_hybrid_cache(model):
     def get_layer_cache(layer_id):
-        return full_attn_layer if layer_id in model.full_attention_layers else gekko_layer
+        effn_layer = {"gekko": gekko_layer, "hare": hare_layer}[model.efficient_attention_layer]
+        assert effn_layer is not None
+        return full_attn_layer if layer_id in model.full_attention_layers else effn_layer
 
     full_attn_layer = ((None, None, 0), (None, None, None))
-    gekko_layer = ((None, None, 0), (None, None, None, None, None), (None, None, None), None)
+    hare_layer = ((None, None, 0), (None, None, None, None, None), (None, None, None), None)
+    gekko_layer = ((None, None, 0), (None, None, None, None, None), (None, None, None), (None, None, None))
+
     cache_layers = [get_layer_cache(i) for i in range(model.num_layers)]
     cache_norm = (None, None, None)
     cache_segment = (None, None, None)
