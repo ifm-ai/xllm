@@ -128,14 +128,14 @@ class GekkoMoEBlock(nn.Module):
         apply_bias_term = self.gca.apply_bias_term
         conv_width = self.gca.q_conv.kernel_size
         attn_act_func = self.gca.attn_act_func
-        fgate = self.mega.awm_forget_gate
+        fgate = self.gca.awm_forget_gate
         expert_inter_dim = self.moe.inter_dim
         n_shared_experts = self.moe.n_shared_experts
         n_experts = self.moe.n_experts
         n_activated_experts = self.moe.topk
 
         # GCA
-        mega_params = gca_num_params(
+        gca_params = gca_num_params(
             model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
             conv_width, fgate, apply_bias_term, self.residual_func, self.residual_heads
         )
@@ -146,8 +146,8 @@ class GekkoMoEBlock(nn.Module):
             self.apply_rmsnorm, self.residual_func, self.residual_heads
         )
 
-        activated_params = mega_params + activated_moe_params
-        total_params = mega_params + total_moe_params
+        activated_params = gca_params + activated_moe_params
+        total_params = gca_params + total_moe_params
 
         return total_params, activated_params
 
