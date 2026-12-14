@@ -98,6 +98,13 @@ class _RouterRecord(NamedTuple):
     bias: Optional[torch.Tensor]
 
 
+class LogitsStats(NamedTuple):
+    sum: torch.Tensor
+    count: torch.Tensor
+    minimum: torch.Tensor
+    maximum: torch.Tensor
+
+
 def _matrix_parameter_paths(layer: Any, fqns: list[str]) -> _MatrixParameterPaths:
     """Resolve the norm parameter set of one decoder layer from its parameter names."""
     if not hasattr(layer, "gda"):
@@ -213,20 +220,17 @@ def record_logits(logits: torch.Tensor, targets: Optional[torch.Tensor], mask: O
     if mask is not None:
         valid.logical_and_(mask.to(torch.bool))
     minimums, maximums = torch.aminmax(logits, dim=-1)
-    record_logits_stats(
-        logits.sum(dim=-1).masked_fill(~valid, 0.0).sum(),
-        valid.sum() * logits.shape[-1],
-        minimums.masked_fill(~valid, float("inf")).min(),
-        maximums.masked_fill(~valid, -float("inf")).max(),
-    )
+    record_logits_stats(LogitsStats(
+        sum=logits.sum(dim=-1).masked_fill(~valid, 0.0).sum(),
+        count=valid.sum() * logits.shape[-1],
+        minimum=minimums.masked_fill(~valid, float("inf")).min(),
+        maximum=maximums.masked_fill(~valid, -float("inf")).max(),
+    ))
 
 
-def record_logits_stats(
-    logits_sum: torch.Tensor, logits_count: torch.Tensor,
-    logits_minimum: torch.Tensor, logits_maximum: torch.Tensor,
-) -> None:
+def record_logits_stats(stats: LogitsStats) -> None:
     if _ACTIVE_COLLECTOR is not None:
-        _ACTIVE_COLLECTOR.record_logits_stats(logits_sum, logits_count, logits_minimum, logits_maximum)
+        _ACTIVE_COLLECTOR.record_logits_stats(stats.sum, stats.count, stats.minimum, stats.maximum)
 
 
 def _pack_extrema(values: list[torch.Tensor]) -> torch.Tensor:

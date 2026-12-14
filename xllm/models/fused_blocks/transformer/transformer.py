@@ -520,7 +520,7 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
             collect_logits_stats=health.logits_stats_enabled(),
         )
         if output.logits_stats is not None:
-            health.record_logits_stats(*output.logits_stats)
+            health.record_logits_stats(output.logits_stats)
         loss, grad_mx, grad_wo = output.loss, output.grad_input, output.grad_weight
 
         ctx.save_for_backward(

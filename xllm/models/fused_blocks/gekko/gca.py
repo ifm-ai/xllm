@@ -1139,7 +1139,7 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
             collect_logits_stats=health.logits_stats_enabled(),
         )
         if output.logits_stats is not None:
-            health.record_logits_stats(*output.logits_stats)
+            health.record_logits_stats(output.logits_stats)
         loss, grad_tsn, grad_wo = output.loss, output.grad_input, output.grad_weight
 
         if send_to_next:
