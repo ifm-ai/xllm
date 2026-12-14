@@ -28,6 +28,9 @@ from xllm.models.blocks import (
     GekkoBlock,
     GekkoMoEBlock,
     GekkoMoVABlock,
+    HareBlock,
+    HareMoEBlock,
+    HareMoVABlock,
     GekkoOutputLayer
 )
 from xllm.models.transformer import Transformer
@@ -35,9 +38,9 @@ from xllm.utils import get_init_fn
 from xllm.optim.roles import register_role
 
 
-class HybridGekko(XLLModel):
+class HybridModel(XLLModel):
     """
-        Gekko Architecture in
+        Hybrid architecture with efficient layers
         """
 
     def __init__(self, cfg: ModelConf, tokenizer: Tokenizer):
@@ -77,9 +80,15 @@ class HybridGekko(XLLModel):
         if layer_id in self.full_attention_layers:
             block_cls = TransformerBlock if layer_id < self.num_dense_layers else \
                 (TransformerMoVABlock if self.num_values > 0 else TransformerMoEBlock)
-        else:
+        elif self.efficient_attention_layer == 'gekko':
             block_cls = GekkoBlock if layer_id < self.num_dense_layers else \
                 (GekkoMoVABlock if self.num_values > 0 else GekkoMoEBlock)
+        elif self.efficient_attention_layer == 'hare':
+            block_cls = HareBlock if layer_id < self.num_dense_layers else \
+                (HareMoVABlock if self.num_values > 0 else HareMoEBlock)
+        else:
+            raise ValueError('Unknown architecture')
+
         return block_cls
 
     def forward(
@@ -241,29 +250,99 @@ class HybridGekko(XLLModel):
 # register some models configurations
 # fmt: off
 
+# Gekko
+
 ConfStore["hybrid-gekko-0.9B"] = ModelConf(
-    arch='hybrid', num_layers=28, full_attn_layer_list='7,17,27', chunk_size=4096, model_dim=1536,
-    cema_ndim=8, num_heads=8, num_kv_heads=4, head_dim=256, v_head_dim=256, qknorm=True,
-    apply_attn_gate=True, attn_gate_func='softplus', apply_nope_in_causal_attn=True,
-    rope_head_dim=128, rope_base=500000, ffn_hidden_dim=4096, swiglu=True,
+    arch='hybrid', efficient_attention_layer='gekko', num_layers=28, full_attn_layer_list='7,17,27',
+    chunk_size=4096, model_dim=1536, num_heads=8, num_kv_heads=4, head_dim=256, v_head_dim=256,
+    qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
+    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
+    causal_conv_width=4, causal_conv_weight_normalization=True,
+    apply_conv_in_causal_attn=False, ffn_hidden_dim=4096, swiglu=True,
     layernorm_num_groups=2, timenorm_num_groups=24, apply_rmsnorm=True,
     timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
 )
 
 ConfStore["hybrid-gekko-4B"] = ModelConf(
-    arch='hybrid', num_layers=36, full_attn_layer_list='8,17,26,35', chunk_size=4096, model_dim=2560,
-    cema_ndim=8, num_heads=32, num_kv_heads=8, head_dim=128, v_head_dim=128, qknorm=True,
-    apply_attn_gate=True, attn_gate_func='softplus', apply_nope_in_causal_attn=True,
-    rope_head_dim=128, rope_base=500000, ffn_hidden_dim=9216, swiglu=True,
+    arch='hybrid', efficient_attention_layer='gekko', num_layers=36, full_attn_layer_list='8,17,26,35',
+    chunk_size=4096, model_dim=2560, num_heads=32, num_kv_heads=8, head_dim=128, v_head_dim=128,
+    qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
+    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
+    causal_conv_width=4, causal_conv_weight_normalization=True,
+    apply_conv_in_causal_attn=False, ffn_hidden_dim=9216, swiglu=True,
     layernorm_num_groups=4, timenorm_num_groups=40, apply_rmsnorm=True,
     timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
 )
 
 ConfStore["hybrid-gekko-7B"] = ModelConf(
-    arch='hybrid', num_layers=46, chunk_size=4096, full_attn_layer_list='5,15,25,35,45', model_dim=3584,
-    cema_ndim=8, num_heads=40, num_kv_heads=8, head_dim=128, v_head_dim=128, qknorm=True,
-    apply_attn_gate=True, attn_gate_func='softplus', apply_nope_in_causal_attn=True,
-    rope_head_dim=128, rope_base=500000, ffn_hidden_dim=8192, swiglu=True,
+    arch='hybrid', efficient_attention_layer='gekko', num_layers=46, full_attn_layer_list='9,18,27,36,45',
+    chunk_size=4096, model_dim=3584, num_heads=40, num_kv_heads=8, head_dim=128, v_head_dim=128,
+    qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
+    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
+    causal_conv_width=4, causal_conv_weight_normalization=True,
+    apply_conv_in_causal_attn=False, ffn_hidden_dim=8192, swiglu=True,
+    layernorm_num_groups=4, timenorm_num_groups=56, apply_rmsnorm=True,
+    timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
+)
+
+ConfStore["hybrid-gekko-mova-28B-a3B"] = ModelConf(
+    arch='hybrid', efficient_attention_layer='gekko', num_layers=48, num_dense_layers=3,
+    full_attn_layer_list='7,17,27,37,47',
+    chunk_size=4096, model_dim=2048, num_heads=24, num_kv_heads=8, head_dim=128, v_head_dim=128,
+    qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
+    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
+    causal_conv_width=4, causal_conv_weight_normalization=True,
+    apply_conv_in_causal_attn=False, ffn_hidden_dim=6144, swiglu=True,
+    num_values=96, num_activated_values=6, num_experts=128, num_activated_experts=8,
+    num_shared_experts=1, expert_inter_dim=512, moe_router_score_func='sigmoid',
+    moe_router_bias=True, moe_router_bias_update_rate=1e-3, moe_router_scaling_factor=2.5,
+    layernorm_num_groups=4, timenorm_num_groups=32, apply_rmsnorm=True,
+    timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
+)
+
+ConfStore["hybrid-gekko-mova-560B-a21B"] = ModelConf(
+    arch='hybrid', efficient_attention_layer='gekko', num_layers=75, num_dense_layers=4,
+    full_attn_layer_list='3,11,20,29,38,47,56,65,74',
+    chunk_size=4096, model_dim=4096, num_heads=48, num_kv_heads=8, head_dim=128, v_head_dim=128,
+    qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
+    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
+    causal_conv_width=4, causal_conv_weight_normalization=True,
+    apply_conv_in_causal_attn=False, ffn_hidden_dim=12288, swiglu=True,
+    num_values=128, num_activated_values=8, num_experts=384, num_activated_experts=8,
+    num_shared_experts=1, expert_inter_dim=1536, moe_router_score_func='sigmoid',
+    moe_router_bias=True, moe_router_bias_update_rate=1e-3, moe_router_scaling_factor=2.5,
+    layernorm_num_groups=8, timenorm_num_groups=64, apply_rmsnorm=True,
+    timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
+)
+
+# Hare
+
+ConfStore["hybrid-hare-0.9B"] = ModelConf(
+    arch='hybrid', efficient_attention_layer='hare', num_layers=28, full_attn_layer_list='7,17,27',
+    chunk_size=4096, model_dim=1536, cema_ndim=8, num_heads=8, num_kv_heads=4, head_dim=256, v_head_dim=256,
+    qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
+    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
+    ffn_hidden_dim=4096, swiglu=True,
+    layernorm_num_groups=2, timenorm_num_groups=24, apply_rmsnorm=True,
+    timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
+)
+
+ConfStore["hybrid-hare-4B"] = ModelConf(
+    arch='hybrid', efficient_attention_layer='hare', num_layers=36, full_attn_layer_list='8,17,26,35',
+    chunk_size=4096, model_dim=2560, cema_ndim=8, num_heads=32, num_kv_heads=8, head_dim=128, v_head_dim=128,
+    qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
+    rope_head_dim=128, rope_base=500000, apply_nope_in_causal_attn=True,
+    ffn_hidden_dim=9216, swiglu=True,
+    layernorm_num_groups=4, timenorm_num_groups=40, apply_rmsnorm=True,
+    timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
+)
+
+ConfStore["hybrid-hare-7B"] = ModelConf(
+    arch='hybrid', efficient_attention_layer='hare', num_layers=46, full_attn_layer_list='9,18,27,36,45',
+    chunk_size=4096, model_dim=3584, cema_ndim=16, num_heads=40, num_kv_heads=8, head_dim=128, v_head_dim=128,
+    qknorm=True, apply_attn_gate=True, attn_gate_func='softplus',
+    apply_nope_in_causal_attn=True, rope_head_dim=128, rope_base=500000,
+    ffn_hidden_dim=8192, swiglu=True,
     layernorm_num_groups=4, timenorm_num_groups=56, apply_rmsnorm=True,
     timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
 )

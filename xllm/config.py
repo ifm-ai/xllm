@@ -173,6 +173,7 @@ class ModelConf(Config):
     ddp_backend: str = 'fsdp2'  # Distributed parameter sharding implementation: fsdp1 or fsdp2
     num_layers: int = 8
     model_dim: int = 1024  # Dimensions of token hidden state and residual stream
+    efficient_attention_layer: Optional[str] = None  # efficient attention layer in hybrid models
     full_attn_layer_list: Optional[str] = None  # Comma separated list of full attention layer indices
     # Attention
     chunk_size: int = 2048  # Used for local attention, memory update in Gekko and prefilling.
@@ -209,13 +210,12 @@ class ModelConf(Config):
     # CEMA
     cema_ndim: int = 16
     cema_backend: str = 'seq'
-    cema_residual: bool = True
+    cema_residual: bool = False
     # Causal conv1d
     causal_conv_width: int = 4  # Width of Q/K/V causal convolution kernel in Gekko. Currently supports 1-4 tokens
     causal_conv_backend: str = 'triton'  # triton or fla
     causal_conv_weight_normalization: bool = True  # Whether to apply softmax normalization for causal convolution weights
     apply_conv_in_causal_attn: bool = False  # Whether to apply causal convs on qkv of MHA
-    apply_conv_in_sca: bool = False  # Whether to apply causal conv on value of SCA
     # Initialization
     init_mode: str = 'he'  # he, gaussian, xavier, or none (skipping init)
     init_std: Optional[float] = None  # Init std for gaussian; If None, deriving from input dimensions. he/xavier requires None
@@ -267,8 +267,8 @@ class ModelConf(Config):
 
     @property
     def full_attention_layers(self) -> Optional[List[int]]:
-        if self.full_attn_layer_list is None:
-            return None
+        if self.full_attn_layer_list is None or len(self.full_attn_layer_list) == 0:
+            return []
 
         layers = [int(layer_id) for layer_id in self.full_attn_layer_list.split(',')]
         return layers
@@ -278,7 +278,7 @@ class ModelConf(Config):
         return self.embed_multiplier * self.embed_multiplier
 
     def __post_init__(self):
-        assert self.arch in ['transformer', 'gekko', 'hybrid']
+        assert self.arch in ['transformer', 'hybrid']
         assert self.ddp_backend in ['fsdp1', 'fsdp2']
         assert self.embed_multiplier > 0 and math.isfinite(self.stream_eps_scale), \
             f'model.embed_multiplier must be finite and > 0, got {self.embed_multiplier}'
@@ -326,11 +326,10 @@ class ModelConf(Config):
             assert self.arch == 'hybrid', 'NoPE requires hybrid architecture'
 
         if self.arch == 'hybrid':
-            assert self.full_attn_layer_list is not None
+            assert self.efficient_attention_layer in ['gekko', 'hare']
 
-        if self.arch in ['transformer', 'hybrid']:
-            if self.fused_block:
-                assert self.causal_attn_backend is not None, 'requiring efficient attention when using fused block'
+        if self.fused_block:
+            assert self.causal_attn_backend is not None, 'requiring efficient attention when using fused block'
 
 
 @dataclass
@@ -422,13 +421,16 @@ class HealthConf(Config):
             assert not any(families), "Health statistics require health.enabled=true"
             return
         assert self.log_freq > 0
-        assert model.arch in ("transformer", "gekko"), "Health metrics require Transformer or Gekko"
-        if model.arch == "gekko":
-            assert model.attn_act_func == "softmax", "Gekko health metrics currently require softmax attention"
+        assert model.arch in ("transformer", "hybrid"), "Health metrics require Transformer or Hybrid"
+        if model.arch == "hybrid":
+            assert model.attn_act_func == "softmax", "Hybrid health metrics currently require softmax attention"
             assert model.num_experts == 0 and model.num_values == 0, "Gekko health metrics currently require dense layers"
         assert not self.gekko_stats or model.arch == "gekko", "Gekko statistics require model.arch=gekko"
         assert not self.moe_stats or model.num_experts > 0, "MoE statistics require model.num_experts > 0"
         assert not self.mova_stats or model.num_values > 0, "MoVA statistics require model.num_values > 0"
+        assert not (self.weight_norms or self.gradient_norms) or model.arch in ("transformer", "gekko"), (
+            "Matrix norms currently require a Transformer or Gekko"
+        )
         assert not (self.weight_norms or self.gradient_norms) or model.swiglu, "Matrix norms require SwiGLU"
 
 
@@ -573,6 +575,6 @@ class TrainerConf(Config):
         assert self.model.num_heads % self.model_parallel_size == 0, f"{self.model.num_heads}/{self.model_parallel_size}"
         assert self.model.layernorm_num_groups == 1 or self.model.layernorm_num_groups % self.model_parallel_size == 0, \
             f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"
-        if self.model.arch in ['gekko', 'hybrid'] or self.model.num_values > 0:
+        if self.model.arch in ['hybrid'] or self.model.num_values > 0:
             assert self.model.layernorm_num_groups % self.model_parallel_size == 0, \
                 f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"
