@@ -203,10 +203,10 @@ def _fused_linear_cross_entropy(
         log_z = (log_sum_exp + logits_max) if z_loss_coeff > 0.0 else None
 
         if compute_loss:
-            tok_loss = log_sum_exp - predicted_logits
-            if z_loss_coeff > 0.0:
-                tok_loss = tok_loss + z_loss_coeff * log_z.square()
-            loss_flat[start_idx:end_idx] = tok_loss
+            # Always report pure cross-entropy loss so training loss stays apples-to-apples
+            # comparable with runs that have logit_z_loss_coeff=0; the z-loss gradient is
+            # applied directly in `scores` below.
+            loss_flat[start_idx:end_idx] = log_sum_exp - predicted_logits
 
         if compute_grad:
             # softmax scores C x V
