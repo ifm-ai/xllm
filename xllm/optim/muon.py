@@ -82,16 +82,19 @@ def newton_schulz(X: Tensor, eps: float = NS_EPS) -> Tensor:
     def step(X, B, a):  # a X + X B, or a X + B X
         return torch.baddbmm(X, X, B, beta=a) if tall else torch.baddbmm(X, B, X, beta=a)
 
-    X = X.to(torch.bfloat16)
-    n = X.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1e-30)  # max|x|: nothing is squared, cannot underflow
-    X = X / torch.exp2(torch.floor(torch.log2(n)))                  # a power of two: exact in bf16, no second rounding
+    X0 = X.to(torch.bfloat16)
+    n = X0.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1e-30)  # max|x|: nothing is squared, cannot underflow
+    X = X0 / torch.exp2(torch.floor(torch.log2(n)))                  # a power of two: exact in bf16, no second rounding
     X = X.float()
     A = gram(X)
     AA = A @ A
     s = AA.norm(dim=(-2, -1), keepdim=True).pow(0.25) * 1.05 + eps
     (a, b, c), *rest = NS_COEFFS
-    B = AA * (c / s**4) + A * (b / s**2)
-    X = torch.div(step(X, B, a), s, out=torch.empty_like(X, dtype=torch.half))
+    # Reuse the fp32 Gram buffers for B and release A before allocating the full-size result.
+    B = AA.mul_(c / s**4).add_(A.mul_(b / s**2))
+    del A, AA
+    X = step(X, B, a)
+    X = torch.div(X, s, out=torch.empty_like(X0, dtype=torch.half))
     for a, b, c in rest:
         A = gram(X)
         X = step(X, torch.baddbmm(A, A, A, beta=b, alpha=c), a)  # B = b A + c A^2
