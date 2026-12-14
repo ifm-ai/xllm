@@ -267,7 +267,7 @@ class ModelConf(Config):
 
     @property
     def full_attention_layers(self) -> Optional[List[int]]:
-        if self.full_attn_layer_list is None or len(self.full_attention_layers) == 0:
+        if self.full_attn_layer_list is None or len(self.full_attn_layer_list) == 0:
             return []
 
         layers = [int(layer_id) for layer_id in self.full_attn_layer_list.split(',')]
