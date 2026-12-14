@@ -74,10 +74,9 @@ def tensor_parallel():
 
 
 def build(cfg, branch_scale=1.0, unscale_stream_eps=False):
-    from xllm.models.gekko import Gekko
-    from xllm.models.hybrid import HybridGekko
+    from xllm.models.hybrid import HybridModel
     from xllm.models.transformer import Transformer
-    cls = {"gekko": Gekko, "hybrid": HybridGekko, "transformer": Transformer}[cfg.arch]
+    cls = {"hybrid": HybridModel, "transformer": Transformer}[cfg.arch]
     torch.manual_seed(0)
     model = cls(cfg, SimpleNamespace(bos_id=1, eos_id=2, pad_id=0))
     if branch_scale != 1.0:

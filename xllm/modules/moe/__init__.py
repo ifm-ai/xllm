@@ -4,6 +4,7 @@ from .router import TopKRouter
 from .moe import NormalizedMoE
 from .mova_mha import MoVAttention
 from .mova_mega import MovingAverageGatedMoVAttention
+from .mova_gca import GatedChunkMoVAttention
 
 from typing import List
 from torch import nn
@@ -11,5 +12,5 @@ from torch import nn
 
 def mova_layer_ids(model: nn.Module) -> List[int]:
     """Decoder layers that hold MoVA attention, read from the built (possibly FSDP-wrapped) model."""
-    mova_cls = (MoVAttention, MovingAverageGatedMoVAttention)
+    mova_cls = (MoVAttention, GatedChunkMoVAttention, MovingAverageGatedMoVAttention)
     return sorted(module.layer_id for module in model.modules() if isinstance(module, mova_cls))
