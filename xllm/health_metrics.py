@@ -23,6 +23,8 @@ logger = getLogger()
 
 _ACTIVE_COLLECTOR: Optional["HealthMetricCollector"] = None
 _LocalStats = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
+_MatrixParameterPaths = Tuple[Tuple[str, str], ...]
+_MatrixNormBlock = Tuple[Tuple[str, ...], torch.Tensor, Optional[str]]
 
 _MATRIX_PARAMETER_PATHS = (
     ("attention.wq.weight", "attention/q_proj"),
@@ -34,33 +36,51 @@ _MATRIX_PARAMETER_PATHS = (
     ("nffn.fc2.weight", "mlp/down_proj"),
 )
 
-_GEKKO_MATRIX_PARAMETER_PATHS = (
-    ("gda.wq.weight", "attention/q_proj"),
-    ("gda.wk.weight", "attention/k_proj"),
-    ("gda.wv.weight", "attention/v_proj"),
-    ("gda.wo.weight", "attention/o_proj"),
-    ("gda.wr.weight", "attention/output_gate"),
-    ("gda.q_conv.weight", "attention/q_conv"),
-    ("gda.k_conv.weight", "attention/k_conv"),
-    ("gda.v_conv.weight", "attention/v_conv"),
-    ("gda.query_norm.weight", "attention/query_norm"),
-    ("gda.timenorm.weight", "attention/time_norm/weight"),
-    ("gda.timenorm.bias", "attention/time_norm/bias"),
-    ("nffn.fc1.weight", "mlp/gate_proj"),
-    ("nffn.fc3.weight", "mlp/up_proj"),
-    ("nffn.fc2.weight", "mlp/down_proj"),
-)
+def _gekko_dense_attr(layer: Any, fqns: Optional[list[str]] = None) -> Optional[str]:
+    """Return the dense Gekko attention attribute name (``'gca'`` or ``'gda'``) if applicable."""
+    if hasattr(layer, "moe"):
+        return None
+    if hasattr(layer, "gca") and not hasattr(layer.gca, "n_values"):
+        if fqns is not None and any("gda." in fqn for fqn in fqns) and not any("gca." in fqn for fqn in fqns):
+            return "gda"
+        return "gca"
+    if hasattr(layer, "gda") and not hasattr(layer.gda, "n_values"):
+        return "gda"
+    return None
+
+
+def _gekko_matrix_parameter_paths(attr: str) -> _MatrixParameterPaths:
+    return (
+        (f"{attr}.wq.weight", "attention/q_proj"),
+        (f"{attr}.wk.weight", "attention/k_proj"),
+        (f"{attr}.wv.weight", "attention/v_proj"),
+        (f"{attr}.wo.weight", "attention/o_proj"),
+        (f"{attr}.wr.weight", "attention/output_gate"),
+        (f"{attr}.q_conv.weight", "attention/q_conv"),
+        (f"{attr}.k_conv.weight", "attention/k_conv"),
+        (f"{attr}.v_conv.weight", "attention/v_conv"),
+        (f"{attr}.query_norm.weight", "attention/query_norm"),
+        (f"{attr}.timenorm.weight", "attention/time_norm/weight"),
+        (f"{attr}.timenorm.bias", "attention/time_norm/bias"),
+        ("nffn.fc1.weight", "mlp/gate_proj"),
+        ("nffn.fc3.weight", "mlp/up_proj"),
+        ("nffn.fc2.weight", "mlp/down_proj"),
+    )
+
+
+def _gekko_optional_matrix_parameter_paths(attr: str) -> _MatrixParameterPaths:
+    return (
+        (f"{attr}.wv.bias", "attention/v_proj/bias"),
+        (f"{attr}.wr.bias", "attention/output_gate/bias"),
+        ("nffn.norm.weight", "mlp/norm/weight"),
+        ("nffn.norm.bias", "mlp/norm/bias"),
+    )
+
+
+_GEKKO_MATRIX_PARAMETER_PATHS = _gekko_matrix_parameter_paths("gda")
 
 # Logged only when the layer has them (bias terms and an affine MLP norm).
-_GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS = (
-    ("gda.wv.bias", "attention/v_proj/bias"),
-    ("gda.wr.bias", "attention/output_gate/bias"),
-    ("nffn.norm.weight", "mlp/norm/weight"),
-    ("nffn.norm.bias", "mlp/norm/bias"),
-)
-
-_MatrixParameterPaths = Tuple[Tuple[str, str], ...]
-_MatrixNormBlock = Tuple[Tuple[str, ...], torch.Tensor, Optional[str]]
+_GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS = _gekko_optional_matrix_parameter_paths("gda")
 
 
 class _MatrixNormLayout(NamedTuple):
@@ -100,11 +120,12 @@ class _RouterRecord(NamedTuple):
 
 def _matrix_parameter_paths(layer: Any, fqns: list[str]) -> _MatrixParameterPaths:
     """Resolve the norm parameter set of one decoder layer from its parameter names."""
-    if not hasattr(layer, "gda"):
+    gekko_attr = _gekko_dense_attr(layer, fqns)
+    if gekko_attr is None:
         return _MATRIX_PARAMETER_PATHS
-    return _GEKKO_MATRIX_PARAMETER_PATHS + tuple(
+    return _gekko_matrix_parameter_paths(gekko_attr) + tuple(
         (suffix, matrix_path)
-        for suffix, matrix_path in _GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS
+        for suffix, matrix_path in _gekko_optional_matrix_parameter_paths(gekko_attr)
         if any(fqn.endswith(suffix) for fqn in fqns)
     )
 
@@ -162,15 +183,15 @@ def _layer_matrix_selections(
 ) -> list[MatrixSlice]:
     """Logical matrices stored in one parameter: one for a dense matrix, one per expert/value for packed ones."""
     dense_path = _matrix_metric_path(layer_idx, fqn, paths)
-    if hasattr(layer, "gda"):
-        # Gekko layers are dense (enforced in config); their paths already include the output gate.
+    if _gekko_dense_attr(layer) is not None:
+        # Dense Gekko layers already include the output gate in their path table.
         return [] if dense_path is None else [MatrixSlice(dense_path)]
     return matrix_slices(layer, layer_idx, fqn, shape, dense_path)
 
 
 def _layer_matrix_counts(layer: Any, paths: _MatrixParameterPaths) -> Tuple[int, int]:
     """(parameters that hold logged matrices, logical matrices logged) for one decoder layer."""
-    if hasattr(layer, "gda"):
+    if _gekko_dense_attr(layer) is not None:
         return len(paths), len(paths)
     return matrix_counts(layer, len(_MATRIX_PARAMETER_PATHS))
 

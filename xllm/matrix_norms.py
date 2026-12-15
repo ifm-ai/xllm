@@ -17,21 +17,29 @@ def matrix_slices(layer, layer_idx, fqn, shape, dense_path):
     prefix = f"layer_{layer_idx:03d}"
     if dense_path is not None:
         return [MatrixSlice(dense_path)]
-    if fqn in ("attention.wr.weight", "mova.wr.weight"):
+    if fqn in ("attention.wr.weight", "mova.wr.weight", "gca.wr.weight"):
         return [MatrixSlice(f"{prefix}/attention/output_gate")]
-    if fqn in ("moe.router.weight", "mova.router.weight"):
-        family = fqn.split(".")[0]
+    if fqn in ("moe.router.weight", "mova.router.weight", "gca.router.weight"):
+        family = "moe" if fqn.startswith("moe.") else "mova"
         return [MatrixSlice(f"{prefix}/{family}/router")]
-    if fqn in ("mova.wq.weight", "mova.wk.weight", "mova.wo.weight"):
+    if fqn in (
+        "mova.wq.weight", "mova.wk.weight", "mova.wo.weight",
+        "gca.wq.weight", "gca.wk.weight", "gca.wo.weight",
+    ):
         projection = {"wq": "q_proj", "wk": "k_proj", "wo": "o_proj"}[fqn.split(".")[1]]
         return [MatrixSlice(f"{prefix}/attention/{projection}")]
-    packed = fqn == "mova.wv.weight" or fqn.startswith("moe.experts.weight") or fqn in (
-        "moe.fc1.weight", "moe.fc2.weight", "moe.fc3.weight",
+    if fqn == "gca.wv.weight" and not hasattr(getattr(layer, "gca", None), "n_values"):
+        return [MatrixSlice(f"{prefix}/attention/v_proj")]
+    packed = (
+        fqn in ("mova.wv.weight", "gca.wv.weight")
+        or fqn.startswith("moe.experts.weight")
+        or fqn in ("moe.fc1.weight", "moe.fc2.weight", "moe.fc3.weight")
     )
     if packed and (shape is None or len(shape) != 2):
         raise RuntimeError(f"Missing 2D parameter shape for {prefix}/{fqn}: {shape}")
-    if fqn == "mova.wv.weight":
-        count = layer.mova.n_values
+    if fqn in ("mova.wv.weight", "gca.wv.weight"):
+        attn_mod = layer.mova if fqn.startswith("mova.") else layer.gca
+        count = attn_mod.n_values
         return _equal_slices(prefix, "mova/values", "v_proj", count, shape, 0)
     if fqn.startswith("moe.experts.weight"):
         projection = {"weight1": "gate_proj", "weight2": "down_proj", "weight3": "up_proj"}.get(fqn.split(".")[-1])
@@ -73,13 +81,15 @@ def _equal_slices(prefix, family, projection, count, shape, dim):
 
 
 def matrix_counts(layer, dense_count):
-    """Expected packed parameters and logical matrices, including optional gates."""
-    attention = getattr(layer, "mova", getattr(layer, "attention", None))
+    """Expected packed parameters and logical matrices, including optional gates and GCA/MoVA."""
+    attention = getattr(layer, "mova", getattr(layer, "gca", getattr(layer, "attention", None)))
     gate = int(getattr(attention, "wr", None) is not None)
     moe = getattr(layer, "moe", None)
+    values = getattr(attention, "n_values", 0)
     if moe is None:
+        if values:
+            return 5 + gate + 3, 4 + values + gate + 3
         return dense_count + gate, dense_count + gate
-    values = getattr(getattr(layer, "mova", None), "n_values", 0)
     attention_parameters = 5 if values else 4
     shared = moe.n_shared_experts
     parameters = attention_parameters + gate + 4 + (3 if shared else 0)
