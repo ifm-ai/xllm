@@ -17,6 +17,7 @@ class GekkoBlock(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
@@ -58,6 +59,7 @@ class GekkoBlock(nn.Module):
             apply_bias_term=cfg.apply_bias_term,
             memory_efficient_norm=cfg.memory_efficient_norm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -78,6 +80,7 @@ class GekkoBlock(nn.Module):
             apply_rmsnorm=cfg.apply_rmsnorm,
             memory_efficient_norm=cfg.memory_efficient_norm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -85,7 +88,7 @@ class GekkoBlock(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segment_idx: Optional[Tensor] = None,
@@ -103,7 +106,7 @@ class GekkoBlock(nn.Module):
             fn = GCABlockFunction
             return fn.apply(
                 self.layer_id,
-                x,
+                streams,
                 freqs_cis,
                 bos_mask,
                 segment_idx,
@@ -167,11 +170,11 @@ class GekkoBlock(nn.Module):
                 self.recompute_fc3_out,
             )
 
-        y, cache = self.gca(
-            x, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
+        streams, cache = self.gca(
+            streams, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
         )
-        out = self.nffn(y)
-        return out, None, cache
+        streams = self.nffn(streams)
+        return streams, None, cache
 
     def num_parameters(self):
         model_dim = self.gca.mdim
@@ -188,13 +191,14 @@ class GekkoBlock(nn.Module):
 
         # GCA
         gca_params = gca_num_params(
-            model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            conv_width, fgate, apply_bias_term, self.residual_func, self.residual_heads
+            model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width, fgate,
+            apply_bias_term, self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         # FFN
         ffn_params = ffn_num_params(
-            model_dim, ffn_hidden_dim, swiglu, self.apply_rmsnorm, self.residual_func, self.residual_heads
+            model_dim, ffn_hidden_dim, swiglu, self.apply_rmsnorm,
+            self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         activated_params = gca_params + ffn_params
@@ -213,16 +217,15 @@ class GekkoBlock(nn.Module):
         # TFLoPs
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + gca_non_matmul_flops_per_token(
-            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            conv_width, self.residual_func, self.residual_heads
+            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width
         )
 
         return tflops_per_token
 
 
 def gca_num_params(
-    model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-    conv_width, fgate, apply_bias_term, residual_func, residual_heads
+    model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width,
+    fgate, apply_bias_term, residual_func, residual_stream_width, residual_heads
 ):
     # GCA
     gca_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
@@ -235,7 +238,7 @@ def gca_num_params(
     if apply_bias_term:
         gca_params += n_heads * v_head_dim
     # residual
-    gca_params += num_params_in_residual(residual_func, model_dim, residual_heads, n_heads * v_head_dim)
+    gca_params += num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
     # conv params
     conv_params = conv_width * (n_heads * head_dim + n_kv_heads * (head_dim + v_head_dim))
     # norm params
@@ -245,7 +248,7 @@ def gca_num_params(
 
 
 def gca_non_matmul_flops_per_token(
-    chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width, residual_func, residual_heads
+    chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width
 ):
     qdim = n_heads * head_dim
     kdim = n_kv_heads * head_dim
@@ -263,10 +266,7 @@ def gca_non_matmul_flops_per_token(
     else:
         raise ValueError(f"Unknown attention activation function: {attn_act_func}")
     # AWM flops
-    tflops_per_token += (kdim * 2 + qdim) * v_head_dim
-    # residual
-    # TODO
-    res_flops = 0.0
+    awm_flops = (kdim * 2 + qdim) * v_head_dim
 
-    tflops_per_token += norm_flops + conv_flops + res_flops
+    tflops_per_token += norm_flops + conv_flops + awm_flops
     return tflops_per_token

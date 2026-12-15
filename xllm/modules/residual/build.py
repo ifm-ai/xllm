@@ -1,7 +1,5 @@
 from typing import Optional, Tuple
 
-from torch import nn
-
 from .base import (
     ResidualRead,
     ResidualWrite,
@@ -16,11 +14,14 @@ from .ortho import OrthoResidualWrite
 def build_residual(
     residual_func: str,
     model_dim: int,
+    stream_width: int,
     num_heads: Optional[int],
     eps: Optional[float] = None,
-    init_std: Optional[float] = None
+    **kwargs
 ) -> Tuple[ResidualRead, ResidualWrite]:
-    pass
+    read = build_residual_read(residual_func, model_dim, stream_width, num_heads, eps, **kwargs)
+    write = build_residual_write(residual_func, model_dim, stream_width, num_heads, eps, **kwargs)
+    return read, write
 
 
 def build_residual_read(
@@ -28,9 +29,10 @@ def build_residual_read(
     model_dim: int,
     stream_width: int,
     num_heads: Optional[int],
-    *args, **kwargs
+    eps: Optional[float],
+    **kwargs
 ) -> ResidualRead:
-    if read_func == 'base':
+    if read_func in ['base', 'ortho']:
         return BaseResidualRead(model_dim)
     elif read_func == 'pool':
         return PoolResidualRead(model_dim, ops='sum')
@@ -43,12 +45,15 @@ def build_residual_write(
     model_dim: int,
     stream_width: int,
     num_heads: Optional[int],
-    *args, **kwargs
+    eps: Optional[float],
+    **kwargs
 ):
     if write_func == 'base':
         return BaseResidualWrite(model_dim)
     elif write_func == 'repeat':
         return RepeatResidualWrite(model_dim, stream_width)
+    elif write_func == 'ortho':
+        return OrthoResidualWrite(model_dim, num_heads, eps)
     else:
         raise ValueError(f"Unknown residual write function: {write_func}")
 
@@ -56,12 +61,8 @@ def build_residual_write(
 def num_params_in_residual(
     residual_func,
     model_dim: int,
+    stream_width: int,
     num_heads: Optional[int],
-    num_features: Optional[int],
 ) -> int:
-    if residual_func == 'delta':
-        return num_features * num_heads + num_heads * 2
-    elif residual_func == 'peri':
-        return model_dim
-    else:
-        return 0
+    # TODO
+    return 0

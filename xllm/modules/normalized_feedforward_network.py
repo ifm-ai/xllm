@@ -34,6 +34,7 @@ class NormalizedFeedForwardNetwork(nn.Module):
         memory_efficient_norm: bool = False,
         apply_rmsnorm: bool = False,
         residual_func: str = 'base',
+        residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
         init_mode: str = 'gaussian',
         init_std: Optional[float] = None
@@ -87,9 +88,8 @@ class NormalizedFeedForwardNetwork(nn.Module):
             init_method=get_init_fn(init_mode, dim=model_dim, std=init_std),
         ) if self.swiglu else None
 
-        self.residual = build_residual(
-            residual_func, 2 * layer_id + 2, model_dim, num_heads=residual_heads,
-            num_features=ffn_hidden_dim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
+        self.res_read, self.res_write = build_residual(
+            residual_func, model_dim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
         )
 
         for fc, tp_dim in ((self.fc1, 0), (self.fc2, 1), (self.fc3, 0)):  # column, row, column parallel
@@ -100,10 +100,12 @@ class NormalizedFeedForwardNetwork(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
     ) -> Tensor:
+        # read from residual streams
         # B x L x D
-        residual = x
+        x = self.res_read(streams)
+
         x = self.norm(x)
         if not self.norm.gather_input:
             x = gather_copy_model_parallel_region(x)
@@ -119,9 +121,11 @@ class NormalizedFeedForwardNetwork(nn.Module):
         # fc2
         y = self.fc2(hidden)
         y = memory_efficient_dropout(y, self.dropout, self.training)
-        # residual
-        out = self.residual(y, residual, c=hidden)
-        return out
+
+        # write to residual streams
+        streams = self.res_write(y, streams)
+
+        return streams
 
     def extra_repr(self) -> str:
         return 'dim={}, hdim={}, swiglu={}, init={} ({})'.format(

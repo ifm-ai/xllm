@@ -3,7 +3,6 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
-from einops import rearrange
 
 from xllm.distributed import (
     get_model_parallel_world_size,
@@ -72,6 +71,7 @@ class MultiheadAttention(nn.Module):
         attention_dropout: float,
         hidden_dropout: float,
         residual_func: str = 'base',
+        residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
@@ -235,9 +235,8 @@ class MultiheadAttention(nn.Module):
             init_method=init_fn,
         )
 
-        self.residual = build_residual(
-            residual_func, 2 * layer_id + 1, mdim, num_heads=residual_heads,
-            num_features=self.n_heads * self.head_dim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
+        self.res_read, self.res_write = build_residual(
+            residual_func, mdim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
         )
 
         # register muon params
@@ -292,7 +291,7 @@ class MultiheadAttention(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segments: Optional[Any] = None,
@@ -301,8 +300,9 @@ class MultiheadAttention(nn.Module):
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Optional[Any]]:
+        # read from residual streams
+        x = self.res_read(streams)
         bsz, seq_len, _ = x.size()
-        residual = x
 
         if cache is not None:
             cache_attn, cache_conv = cache
@@ -379,13 +379,14 @@ class MultiheadAttention(nn.Module):
         attn = memory_efficient_dropout(attn, self.hidden_dropout, self.training)
         h = self.wo(attn)
         h = memory_efficient_dropout(h, self.dropout, self.training)
-        # residual
-        out = self.residual(h, residual, c=attn)
+
+        # write to residual streams
+        streams = self.res_write(h, streams)
 
         if cache is not None:
             cache = (cache_attn, cache_conv)
 
-        return out, cache
+        return streams, cache
 
     def extra_repr(self) -> str:
         return 'dim={}, heads={} ({}), head_dim={} ({}), act={}, backend={}, gate={}, init={} ({})'.format(
