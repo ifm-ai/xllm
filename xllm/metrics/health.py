@@ -35,27 +35,43 @@ _MATRIX_PARAMETER_PATHS = (
     ("nffn.fc2.weight", "mlp/down_proj"),
 )
 
+# Gekko and Hare layers log every parameter they hold. ``{mixer}`` is the attribute the block keeps its
+# mixer under: ``gca`` in a GekkoBlock, ``mega`` in a HareBlock.
 _GEKKO_MATRIX_PARAMETER_PATHS = (
-    ("gda.wq.weight", "attention/q_proj"),
-    ("gda.wk.weight", "attention/k_proj"),
-    ("gda.wv.weight", "attention/v_proj"),
-    ("gda.wo.weight", "attention/o_proj"),
-    ("gda.wr.weight", "attention/output_gate"),
-    ("gda.q_conv.weight", "attention/q_conv"),
-    ("gda.k_conv.weight", "attention/k_conv"),
-    ("gda.v_conv.weight", "attention/v_conv"),
-    ("gda.query_norm.weight", "attention/query_norm"),
-    ("gda.timenorm.weight", "attention/time_norm/weight"),
-    ("gda.timenorm.bias", "attention/time_norm/bias"),
+    ("{mixer}.wq.weight", "attention/q_proj"),
+    ("{mixer}.wk.weight", "attention/k_proj"),
+    ("{mixer}.wv.weight", "attention/v_proj"),
+    ("{mixer}.wo.weight", "attention/o_proj"),
+    ("{mixer}.wr.weight", "attention/output_gate"),
+    ("{mixer}.query_norm.weight", "attention/query_norm"),
+    ("{mixer}.key_norm.weight", "attention/key_norm"),
+    ("{mixer}.timenorm.weight", "attention/time_norm/weight"),
+    ("{mixer}.timenorm.bias", "attention/time_norm/bias"),
     ("nffn.fc1.weight", "mlp/gate_proj"),
     ("nffn.fc3.weight", "mlp/up_proj"),
     ("nffn.fc2.weight", "mlp/down_proj"),
 )
 
-# Logged only when the layer has them (bias terms and an affine MLP norm).
+# What only one of the two mixers holds.
+_GEKKO_MIXER_MATRIX_PARAMETER_PATHS = {
+    "gca": (
+        ("gca.q_conv.weight", "attention/q_conv"),
+        ("gca.k_conv.weight", "attention/k_conv"),
+        ("gca.v_conv.weight", "attention/v_conv"),
+    ),
+    "mega": (
+        ("mega.cema.alpha", "attention/cema/alpha"),
+        ("mega.cema.delta", "attention/cema/delta"),
+        ("mega.cema.theta", "attention/cema/theta"),
+        ("mega.cema.gamma", "attention/cema/gamma"),
+    ),
+}
+
+# Logged only when the layer has them (the gate bias, the AWM forget gate and an affine MLP norm).
 _GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS = (
-    ("gda.wv.bias", "attention/v_proj/bias"),
-    ("gda.wr.bias", "attention/output_gate/bias"),
+    ("{mixer}.wr.bias", "attention/output_gate/bias"),
+    ("{mixer}.forget_gate.weight", "attention/forget_gate"),
+    ("{mixer}.forget_gate.alphabet", "attention/forget_gate/alphabet"),
     ("nffn.norm.weight", "mlp/norm/weight"),
     ("nffn.norm.bias", "mlp/norm/bias"),
 )
@@ -106,13 +122,23 @@ class LogitsStats(NamedTuple):
     maximum: torch.Tensor
 
 
+def _gekko_mixer(layer: Any) -> Optional[str]:
+    """The attribute a Gekko or Hare layer keeps its mixer under; None for a Transformer layer."""
+    return next((mixer for mixer in _GEKKO_MIXER_MATRIX_PARAMETER_PATHS if hasattr(layer, mixer)), None)
+
+
 def _matrix_parameter_paths(layer: Any, fqns: list[str]) -> _MatrixParameterPaths:
     """Resolve the norm parameter set of one decoder layer from its parameter names."""
-    if not hasattr(layer, "gda"):
+    mixer = _gekko_mixer(layer)
+    if mixer is None:
         return _MATRIX_PARAMETER_PATHS
-    return _GEKKO_MATRIX_PARAMETER_PATHS + tuple(
+
+    def named(paths: _MatrixParameterPaths) -> _MatrixParameterPaths:
+        return tuple((suffix.format(mixer=mixer), matrix_path) for suffix, matrix_path in paths)
+
+    return named(_GEKKO_MATRIX_PARAMETER_PATHS) + _GEKKO_MIXER_MATRIX_PARAMETER_PATHS[mixer] + tuple(
         (suffix, matrix_path)
-        for suffix, matrix_path in _GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS
+        for suffix, matrix_path in named(_GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS)
         if any(fqn.endswith(suffix) for fqn in fqns)
     )
 
@@ -170,15 +196,15 @@ def _layer_matrix_selections(
 ) -> list[MatrixSlice]:
     """Logical matrices stored in one parameter: one for a dense matrix, one per expert/value for packed ones."""
     dense_path = _matrix_metric_path(layer_idx, fqn, paths)
-    if hasattr(layer, "gda"):
-        # Gekko layers are dense (enforced in config); their paths already include the output gate.
+    if _gekko_mixer(layer) is not None:
+        # Gekko and Hare layers are dense (enforced in config); their paths already include the output gate.
         return [] if dense_path is None else [MatrixSlice(dense_path)]
     return matrix_slices(layer, layer_idx, fqn, shape, dense_path)
 
 
 def _layer_matrix_counts(layer: Any, paths: _MatrixParameterPaths) -> Tuple[int, int]:
     """(parameters that hold logged matrices, logical matrices logged) for one decoder layer."""
-    if hasattr(layer, "gda"):
+    if _gekko_mixer(layer) is not None:
         return len(paths), len(paths)
     return matrix_counts(layer, len(_MATRIX_PARAMETER_PATHS))
 
