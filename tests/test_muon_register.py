@@ -139,10 +139,6 @@ def test_tensor_parallel_needs_tp_dim(tp2):
      (6, 12), [(0, 6, 0, 12)], (12, 6)),
     (muon_spec("(n h d) m", fan_out="d", fan_in="m", h=2, d=4, tp_dim=1, fan_out_override="h d"),
      (24, 6), [(0, 8, 0, 6), (8, 16, 0, 6), (16, 24, 0, 6)], (8, 6)),
-    (muon_spec("(n s) d", fan_out="s", fan_in="d", s=5, tp_dim=0, fan_out_override="s"),
-     (15, 6), [(0, 5, 0, 6), (5, 10, 0, 6), (10, 15, 0, 6)], (5, 6)),
-    (muon_spec("o i", fan_out="o", fan_in="i", tp_dim=1),
-     (4, 6), [(0, 4, 0, 6)], (4, 6)),
 ])
 def test_fan_out_override(spec, shape, expected_boxes, expected_fans):
     overridden = spec.override()
@@ -152,10 +148,13 @@ def test_fan_out_override(spec, shape, expected_boxes, expected_fans):
 
 
 def test_fan_out_override_validation_and_errors():
-    with pytest.raises(ValueError, match="does not allow overriding"):
-        muon_spec("(h d) m", fan_out="d", fan_in="m", d=4).override()
-    with pytest.raises(ValueError, match="does not allow overriding"):
-        muon_spec("(n s) d", fan_out="s", fan_in="d", s=5).override()
+    for spec in (
+        muon_spec("(h d) m", fan_out="d", fan_in="m", d=4),
+        muon_spec("(n s) d", fan_out="s", fan_in="d", s=5),
+        muon_spec("o i", fan_out="o", fan_in="i"),
+    ):
+        with pytest.raises(ValueError, match="does not allow overriding"):
+            spec.override()
     for bad in ("h", "m", "", "x d"):
         with pytest.raises(AssertionError, match="fan_out_override"):
             register_muon(Holder((8, 6)), "weight", "(h d) m", fan_out="d", fan_in="m", d=4, fan_out_override=bad)

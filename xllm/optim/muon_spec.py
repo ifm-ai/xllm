@@ -64,11 +64,8 @@ class MuonSpec:
                     if dim[len(dim) - len(fan):] == fan]
         assert sorted(fan_dims) == [0, 1], "fan_out and fan_in must be the innermost axes of different dims"
         if self.fan_out_override is not None:
-            fan_out_dim = self.dims[fan_dims[0]]
-            n = len(self.fan_out_override)
-            assert 0 < n <= len(fan_out_dim) and fan_out_dim[len(fan_out_dim) - n:] == self.fan_out_override, (
-                "fan_out_override must be the innermost axes of fan_out's dim"
-            )
+            dim, ov = self.dims[fan_dims[0]], self.fan_out_override
+            assert ov and dim[-len(ov):] == ov, "fan_out_override must be the innermost axes of fan_out's dim"
         assert set(self.sizes) <= set(axes), f"sizes of unknown axes {sorted(set(self.sizes) - set(axes))}"
         for d, dim in enumerate(self.dims):
             assert dim[0] not in self.sizes, f"{dim[0]!r} is the outer axis of dim {d} and is inferred; give inner sizes"
@@ -128,13 +125,10 @@ class MuonSpec:
         return [Block(r0, r1, c0, c1, param) for r0, r1 in ranges[0] for c0, c1 in ranges[1]]
 
     def override(self) -> "MuonSpec":
-        """Replace fan_out with fan_out_override (used when --optim.muon.per_head is false).
-        Single-matrix specs with no block axes are returned unchanged; multi-block specs require fan_out_override."""
-        if self.fan_out_override is not None:
-            return replace(self, fan_out=self.fan_out_override)
-        if len(self.fan_out) + len(self.fan_in) == sum(len(d) for d in self.dims):
-            return self
-        raise ValueError(f"{self} does not allow overriding (fan_out_override is not set)")
+        """Replace fan_out with fan_out_override; raises ValueError if this spec has no override."""
+        if self.fan_out_override is None:
+            raise ValueError(f"{self} does not allow overriding")
+        return replace(self, fan_out=self.fan_out_override)
 
 
 def _parse_layout(layout: str) -> tuple[tuple[str, ...], ...]:

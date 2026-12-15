@@ -22,7 +22,7 @@
   register_muon(self.wo, tp_dim=1)                           # a linear layer: one matrix
   register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
   register_muon(self.wv, layout="(n h d) m", fan_out="d", fan_in="m", h=n_kv_heads, d=self.head_dim, tp_dim=1, fan_out_override="h d")
-  register_muon(self, "weight2", "(n s) d", fan_out="s", fan_in="d", s=self.model_dim, tp_dim=0, fan_out_override="s")
+  register_muon(self, "weight2", "(n s) d", fan_out="s", fan_in="d", s=self.model_dim, tp_dim=0)
   ```
 
   Parentheses flatten several axes into one dim, outer first. The `fan_out` / `fan_in` axes
@@ -32,12 +32,12 @@
   MoVA `wv` (a row-parallel weight, so `tp_dim=1`) and one per expert. Each dim's outermost axis is inferred from
   the global shape and cannot be given, so a tensor-parallel local count cannot slip in.
   Putting an axis in `fan_out` / `fan_in` makes it part of the matrix (`fan_out="h d"` on `wq`:
-  all heads as one matrix). Setting `--optim.muon.per_head false` (default `true`) applies each
-  multi-block spec's `fan_out_override` (e.g. `fan_out_override="h d"` on attention projections and
-  MoVA `wv` so attention runs whole-matrix Newton-Schulz across FSDP/TP shards like `wo`/FFN, and
-  `fan_out_override="s"` on MoE experts to keep them per-expert; single-matrix weights stay unchanged).
-  `tp_dim` is the dim tensor parallelism splits (0 for a column-parallel layer, 1 for a row-parallel one, 0 for
-  experts, None if not split); it is required when TP > 1 and ignored otherwise. The spec is kept on the module
+  all heads as one matrix). Setting `--optim.muon.per_head false` (default `true`) replaces
+  `fan_out` with `fan_out_override` on specs that define one (merging heads on attention projections
+  and MoVA `wv`; weights without an override, such as `wo`, FFN, and MoE experts, stay unchanged).
+  `tp_dim` is the dim tensor parallelism splits (0 for a
+  column-parallel layer, 1 for a row-parallel one, 0 for experts, None if not split); it is
+  required when TP > 1 and ignored otherwise. The spec is kept on the module (FSDP2 replaces the parameter tensors);
   the optimizer resolves it once into boxes and logs one line per weight.
 - **Tensor parallelism.** TP is one more way the weight is sharded, independent of the block
   layout. Each TP rank holds its TP-local weights (FSDP2 shards them over its own data-parallel
