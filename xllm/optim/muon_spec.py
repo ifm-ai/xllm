@@ -6,13 +6,12 @@ expert) with any TP / expert parallelism and CP.
 """
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from torch import nn
 
 Box = tuple[int, int, int, int]  # rows [r0, r1) x cols [c0, c1) of a weight
 Index = tuple[slice, slice]  # a box as an index into a tensor
-HEAD_AXIS = "h"  # the attention head axis in layouts
 
 
 @dataclass
@@ -55,6 +54,7 @@ class MuonSpec:
     fan_in: tuple[str, ...]  # axes of the matrix columns, innermost in their dim
     sizes: dict[str, int]  # sizes of the inner axes; each dim's outermost axis is inferred
     tp_dim: int | None = None  # dim split over the tensor-parallel group, at its outermost axis
+    fan_out_override: tuple[str, ...] | None = None  # override fan_out when --optim.muon.per_head is false
 
     def __post_init__(self):
         axes = [a for dim in self.dims for a in dim]
@@ -63,6 +63,12 @@ class MuonSpec:
         fan_dims = [d for fan in (self.fan_out, self.fan_in) for d, dim in enumerate(self.dims)
                     if dim[len(dim) - len(fan):] == fan]
         assert sorted(fan_dims) == [0, 1], "fan_out and fan_in must be the innermost axes of different dims"
+        if self.fan_out_override is not None:
+            fan_out_dim = self.dims[fan_dims[0]]
+            n = len(self.fan_out_override)
+            assert 0 < n <= len(fan_out_dim) and fan_out_dim[len(fan_out_dim) - n:] == self.fan_out_override, (
+                "fan_out_override must be the innermost axes of fan_out's dim"
+            )
         assert set(self.sizes) <= set(axes), f"sizes of unknown axes {sorted(set(self.sizes) - set(axes))}"
         for d, dim in enumerate(self.dims):
             assert dim[0] not in self.sizes, f"{dim[0]!r} is the outer axis of dim {d} and is inferred; give inner sizes"
@@ -121,20 +127,14 @@ class MuonSpec:
             ranges.append([(s * span, (s + 1) * span) for s in starts])
         return [Block(r0, r1, c0, c1, param) for r0, r1 in ranges[0] for c0, c1 in ranges[1]]
 
-    def merge_axis(self, axis: str) -> "MuonSpec":
-        """Merge a block axis (and any axes inside it) into its dim's fan axis so Newton-Schulz runs on the combined
-        matrix (e.g. merge_axis('h') turns per-head attention specs into whole-matrix specs while keeping outer
-        axes such as MoE experts 'n' separate). No-op if `axis` is absent or already part of fan_out / fan_in."""
-        if axis in self.fan_out or axis in self.fan_in:
+    def override(self) -> "MuonSpec":
+        """Replace fan_out with fan_out_override (used when --optim.muon.per_head is false).
+        Single-matrix specs with no block axes are returned unchanged; multi-block specs require fan_out_override."""
+        if self.fan_out_override is not None:
+            return replace(self, fan_out=self.fan_out_override)
+        if len(self.fan_out) + len(self.fan_in) == sum(len(d) for d in self.dims):
             return self
-        for dim in self.dims:
-            if axis not in dim:
-                continue
-            merged = dim[dim.index(axis):]
-            if self.fan_out[0] in dim:
-                return MuonSpec(self.dims, merged, self.fan_in, dict(self.sizes), self.tp_dim)
-            return MuonSpec(self.dims, self.fan_out, merged, dict(self.sizes), self.tp_dim)
-        return self
+        raise ValueError(f"{self} does not allow overriding (fan_out_override is not set)")
 
 
 def _parse_layout(layout: str) -> tuple[tuple[str, ...], ...]:
@@ -145,22 +145,25 @@ def _parse_layout(layout: str) -> tuple[tuple[str, ...], ...]:
 
 
 def muon_spec(layout: str = "o i", *, fan_out: str = "o", fan_in: str = "i", tp_dim: int | None = None,
-              **sizes: int) -> MuonSpec:
+              fan_out_override: str | None = None, **sizes: int) -> MuonSpec:
     """A MuonSpec from a layout (see register_muon), e.g. muon_spec("(h d) m", fan_out="d", fan_in="m", d=64)."""
-    return MuonSpec(_parse_layout(layout), tuple(fan_out.split()), tuple(fan_in.split()), sizes, tp_dim)
+    override = tuple(fan_out_override.split()) if fan_out_override is not None else None
+    return MuonSpec(_parse_layout(layout), tuple(fan_out.split()), tuple(fan_in.split()), sizes, tp_dim, override)
 
 
 _UNSET = object()
 
 
 def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", *,
-                  fan_out: str = "o", fan_in: str = "i", tp_dim=_UNSET, **sizes: int):
+                  fan_out: str = "o", fan_in: str = "i", tp_dim=_UNSET,
+                  fan_out_override: str | None = None, **sizes: int):
     """Mark module.<name> as a Muon weight; call it in the module's __init__.
 
     layout: the axes of the weight's two dims, named as the forward rearranges them (parentheses
         flatten several axes into one dim, outer first). Default: an [out, in] weight, one matrix.
     fan_out / fan_in: the axes of the Newton-Schulz matrix rows / columns, innermost in their dim;
-        every other axis indexes separate Blocks. Name the attention head axis ``"h"``.
+        every other axis indexes separate Blocks.
+    fan_out_override: optional override for fan_out when --optim.muon.per_head is false.
     sizes: the sizes of the inner axes; each dim's outermost axis is inferred from the shape.
     tp_dim: the dim of the weight that tensor parallelism splits (0 or 1; None: not split). Required when
         the tensor-parallel size is above 1: the weight is then this rank's chunk along tp_dim, and the
@@ -176,7 +179,8 @@ def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", 
         tp_dim = None
     assert tp_dim in (None, 0, 1), f"{where}: tp_dim must be 0, 1 or None, not {tp_dim!r}"
     try:
-        spec = muon_spec(layout, fan_out=fan_out, fan_in=fan_in, tp_dim=tp_dim, **sizes)
+        spec = muon_spec(layout, fan_out=fan_out, fan_in=fan_in, tp_dim=tp_dim,
+                         fan_out_override=fan_out_override, **sizes)
         spec.blocks(spec.global_shape(tuple(param.shape), tp))  # check the layout on the whole weight
     except AssertionError as e:
         raise AssertionError(f"{where}: {e}") from None
