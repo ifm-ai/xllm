@@ -14,6 +14,7 @@ from xllm.modules.model_parallel import (
     gather_copy_model_parallel_region,
 )
 from xllm.modules.context_parallel import (
+    finite_zero_anchor,
     should_send_to_next,
     should_recv_from_prev,
     send_to_next_context_parallel_region,
@@ -239,7 +240,7 @@ class GekkoOutputLayer(nn.Module):
                 send_to_next_context_parallel_region(prev_count)
             prev_tensor = self._pack_prev_tensors(prev_mean, prev_var)
             prev_tensor = send_to_next_context_parallel_region(prev_tensor)
-            x = x + prev_tensor.to(x).mean() * 0
+            x = x + finite_zero_anchor(prev_tensor, x)
 
         logits = self.output(x).float()
         if y is None:

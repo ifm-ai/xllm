@@ -1,0 +1,152 @@
+# Tests failing on origin/main f3182dd (baseline 2026-12-07), deselected by tests/runner/run_tests.sbatch.
+# Fix a test -> delete its line. Never add a line to make a PR green without a reason.
+
+# tests/attn/test_attention_regressions.py: TypeError: 'NoneType' object is not subscriptable
+tests/attn/test_attention_regressions.py::test_packed_xattn_trims_metadata_in_forward_and_backward[False]
+tests/attn/test_attention_regressions.py::test_packed_xattn_trims_metadata_in_forward_and_backward[True]
+
+# tests/conv/test_causal_conv1d_bwd.py: AssertionError: assert [True, True, ..., True, False] == [True, True, ...e, True, True]
+tests/conv/test_causal_conv1d_bwd.py::test_triton_deterministic_option_reaches_kernel[True-None]
+tests/conv/test_causal_conv1d_bwd.py::test_triton_deterministic_option_reaches_kernel[True-True]
+tests/conv/test_causal_conv1d_bwd.py::test_triton_deterministic_option_reaches_kernel[True-False]
+tests/conv/test_causal_conv1d_bwd.py::test_triton_deterministic_option_reaches_kernel[False-True]
+tests/conv/test_causal_conv1d_bwd.py::test_triton_deterministic_option_reaches_kernel[False-False]
+
+# tests/data/test_data_validation.py: ValueError: invalid conversation
+tests/data/test_data_validation.py::test_chat_template_failure_skips_the_bad_record
+
+# tests/health/test_fused_dense_block.py: TypeError: _layer_or_rmsnorm_fwd() missing 1 required positional argument: 'apply_rmsnorm'
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides0-1]
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides0-3]
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides1-1]
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides1-3]
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides2-1]
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides2-3]
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides3-1]
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides3-3]
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides4-1]
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides4-3]
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides5-1]
+tests/health/test_fused_dense_block.py::test_fused_dense_block_logs_what_the_unfused_block_logs[overrides5-3]
+
+# tests/health/test_logit_stats.py: TypeError: _torch_layer_or_rmsnorm_fwd() missing 1 required positional argument: 'apply_rm
+tests/health/test_logit_stats.py::test_fused_output_layer_matches_unfused_logit_stats[False]
+tests/health/test_logit_stats.py::test_fused_output_layer_matches_unfused_logit_stats[True]
+
+# tests/health/test_matrix_norm_dashboard.py: ValueError: Pointer argument (at 0) cannot be accessed from Triton (cpu tensor?)
+tests/health/test_matrix_norm_dashboard.py::test_dashboards_get_expert_and_value_statistics[moe_shared-12-fsdp1]
+tests/health/test_matrix_norm_dashboard.py::test_dashboards_get_expert_and_value_statistics[moe_shared-12-fsdp2]
+tests/health/test_matrix_norm_dashboard.py::test_dashboards_get_expert_and_value_statistics[mova_shared_gate-16-fsdp1]
+tests/health/test_matrix_norm_dashboard.py::test_dashboards_get_expert_and_value_statistics[mova_shared_gate-16-fsdp2]
+
+# tests/health/test_moe_stats.py: ValueError: Pointer argument (at 0) cannot be accessed from Triton (cpu tensor?)
+tests/health/test_moe_stats.py::test_each_moe_layer_logs_what_its_router_chose[moe]
+tests/health/test_moe_stats.py::test_each_moe_layer_logs_what_its_router_chose[bias]
+tests/health/test_moe_stats.py::test_each_moe_layer_logs_what_its_router_chose[mova]
+tests/health/test_moe_stats.py::test_a_layout_with_dense_layers_between_moe_layers_logs_only_the_moe_layers
+tests/health/test_moe_stats.py::test_fused_moe_blocks_log_what_the_unfused_blocks_log[moe]
+tests/health/test_moe_stats.py::test_fused_moe_blocks_log_what_the_unfused_blocks_log[bias]
+tests/health/test_moe_stats.py::test_fused_moe_blocks_log_what_the_unfused_blocks_log[scaled]
+tests/health/test_moe_stats.py::test_fused_moe_blocks_log_what_the_unfused_blocks_log[softmax]
+tests/health/test_moe_stats.py::test_fused_moe_blocks_log_what_the_unfused_blocks_log[mova]
+
+# tests/health/test_mova_stats.py: ValueError: Pointer argument (at 0) cannot be accessed from Triton (cpu tensor?)
+tests/health/test_mova_stats.py::test_each_mova_layer_logs_what_its_value_router_chose[mova]
+tests/health/test_mova_stats.py::test_each_mova_layer_logs_what_its_value_router_chose[bias]
+tests/health/test_mova_stats.py::test_each_mova_layer_logs_what_its_value_router_chose[scaled]
+tests/health/test_mova_stats.py::test_a_layout_with_dense_layers_between_mova_layers_logs_only_the_mova_layers
+tests/health/test_mova_stats.py::test_moe_and_mova_stats_together_log_what_each_logs_alone
+tests/health/test_mova_stats.py::test_fused_mova_blocks_log_what_the_unfused_blocks_log[mova]
+tests/health/test_mova_stats.py::test_fused_mova_blocks_log_what_the_unfused_blocks_log[bias]
+tests/health/test_mova_stats.py::test_fused_mova_blocks_log_what_the_unfused_blocks_log[scaled]
+tests/health/test_mova_stats.py::test_fused_mova_blocks_log_what_the_unfused_blocks_log[softmax]
+
+# tests/health/test_query_key_stats.py: NotImplementedError
+tests/health/test_query_key_stats.py::test_single_decoder_layer_logs_hand_computed_query_key_stats[rows0-tokens0-normed0-softdelta]
+tests/health/test_query_key_stats.py::test_single_decoder_layer_logs_hand_computed_query_key_stats[rows1-tokens1-normed1-softdelta]
+tests/health/test_query_key_stats.py::test_single_decoder_layer_logs_hand_computed_query_key_stats[rows2-tokens2-normed2-softdelta]
+tests/health/test_query_key_stats.py::test_single_decoder_layer_logs_hand_computed_query_key_stats[rows3-tokens3-normed3-softdelta]
+tests/health/test_query_key_stats.py::test_single_decoder_layer_logs_its_post_rope_query_key[overrides0]
+tests/health/test_query_key_stats.py::test_single_decoder_layer_logs_its_post_rope_query_key[overrides1]
+tests/health/test_query_key_stats.py::test_single_decoder_layer_logs_its_post_rope_query_key[overrides3]
+tests/health/test_query_key_stats.py::test_single_decoder_layer_logs_its_post_rope_query_key[overrides4]
+tests/health/test_query_key_stats.py::test_single_decoder_layer_logs_its_post_rope_query_key[overrides5]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_hand_computed_query_key_stats_for_every_layer[rows0-tokens0-normed0-softdelta]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_hand_computed_query_key_stats_for_every_layer[rows1-tokens1-normed1-softdelta]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_hand_computed_query_key_stats_for_every_layer[rows2-tokens2-normed2-softdelta]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_hand_computed_query_key_stats_for_every_layer[rows3-tokens3-normed3-softdelta]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides0-2]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides0-4]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides1-2]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides1-4]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides3-2]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides3-4]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides4-2]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides4-4]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides5-2]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides5-4]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides6-2]
+tests/health/test_query_key_stats.py::test_tiny_model_logs_each_layers_post_rope_query_key[overrides6-4]
+
+# tests/health/test_routed_matrix_norms.py: ValueError: Pointer argument (at 0) cannot be accessed from Triton (cpu tensor?)
+tests/health/test_routed_matrix_norms.py::test_routed_weight_norms_match_unsharded_matrices[moe-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_weight_norms_match_unsharded_matrices[moe-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_weight_norms_match_unsharded_matrices[moe_shared-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_weight_norms_match_unsharded_matrices[moe_shared-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_weight_norms_match_unsharded_matrices[moe_gate-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_weight_norms_match_unsharded_matrices[moe_gate-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_weight_norms_match_unsharded_matrices[mova-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_weight_norms_match_unsharded_matrices[mova-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_weight_norms_match_unsharded_matrices[mova_shared_gate-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_weight_norms_match_unsharded_matrices[mova_shared_gate-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[moe-unscaled-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[moe-unscaled-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[moe_shared-unscaled-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[moe_shared-unscaled-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[moe_gate-unscaled-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[moe_gate-unscaled-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[mova-unscaled-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[mova-unscaled-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[mova_shared_gate-unscaled-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[mova_shared_gate-unscaled-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[mova_shared_gate-loss_scaled_and_unscaled-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[mova_shared_gate-loss_scaled_and_unscaled-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[mova_shared_gate-fraction-fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[mova_shared_gate-fraction-fsdp2]
+tests/health/test_routed_matrix_norms.py::test_routed_weight_and_gradient_norms_together_log_what_each_logs_alone[fsdp1]
+tests/health/test_routed_matrix_norms.py::test_routed_weight_and_gradient_norms_together_log_what_each_logs_alone[fsdp2]
+
+# tests/test_fused_block_grads.py: NotImplementedError
+tests/test_fused_block_grads.py::test_fused_blocks_match_the_unfused_modules[gekko]
+
+# tests/test_roles.py: ValueError: Default process group has not been initialized, please make sure to call init_
+tests/test_roles.py::test_only_muon_matrices_have_no_role[gekko]
+tests/test_roles.py::test_only_muon_matrices_have_no_role[hybrid]
+tests/test_roles.py::test_optimizer_groups[gekko]
+tests/test_roles.py::test_optimizer_groups[hybrid]
+
+# tests/test_stream_norm_eps.py: ValueError: Default process group has not been initialized, please make sure to call init_
+tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[gekko-rmsnorm]
+tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[gekko-layernorm]
+tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[transformer-rmsnorm]
+tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[transformer-layernorm]
+tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[hybrid-rmsnorm]
+tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[hybrid-layernorm]
+tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[moe-rmsnorm]
+tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[moe-layernorm]
+tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[mova-rmsnorm]
+tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[mova-layernorm]
+tests/test_stream_norm_eps.py::test_training_matches_branch_scale[gekko-rmsnorm-False]
+tests/test_stream_norm_eps.py::test_training_matches_branch_scale[gekko-rmsnorm-True]
+tests/test_stream_norm_eps.py::test_training_matches_branch_scale[gekko-layernorm-False]
+tests/test_stream_norm_eps.py::test_training_matches_branch_scale[gekko-layernorm-True]
+tests/test_stream_norm_eps.py::test_training_matches_branch_scale[hybrid-rmsnorm-False]
+tests/test_stream_norm_eps.py::test_training_matches_branch_scale[hybrid-rmsnorm-True]
+tests/test_stream_norm_eps.py::test_training_matches_branch_scale[hybrid-layernorm-False]
+tests/test_stream_norm_eps.py::test_training_matches_branch_scale[hybrid-layernorm-True]
+tests/test_stream_norm_eps.py::test_ortho_residual_matches_branch_scale[gekko-rmsnorm]
+tests/test_stream_norm_eps.py::test_ortho_residual_matches_branch_scale[gekko-layernorm]
+tests/test_stream_norm_eps.py::test_inference_matches_branch_scale[gekko-rmsnorm]
+tests/test_stream_norm_eps.py::test_inference_matches_branch_scale[gekko-layernorm]
+tests/test_stream_norm_eps.py::test_inference_matches_branch_scale[hybrid-rmsnorm]
+tests/test_stream_norm_eps.py::test_inference_matches_branch_scale[hybrid-layernorm]

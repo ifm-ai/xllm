@@ -157,16 +157,20 @@ def _adaptive_working_memory_fwd(
         if prev_segment_idx is not None:
             # B x 1 x 1 x C
             prev_k_mask = rearrange(torch.ne(prev_segment_idx, prev_segment_idx[:, -1:]), 'b c -> b 1 1 c')
-            torch.ne(
-                torch.stack([prev_segment_count, prev_segment_idx[:, -1]], dim=1),
-                torch.stack([prev_segment_idx[:, -1], segment_idx[:, 0, -1]], dim=1),
-                out=memory_mask[:, :2]
-            )
-            torch.ne(
-                segment_idx[:, :2],
-                torch.stack([prev_segment_count.view(bsz, 1), prev_segment_idx[:, -1:]], dim=1),
-                out=out_mask[:, :2]
-            )
+            if nc == 1:
+                torch.ne(prev_segment_count, prev_segment_idx[:, -1], out=memory_mask[:, 0])
+                torch.ne(segment_idx[:, 0], prev_segment_count.view(bsz, 1), out=out_mask[:, 0])
+            else:
+                torch.ne(
+                    torch.stack([prev_segment_count, prev_segment_idx[:, -1]], dim=1),
+                    torch.stack([prev_segment_idx[:, -1], segment_idx[:, 0, -1]], dim=1),
+                    out=memory_mask[:, :2]
+                )
+                torch.ne(
+                    segment_idx[:, :2],
+                    torch.stack([prev_segment_count.view(bsz, 1), prev_segment_idx[:, -1:]], dim=1),
+                    out=out_mask[:, :2]
+                )
     else:
         key_mask = None
         prev_k_mask = None
@@ -310,16 +314,20 @@ def _adaptive_working_memory_accum_fwd(
         if prev_segment_idx is not None:
             # B x 1 x 1 x C
             prev_k_mask = rearrange(torch.ne(prev_segment_idx, prev_segment_idx[:, -1:]), 'b c -> b 1 1 c')
-            torch.ne(
-                torch.stack([prev_segment_count, prev_segment_idx[:, -1]], dim=1),
-                torch.stack([prev_segment_idx[:, -1], segment_idx[:, 0, -1]], dim=1),
-                out=memory_mask[:, :2]
-            )
-            torch.ne(
-                segment_idx[:, :2],
-                torch.stack([prev_segment_count.view(bsz, 1), prev_segment_idx[:, -1:]], dim=1),
-                out=out_mask[:, :2]
-            )
+            if nc == 1:
+                torch.ne(prev_segment_count, prev_segment_idx[:, -1], out=memory_mask[:, 0])
+                torch.ne(segment_idx[:, 0], prev_segment_count.view(bsz, 1), out=out_mask[:, 0])
+            else:
+                torch.ne(
+                    torch.stack([prev_segment_count, prev_segment_idx[:, -1]], dim=1),
+                    torch.stack([prev_segment_idx[:, -1], segment_idx[:, 0, -1]], dim=1),
+                    out=memory_mask[:, :2]
+                )
+                torch.ne(
+                    segment_idx[:, :2],
+                    torch.stack([prev_segment_count.view(bsz, 1), prev_segment_idx[:, -1:]], dim=1),
+                    out=out_mask[:, :2]
+                )
     else:
         key_mask = None
         prev_k_mask = None
@@ -564,6 +572,21 @@ def _adaptive_working_memory_bwd(
             query_grad[:, :, bos:eos] = rearrange(torch.bmm(og, memory), '(b h) c s -> b h c s', b=bsz)
             # B x K x S x V
             memory_grad = rearrange(torch.bmm(q, og), '(b k n) s v -> b k n s v', b=bsz, k=n_kv_heads).sum(dim=2)
+            if c == 0 and prev_qkey is not None:
+                prev_qkey_grad = torch.zeros(
+                    (bsz, n_kv_heads, chunk_size, qk_head_dim), dtype=qkey.dtype, device=qkey.device
+                )
+                prev_key_grad = torch.zeros(
+                    (bsz, n_kv_heads, chunk_size, qk_head_dim), dtype=qkey.dtype, device=qkey.device
+                )
+                prev_value_grad = torch.zeros(
+                    (bsz, n_kv_heads, chunk_size, v_head_dim), dtype=out_grad.dtype, device=out_grad.device
+                )
+                prev_gate_grad = (
+                    torch.zeros((bsz, n_kv_heads, qk_head_dim), dtype=torch.float32, device=qkey.device)
+                    if (fgate and prev_gate is not None)
+                    else None
+                )
         else:
             log_norm_term_prev = accum_log_norm_term[:, :, :, c]
             curr_memory = accum_memory[c]
