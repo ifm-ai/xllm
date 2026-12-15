@@ -80,7 +80,7 @@ class BaseResidualWrite(ResidualWrite):
         return y + streams
 
     def extra_repr(self) -> str:
-        return 'dim={}'.format(self.num_features)
+        return 'dim={}'.format(self.model_dim)
 
 
 class RepeatResidualWrite(ResidualWrite):
