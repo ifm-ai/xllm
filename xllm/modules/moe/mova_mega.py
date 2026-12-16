@@ -3,7 +3,7 @@ import math
 import torch
 from torch import Tensor
 import torch.nn.functional as F
-from einops import rearrange, repeat
+from einops import rearrange
 
 from xllm.health_metrics import get_active_health_collector
 from xllm.utils import get_init_fn
@@ -186,6 +186,9 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         )
 
         self.cema = MultiHeadComplexEMA(
+            mdim, ndim, cema_backend, cema_residual
+        )
+        self.kv_cema = MultiHeadComplexEMA(
             kdim + vdim, ndim, cema_backend, cema_residual
         )
 
@@ -299,7 +302,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         if self.forget_gate is not None:
             register_role(self.forget_gate, "alphabet", "hidden_vector")
         # register CEMA params
-        register_role(self.cema, 'theta', "hidden_vector")
+        register_role(self.kv_cema, 'theta', "hidden_vector")
 
     def forward(
         self,
@@ -312,7 +315,8 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor],
+                              Tuple[Tensor, Tensor]]] = None,
         load_balancing_type: Optional[str] = None
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         # read from residual streams
@@ -320,24 +324,26 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         bsz, seq_len, _ = x.size()
 
         if cache is not None:
-            cache_sca, cache_awk, cache_norm, hx = cache
+            cache_sca, cache_awk, cache_norm, cache_cema = cache
             prev_count, prev_mean, prev_var = cache_norm
+            hx, hkv = cache_cema
             prev_sk, prev_v, kv_count = cache_sca
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = cache_awk
         elif should_recv_from_prev():
             prev_count = self._receive_prev_count(x, bos_mask)
             prev_tensor = self._receive_prev_tensors(x)
             (
-                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk,
+                prev_mean, prev_var, hx, hkv, prev_sk, prev_aqk, prev_akk,
                 prev_v, memory, log_norm_term, prev_ag
             ) = self._unpack_prev_tensors(x, prev_tensor)
             kv_count = None
-            cache_sca, cache_awk, cache_norm = None, None, None
+            cache_sca, cache_awk, cache_norm, cache_cema = None, None, None, None
         else:
             prev_count, prev_mean, prev_var = None, None, None
+            hx, hkv = None, None
             prev_sk, prev_v, kv_count = None, None, None
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = None, None, None, None, None
-            cache_sca, cache_awk, cache_norm, hx = None, None, None, None
+            cache_sca, cache_awk, cache_norm, cache_cema = None, None, None, None
 
         if bos_mask is not None:
             full_length = bos_mask.shape[1]
@@ -351,6 +357,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
 
         # B x L x D
         x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
+        cema, hx = self.cema(x, hx, bos_mask_curr)
 
         sx = x
         # B x L x K
@@ -388,7 +395,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
         xv = rearrange(xv, 'b l (k v) -> b l k v', k=self.local_kv_heads)
         kv = rearrange(torch.cat([xk, xv], dim=-1), 'b l k d -> b l (k d)')
-        kv, hx = self.cema(kv, hx, bos_mask_curr)
+        kv, hkv = self.kv_cema(kv, hkv, bos_mask_curr)
         # unpack KV
         kv = rearrange(kv, 'b l (k d) -> b l k d', k=self.local_kv_heads)
         xk, xv = torch.split(kv, [self.head_dim, self.v_head_dim], dim=-1)
@@ -420,14 +427,12 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         )
 
         # B x L x E/TP
-        np = self.num_heads // self.num_kv_heads
-        vres = repeat(xv, 'b l (k v) -> b l (k n v)', k=self.local_kv_heads, n=np)
-        attn = self.attn_norm(sca + awk + vres) * r
+        attn = self.attn_norm(sca + awk) * r
         attn = memory_efficient_dropout(attn, self.hidden_dropout, self.training)
 
         if cache is not None:
             cache_norm = (prev_count.detach(), prev_mean.detach(), prev_var.detach())
-            hx = hx.detach()
+            cache_cema = (hx.detach(), hkv.detach())
             prev_sk = prev_sk.detach()
             prev_v = prev_v.detach()
             prev_aqk = prev_aqk.detach()
@@ -447,20 +452,20 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             if bos_mask is not None:
                 send_to_next_context_parallel_region(prev_count)
             prev_tensor = self._pack_prev_tensors(
-                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
+                prev_mean, prev_var, hx, hkv, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
             )
             prev_tensor = send_to_next_context_parallel_region(prev_tensor)
             attn = attn + finite_zero_anchor(prev_tensor, attn)
 
         # B x L x D/TP
-        h = self.wo(attn)
+        h = self.wo(attn) + cema
         h = memory_efficient_dropout(h, self.dropout, self.training)
 
         # write to residual streams
         streams = self.res_write(h, streams)
 
         if cache is not None:
-            cache = (cache_sca, cache_awk, cache_norm, hx)
+            cache = (cache_sca, cache_awk, cache_norm, cache_cema)
 
         return streams, aux_loss, cache
 

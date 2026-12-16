@@ -97,7 +97,8 @@ class HareBlock(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor],
+                              Tuple[Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             raise NotImplementedError
@@ -159,7 +160,7 @@ def mega_num_params(
 ):
     # MEGA
     mega_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
-    cdim = n_kv_heads * (head_dim + v_head_dim)
+    cdim = n_kv_heads * (head_dim + v_head_dim) + model_dim
     cema_params = cdim * cema_ndim * 4 + cdim
     # AWM forget gate
     if fgate:
