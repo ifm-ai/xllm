@@ -136,12 +136,12 @@ def test_module_hooks_reach_only_the_active_collector(monkeypatch, name, args, f
     assert calls == [forwarded]
 
 
-@pytest.mark.parametrize("query, flag", [
-    ("logits_stats_enabled", "enable_logits_stats"), ("gekko_stats_enabled", "enable_gekko_stats"),
+@pytest.mark.parametrize("query, flags", [
+    ("logits_stats_enabled", {"enable_logits_stats": True}), ("gekko_stats_enabled", {"gekko_stats_layers": [0]}),
 ])
-def test_enabled_queries_follow_the_active_collector(monkeypatch, query, flag):
+def test_enabled_queries_follow_the_active_collector(monkeypatch, query, flags):
     monkeypatch.setattr(health, "_ACTIVE_COLLECTOR", None)
-    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1, **{flag: True})
+    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1, **flags)
     assert not getattr(health, query)()
     collector.begin_step(1)
     assert getattr(health, query)()

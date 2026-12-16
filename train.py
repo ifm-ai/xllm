@@ -61,7 +61,7 @@ from xllm.models import build_model
 from xllm.optim import build_optimizer, rescale_grads, restore_optimizer_config
 from xllm.metrics.monitor import GPUMonitor, Timings
 from xllm.metrics.metric_logger import MetricLogger, build_mlogger
-from xllm.metrics.health import HealthMetricCollector, norm_gain_modules
+from xllm.metrics.health import HealthMetricCollector, gekko_stats_layer_ids, norm_gain_modules
 from xllm.modules.moe.moe import moe_layer_ids
 from xllm.modules.moe import mova_layer_ids
 from xllm.configuration import cfg_from_cli
@@ -307,7 +307,7 @@ def main(cfg: TrainerConf):
         enable_weight_norms=cfg.health.weight_norms,
         enable_gradient_norms=cfg.health.gradient_norms,
         enable_logits_stats=cfg.health.logits_stats,
-        enable_gekko_stats=cfg.health.gekko_stats,
+        gekko_stats_layers=gekko_stats_layer_ids(model) if cfg.health.gekko_stats else None,
         norm_gains=norm_gain_modules(model) if cfg.health.norm_gains else None,
         router_stats_layers=router_stats_layers,
     )
