@@ -8,6 +8,7 @@ from xllm.modules import (
 )
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
+from xllm.metrics import health
 from xllm.models.blocks.mega_ffn import (
     mega_non_matmul_flops_per_token
 )
@@ -125,6 +126,7 @@ class HareMoVABlock(nn.Module):
             streams, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control,
             deterministic, cache, moe_router_load_balancing_type
         )
+        health.record_activation(self.layer_id, streams, "post_attention")
 
         # MoE
         streams, aux_loss_moe = self.moe(streams, moe_router_load_balancing_type)
