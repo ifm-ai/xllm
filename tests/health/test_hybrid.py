@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from tests.health.helpers import logged_metrics
+from tests.health.helpers import logged_metrics, stats
 from xllm.config import ModelConf
 from xllm.metrics.health import gekko_stats_layer_ids
 from xllm.models.hybrid import HybridModel
@@ -67,7 +67,44 @@ def layers_logging(metrics, family):
     return sorted({int(name.split("/")[1][len("layer_"):]) for name in metrics if name.startswith(f"{family}/layer_")})
 
 
-@pytest.mark.parametrize("efficient", ["gekko"])
+@pytest.mark.parametrize("efficient, mixer", [("gekko", "gca"), ("hare", "mega")])
+@pytest.mark.parametrize("routed", ROUTED)
+def test_gekko_and_hare_layers_log_the_tensors_their_mixer_computed(monkeypatch, efficient, mixer, routed):
+    """Captured at the kernels: AWM is handed the raw queries and keys, SCA the normed ones."""
+    model = tiny_hybrid(efficient, **ROUTED[routed])
+    seen = {}
+
+    def spy(kernel, name):
+        def forward(self, q, k, v, *args, **kwargs):
+            seen[name, self.layer_id] = q.detach(), k.detach(), v.detach()
+            return kernel(self, q, k, v, *args, **kwargs)
+        return forward
+
+    for name, cls in (("sca", SlidingChunkSoftmaxAttention), ("awm", AdaptiveWorkingMemory)):
+        monkeypatch.setattr(cls, "forward", spy(cls.forward, name))
+
+    metrics = logged_metrics(model, gekko_stats_layers=gekko_stats_layer_ids(model))
+
+    def summary(x):
+        return [x.mean().item(), x.min().item(), x.max().item()]
+
+    for layer_idx in EFFICIENT:
+        attention = getattr(model.layers[layer_idx], mixer)
+        (raw_query, raw_key, values), (normed_query, normed_key, _) = seen["awm", layer_idx], seen["sca", layer_idx]
+        layer = f"layer_{layer_idx:03d}"
+        assert stats(metrics, f"q_stats/{layer}") == pytest.approx(summary(raw_query), rel=1e-5)
+        assert stats(metrics, f"k_stats/{layer}") == pytest.approx(summary(raw_key), rel=1e-5)
+        assert stats(metrics, f"gekko_stats/{layer}/sca_query_l2") == pytest.approx(
+            summary(normed_query.unflatten(-1, (attention.local_heads, -1)).norm(dim=-1)), rel=1e-5)
+        assert stats(metrics, f"gekko_stats/{layer}/sca_key_l2") == pytest.approx(
+            summary(normed_key.unflatten(-1, (attention.local_kv_heads, -1)).norm(dim=-1)), rel=1e-5)
+        rms = values.square().mean().sqrt().item()  # the stand-in kernels return v and 2v
+        assert metrics[f"gekko_stats/{layer}/sca_rms"] == pytest.approx(rms, rel=1e-5)
+        assert metrics[f"gekko_stats/{layer}/awk_rms"] == pytest.approx(2 * rms, rel=1e-5)
+        assert metrics[f"gekko_stats/{layer}/awk_energy_fraction"] == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("efficient", ["gekko", "hare"])
 def test_full_attention_layers_log_query_key_stats_but_no_gekko_stats(efficient):
     model = tiny_hybrid(efficient)
 
