@@ -19,6 +19,7 @@ class GekkoMoEBlock(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
@@ -60,6 +61,7 @@ class GekkoMoEBlock(nn.Module):
             apply_bias_term=cfg.apply_bias_term,
             memory_efficient_norm=cfg.memory_efficient_norm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -88,6 +90,7 @@ class GekkoMoEBlock(nn.Module):
             memory_efficient_norm=cfg.memory_efficient_norm,
             apply_rmsnorm=cfg.apply_rmsnorm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -95,7 +98,7 @@ class GekkoMoEBlock(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segment_idx: Optional[Tensor] = None,
@@ -112,12 +115,12 @@ class GekkoMoEBlock(nn.Module):
         if self.fused_block and self.training:
             raise NotImplementedError
 
-        y, cache = self.gca(
-            x, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
+        streams, cache = self.gca(
+            streams, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
         )
         # MoE
-        out, aux_loss = self.moe(y, moe_router_load_balancing_type)
-        return out, aux_loss, cache
+        streams, aux_loss = self.moe(streams, moe_router_load_balancing_type)
+        return streams, aux_loss, cache
 
     def num_parameters(self):
         model_dim = self.gca.mdim
@@ -136,14 +139,14 @@ class GekkoMoEBlock(nn.Module):
 
         # GCA
         gca_params = gca_num_params(
-            model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            conv_width, fgate, apply_bias_term, self.residual_func, self.residual_heads
+            model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width, fgate,
+            apply_bias_term, self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         # MoE
         total_moe_params, activated_moe_params = moe_num_params(
             model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
-            self.apply_rmsnorm, self.residual_func, self.residual_heads
+            self.apply_rmsnorm, self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         activated_params = gca_params + activated_moe_params
@@ -164,8 +167,7 @@ class GekkoMoEBlock(nn.Module):
         # TFLoPs
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + gca_non_matmul_flops_per_token(
-            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            conv_width, self.residual_func, self.residual_heads
+            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width
         )
 
         return tflops_per_token

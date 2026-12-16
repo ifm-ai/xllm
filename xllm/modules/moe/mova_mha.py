@@ -81,6 +81,7 @@ class MoVAttention(MultiheadAttention):
         router_bias_update_rate: Optional[float] = None,
         router_scaling_factor: Optional[float] = None,
         residual_func: str = 'base',
+        residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
@@ -258,10 +259,8 @@ class MoVAttention(MultiheadAttention):
             init_method=init_fn,
         )
 
-        self.residual = build_residual(
-            residual_func, 2 * layer_id + 1, mdim,
-            num_heads=residual_heads, num_features=self.n_heads * self.head_dim,
-            eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
+        self.res_read, self.res_write = build_residual(
+            residual_func, mdim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
         )
 
         # register muon params
@@ -283,7 +282,7 @@ class MoVAttention(MultiheadAttention):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segments: Optional[Any] = None,
@@ -293,8 +292,9 @@ class MoVAttention(MultiheadAttention):
                               Tuple[Tensor, Tensor, Tensor]]] = None,
         load_balancing_type: Optional[str] = None
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
+        # read from residual streams
+        x = self.res_read(streams)
         bsz, slen, _ = x.shape
-        residual = x
 
         x = self.norm(x)
         sx = x
@@ -386,13 +386,14 @@ class MoVAttention(MultiheadAttention):
         attn = memory_efficient_dropout(attn, self.hidden_dropout, self.training)
         h = self.wo(attn)
         h = memory_efficient_dropout(h, self.dropout, self.training)
-        # residual
-        out = self.residual(h, residual, c=attn)
+
+        # write to residual streams
+        streams = self.res_write(h, streams)
 
         if cache is not None:
             cache = (cache_attn, cache_conv)
 
-        return out, aux_loss, cache
+        return streams, aux_loss, cache
 
     def extra_repr(self) -> str:
         return 'dim={}, heads={} ({}), head_dim={} ({}), act={}, values={} ({}), backends=({}, {}, {}), gate={}, init={} ({})'.format(

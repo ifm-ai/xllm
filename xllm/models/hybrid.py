@@ -6,10 +6,10 @@ from torch.utils.checkpoint import checkpoint
 
 from xllm.configuration import ConfStore
 from xllm.data.dataset_streamer.tokenizer import Tokenizer
-from xllm.modules.fused_ops import memory_efficient_dropout
 from xllm.modules.rotary_positional_embedding import RotaryEmbedding
 from xllm.modules.model_parallel import ParallelEmbedding
 from xllm.modules.context_parallel import gather_from_context_parallel_region
+from xllm.modules.residual import build_residual_read, build_residual_write
 from xllm.config import ModelConf
 from xllm.metrics import health
 from xllm.distributed import (
@@ -62,6 +62,9 @@ class HybridModel(XLLModel):
         )
         register_role(embed, "weight", "embed")  # xllm/optim/roles.py
         self.embed = wrap(embed)
+        self.embed_stream_write = build_residual_write(
+            'repeat', self.model_dim, self.residual_stream_width, self.residual_heads, eps=None
+        )
 
         if self.rope_head_dim > 0:
             self.rope = RotaryEmbedding(self.rope_head_dim, cfg.chunk_size * 16, base=cfg.rope_base)
@@ -74,6 +77,9 @@ class HybridModel(XLLModel):
             layer = block_cls(cfg, layer_id)
             self.layers.append(wrap(layer))
 
+        self.out_stream_read = build_residual_read(
+            'pool', self.model_dim, self.residual_stream_width, self.residual_heads, eps=None
+        )
         self.output = wrap(GekkoOutputLayer(cfg))
 
     def _get_block_cls(self, layer_id):
@@ -166,32 +172,32 @@ class HybridModel(XLLModel):
 
         # embeddings
         emb = self.embed(tokens)
-        x = memory_efficient_dropout(emb, self.dropout, self.training)
+        streams = self.embed_stream_write(emb, streams=None)
         # rope frequencies
-        freq_cis = None if self.rope is None else self.rope.get_freqs_cis(start, end, x.device)
+        freq_cis = None if self.rope is None else self.rope.get_freqs_cis(start, end, streams.device)
 
         aux_loss_sum = None
         for i, layer in enumerate(self.layers):
             layer_cache = cache_layers[i] if cache is not None else None
             inputs = \
                 (
-                    x, freq_cis, bos_mask, segments, moe_router_load_balancing_type,
+                    streams, freq_cis, bos_mask, segments, moe_router_load_balancing_type,
                     attn_stability_control, deterministic, layer_cache
                 ) \
                 if i in self.full_attention_layers else \
                 (
-                    x, freq_cis, bos_mask, segment_idx, prev_segment_count,
+                    streams, freq_cis, bos_mask, segment_idx, prev_segment_count,
                     moe_router_load_balancing_type, attn_stability_control, deterministic, layer_cache
                 )
 
             if self.layerwise_ckpt:
-                x, aux_loss, layer_cache = checkpoint(
+                streams, aux_loss, layer_cache = checkpoint(
                     layer, *inputs, use_reentrant=False, preserve_rng_state=True
                 )
             else:
-                x, aux_loss, layer_cache = layer(*inputs)
+                streams, aux_loss, layer_cache = layer(*inputs)
 
-            health.record_activation(i, x)
+            health.record_activation(i, streams)
 
             if aux_loss is not None:
                 aux_loss_sum = aux_loss if aux_loss_sum is None else aux_loss_sum + aux_loss
@@ -199,6 +205,7 @@ class HybridModel(XLLModel):
             if cache is not None:
                 cache_layers[i] = layer_cache
 
+        x = self.out_stream_read(streams)
         logits_or_loss, cache_output = self.output(x, targets, token_mask, bos_mask, cache_output)
         if targets is not None and self.context_parallel_size > 1:
             logits_or_loss = gather_from_context_parallel_region(logits_or_loss)

@@ -19,6 +19,7 @@ class GekkoMoVABlock(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
@@ -68,6 +69,7 @@ class GekkoMoVABlock(nn.Module):
             router_bias_update_rate=cfg.moe_router_bias_update_rate,
             router_scaling_factor=cfg.moe_router_scaling_factor,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -96,6 +98,7 @@ class GekkoMoVABlock(nn.Module):
             memory_efficient_norm=cfg.memory_efficient_norm,
             apply_rmsnorm=cfg.apply_rmsnorm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -103,7 +106,7 @@ class GekkoMoVABlock(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segment_idx: Optional[Tensor] = None,
@@ -120,16 +123,16 @@ class GekkoMoVABlock(nn.Module):
         if self.fused_block and self.training:
             raise NotImplementedError
 
-        y, aux_loss_mova, cache = self.gca(
-            x, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control,
+        streams, aux_loss_mova, cache = self.gca(
+            streams, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control,
             deterministic, cache, moe_router_load_balancing_type
         )
 
         # MoE
-        out, aux_loss_moe = self.moe(y, moe_router_load_balancing_type)
+        streams, aux_loss_moe = self.moe(streams, moe_router_load_balancing_type)
         aux_loss = None if aux_loss_mova is None else (aux_loss_mova + aux_loss_moe) * 0.5
 
-        return out, aux_loss, cache
+        return streams, aux_loss, cache
 
     def num_parameters(self):
         model_dim = self.gca.mdim
@@ -151,14 +154,14 @@ class GekkoMoVABlock(nn.Module):
         # GCA
         total_gca_params, activated_gca_params = gca_mova_num_params(
             model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            conv_width, fgate, n_values, n_activated_values, apply_bias_term,
-            self.residual_func, self.residual_heads
+            conv_width, n_values, n_activated_values, fgate, apply_bias_term,
+            self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         # MoE
         total_moe_params, activated_moe_params = moe_num_params(
             model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
-            self.apply_rmsnorm, self.residual_func, self.residual_heads
+            self.apply_rmsnorm, self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         activated_params = activated_gca_params + activated_moe_params
@@ -179,16 +182,16 @@ class GekkoMoVABlock(nn.Module):
         # TFLoPs
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + gca_non_matmul_flops_per_token(
-            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            conv_width, self.residual_func, self.residual_heads
+            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width
         )
 
         return tflops_per_token
 
 
 def gca_mova_num_params(
-    model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width,
-    fgate, n_values, n_activated_values, apply_bias_term, residual_func, residual_heads
+    model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
+    conv_width, n_values, n_activated_values, fgate, apply_bias_term,
+    residual_func, residual_stream_width, residual_heads
 ):
     # GCA
     gca_params = model_dim * (n_heads * (head_dim + v_head_dim) + n_kv_heads * head_dim)
@@ -201,14 +204,12 @@ def gca_mova_num_params(
     if apply_bias_term:
         gca_params += n_heads * v_head_dim
     # residual
-    gca_params += num_params_in_residual(residual_func, model_dim, residual_heads, n_heads * v_head_dim)
+    gca_params += num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
 
     # Value
     routed_value_params = model_dim * n_kv_heads * v_head_dim * n_values
     activated_value_params = model_dim * n_kv_heads * v_head_dim * n_activated_values
     router_params = model_dim * n_values
-    # residual
-    gca_params += num_params_in_residual(residual_func, model_dim, residual_heads, n_heads * v_head_dim)
     # conv params
     conv_params = conv_width * (n_heads * head_dim + n_kv_heads * (head_dim + v_head_dim))
     # norm params
