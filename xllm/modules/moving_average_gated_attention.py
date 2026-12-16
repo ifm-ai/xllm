@@ -3,7 +3,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
-from einops import rearrange
+from einops import rearrange, repeat
 
 from .rms_norm import GroupRMSNorm
 from .timestep_decay_norm import TimestepDecayNorm
@@ -447,7 +447,9 @@ class MovingAverageGatedAttention(nn.Module):
         )
 
         # B x L x E/TP
-        attn = self.attn_norm(sca + awk) * r
+        np = self.num_heads // self.num_kv_heads
+        vres = repeat(xv, 'b l (k v) -> b l (k n v)', k=self.local_kv_heads, n=np)
+        attn = self.attn_norm(sca + awk + vres) * r
         attn = memory_efficient_dropout(attn, self.hidden_dropout, self.training)
 
         if cache is not None:
