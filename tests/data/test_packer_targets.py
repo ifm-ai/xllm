@@ -2,6 +2,7 @@ import numpy as np
 
 from xllm.data.buffer_assembler.packer.packer import (
     BestFitPacker,
+    HybridPacker,
     IGNORE_INDEX,
     SimpleConcatPacker,
     _apply_ignore_index_to_targets,
@@ -113,3 +114,45 @@ def test_simple_checkpoint_stores_tokenized_leftover_chunks():
     restored = SimpleConcatPacker(seq_len=4, pad_id=99)
     restored.set_state(state)
     assert restored._leftover_chunks == packer._leftover_chunks
+
+
+def _pack_lengths(packer_cls, seq_len, lengths, finish_threshold=None, **kwargs):
+    packer = packer_cls(seq_len=seq_len, pad_id=0, min_fill_ratio=0.0, **kwargs)
+    if finish_threshold is not None:
+        packer.finish_threshold = finish_threshold
+    for line_num, n in enumerate(lengths, start=1):
+        packer.prefill("ds", _instance(range(100 * line_num, 100 * line_num + n), line_num=line_num))
+    seqs = packer.pack()
+    bins = sorted(tuple(info.line_num for info in seq.src_infos) for seq in seqs)
+    return packer, bins
+
+
+def test_hybrid_finish_threshold_is_5_percent_with_2000_floor():
+    assert HybridPacker(seq_len=4096).finish_threshold == 2000
+    assert HybridPacker(seq_len=131072).finish_threshold == 6553
+
+
+def test_hybrid_spreads_then_finishes_nearly_full_bins_best_fit():
+    # Capacity 10, 20 tokens -> two bins; bins with < 3 tokens left are finished best-fit.
+    # 5 -> A (5 left), 4 -> B (6 left), 4 -> B (2 left, finishing), 3 -> A (2 left, finishing),
+    # 2 -> B (finishing, earliest of equal space), 2 -> A.
+    packer, bins = _pack_lengths(HybridPacker, 9, [5, 4, 4, 3, 2, 2], finish_threshold=3)
+    assert bins == [(1, 4, 6), (2, 3, 5)]
+    assert packer.pending_chunks == []
+    # Best-fit groups the long chunks instead and opens a third bin.
+    _, best = _pack_lengths(BestFitPacker, 9, [5, 4, 4, 3, 2, 2])
+    assert best == [(1, 2), (3, 4, 5), (6,)]
+
+
+def test_hybrid_prefers_fullest_finishing_bin_over_emptiest_bin():
+    # Capacity 10, three bins; bins with < 4 tokens left are finished best-fit.
+    # 8 -> A (2 left), 7 -> B (3 left), 6 -> C (4 left, still open).
+    # 3 -> B and 2 -> A close the finishing bins, then 2, 2 -> C.
+    _, bins = _pack_lengths(HybridPacker, 9, [8, 7, 6, 3, 2, 2, 2], finish_threshold=4)
+    assert bins == [(1, 5), (2, 4), (3, 6, 7)]
+
+
+def test_hybrid_carries_chunks_that_fit_nowhere():
+    packer, bins = _pack_lengths(HybridPacker, 4, [5, 4, 4], finish_threshold=2)
+    assert bins == [(1,), (2,)]
+    assert [len(c[0]) for c in packer.pending_chunks] == [4]
