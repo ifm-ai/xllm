@@ -41,13 +41,12 @@ WANT = {  # group: (lr, eps, weight_decay)
 
 def build(arch):
     torch.manual_seed(0)
-    if arch == "gekko":
-        from xllm.models.gekko import Gekko as cls
-        cfg = ModelConf(**(MODEL | dict(arch="gekko", init_mode="he")))
-    elif arch == "hybrid":
+    if arch in ("gekko", "hybrid"):
         from xllm.models.hybrid import HybridModel as cls
-        cfg = ModelConf(**(MODEL | dict(arch="hybrid", init_mode="he", full_attn_layer_list="1",
-                                        apply_conv_in_causal_attn=True, apply_attn_gate=True, qknorm=True)))
+        options = dict(arch="hybrid", efficient_attention_layer="gekko", init_mode="he")
+        if arch == "hybrid":
+            options.update(full_attn_layer_list="1", apply_conv_in_causal_attn=True, apply_attn_gate=True, qknorm=True)
+        cfg = ModelConf(**(MODEL | options))
     else:
         from xllm.models.transformer import Transformer as cls
         cfg = ModelConf(**MODEL)
@@ -89,6 +88,14 @@ def test_only_muon_matrices_have_no_role(arch):
     tags = roles_lib.param_roles(model)
     untagged = {n for n, p in model.named_parameters() if tags[id(p)] is None}
     assert untagged == {n for n, p in model.named_parameters() if id(p) in muon_ids}
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_causal_conv_uses_hidden_vector(bias):
+    from xllm.modules.causal_conv import CausalConv1d
+
+    conv = CausalConv1d(16, 4, bias=bias)
+    assert roles_lib.param_roles(conv) == {id(p): "hidden_vector" for p in conv.parameters()}
 
 
 def test_roles_are_the_adamw_config_fields():
