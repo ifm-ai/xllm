@@ -372,6 +372,8 @@ def get_sharded_optimizer_state(model, optimizer, dcp: bool) -> Dict[str, Any]:
 
 
 def set_sharded_optimizer_state(model, optimizer, optimizer_state_dict, dcp: bool):
+    loaded, built = ([len(g["params"]) for g in groups] for groups in (optimizer_state_dict["param_groups"], optimizer.param_groups))
+    assert loaded == built, f"optimizer checkpoint has param groups of sizes {loaded}, this run {built}: --optim.adamw.<role>.* differ"
     if dcp:
         state_dict_options = StateDictOptions(
             full_state_dict=False,
