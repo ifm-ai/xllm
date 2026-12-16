@@ -27,11 +27,11 @@ class _KernelReached(Exception):
     """Raised by a kernel spy once it has seen its arguments; the kernels themselves need CUDA."""
 
 
-def tiny_hybrid(efficient_attention_layer):
+def tiny_hybrid(efficient_attention_layer, num_layers=1, **overrides):
     cfg = ModelConf(
-        arch="hybrid", efficient_attention_layer=efficient_attention_layer, num_layers=1, model_dim=8,
+        arch="hybrid", efficient_attention_layer=efficient_attention_layer, num_layers=num_layers, model_dim=8,
         num_heads=2, ffn_hidden_dim=16, apply_rmsnorm=True, swiglu=True, vocab_size=11, chunk_size=4,
-        timenorm_num_groups=2, cema_ndim=2,
+        timenorm_num_groups=2, cema_ndim=2, **overrides,
     )
     torch.manual_seed(0)
     with ExitStack() as stand_ins:  # Mega's init moves a permutation to CUDA and broadcasts it
@@ -117,6 +117,24 @@ def test_every_norm_class_is_logged(build, paths):
     assert set(norms) == set(paths)
     for path, module in norms.items():
         assert stats(metrics, f"norm_gains/{path}", STATS) == pytest.approx(expected(module), rel=1e-6)
+
+
+@pytest.mark.parametrize("efficient_attention_layer, routing, block", [
+    ("gekko", MOE, "GekkoMoEBlock"), ("gekko", MOE | MOVA, "GekkoMoVABlock"),
+    ("hare", MOE, "HareMoEBlock"), ("hare", MOE | MOVA, "HareMoVABlock"),
+], ids=["gekko_moe", "gekko_mova", "hare_moe", "hare_mova"])
+def test_routed_gekko_and_hare_layers_log_their_gains(efficient_attention_layer, routing, block):
+    model = tiny_hybrid(efficient_attention_layer, num_layers=2, **routing)
+    mixer = {"gekko": "gca", "hare": "mega"}[efficient_attention_layer]
+    mixer_norms = [f"{mixer}/timenorm", f"{mixer}/query_norm", f"{mixer}/key_norm"]
+
+    norms = norm_gain_modules(model)
+
+    assert type(model.layers[1]).__name__ == block
+    assert set(norms) == {
+        *(f"layer_000/{path}" for path in mixer_norms), "layer_000/nffn/norm",
+        *(f"layer_001/{path}" for path in mixer_norms), "layer_001/moe/norm", "final_norm",
+    }
 
 
 def test_paths_name_the_module_that_owns_the_gain():
