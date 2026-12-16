@@ -426,13 +426,9 @@ class HealthConf(Config):
         assert model.arch in ("transformer", "hybrid"), "Health metrics require Transformer or Hybrid"
         if model.arch == "hybrid":
             assert model.attn_act_func == "softmax", "Hybrid health metrics currently require softmax attention"
-            assert model.num_experts == 0 and model.num_values == 0, "Gekko health metrics currently require dense layers"
-        assert not self.gekko_stats or model.arch == "gekko", "Gekko statistics require model.arch=gekko"
+        assert not self.gekko_stats or model.arch == "hybrid", "Gekko statistics require model.arch=hybrid"
         assert not self.moe_stats or model.num_experts > 0, "MoE statistics require model.num_experts > 0"
         assert not self.mova_stats or model.num_values > 0, "MoVA statistics require model.num_values > 0"
-        assert not (self.weight_norms or self.gradient_norms) or model.arch in ("transformer", "gekko"), (
-            "Matrix norms currently require a Transformer or Gekko"
-        )
         assert not (self.weight_norms or self.gradient_norms) or model.swiglu, "Matrix norms require SwiGLU"
         # FSDP1 keeps the gains inside flat parameters, where a per-channel minimum is not reachable.
         assert not self.norm_gains or model.ddp_backend == "fsdp2", "Norm gains require model.ddp_backend=fsdp2"

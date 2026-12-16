@@ -5,16 +5,18 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from tests.health.helpers import MASK, TARGETS, TOKENS, logged_metrics, stats
+from tests.health.helpers import MASK, TARGETS, TOKENS, logged_metrics, shard, stats
 from tests.health.test_decoder_activations import BLOCK_CONF, BLOCKS
-from xllm.config import ModelConf
+from xllm.config import HealthConf, ModelConf
 from xllm.distributed import FullyShardedDataParallel
-from xllm.metrics.health import HealthMetricCollector, gekko_stats_layer_ids
+from xllm.metrics.health import HealthMetricCollector, gekko_stats_layer_ids, norm_gain_modules
 from xllm.models import blocks
 from xllm.models.hybrid import HybridModel
 from xllm.modules.adaptive_working_memory import AdaptiveWorkingMemory
 from xllm.modules.causal_conv import CausalConv1d
 from xllm.modules.complex_exponential_moving_average import MultiHeadComplexEMA
+from xllm.modules.moe import mova_layer_ids
+from xllm.modules.moe.moe import moe_layer_ids
 from xllm.modules.sliding_chunk_attention import SlidingChunkSoftmaxAttention
 from xllm.modules.timestep_decay_norm import TimestepDecayNorm
 
@@ -66,8 +68,42 @@ def tiny_hybrid(efficient, **overrides):
     return HybridModel(ModelConf(**cfg), SimpleNamespace(bos_id=1, eos_id=2, pad_id=0))
 
 
+def families(model, routed):
+    """Every family the model can log, with its layer lists resolved the way train.py resolves them."""
+    router_stats_layers = {"moe": moe_layer_ids(model)} if routed != "dense" else {}
+    if routed == "mova":
+        router_stats_layers["mova"] = mova_layer_ids(model)
+    return dict(
+        enable_query_key_stats=True, enable_weight_norms=True, enable_gradient_norms=True, enable_logits_stats=True,
+        gekko_stats_layers=gekko_stats_layer_ids(model), norm_gains=norm_gain_modules(model),
+        router_stats_layers=router_stats_layers,
+    )
+
+
 def layers_logging(metrics, family):
     return sorted({int(name.split("/")[1][len("layer_"):]) for name in metrics if name.startswith(f"{family}/layer_")})
+
+
+# One sampled step of a whole model
+
+@pytest.mark.usefixtures("single_process_group")
+@pytest.mark.parametrize("efficient", ["gekko", "hare"])
+@pytest.mark.parametrize("routed", ROUTED)
+def test_a_hybrid_step_logs_every_family_for_the_layers_that_have_it(efficient, routed):
+    model = tiny_hybrid(efficient, **ROUTED[routed])
+    flags = families(model, routed)
+
+    metrics = logged_metrics(shard(model, "fsdp2"), targets=TARGETS, loss_scale=1.0, **flags)
+
+    every_layer, routed_layers = [0, 1, 2], [] if routed == "dense" else [1, 2]
+    for family in ("activation_stats", "q_stats", "k_stats", "weight_norms", "gradient_norms", "norm_gains"):
+        assert layers_logging(metrics, family) == every_layer, family
+    assert all(f"activation_stats/layer_{i:03d}/{point}/mean" in metrics
+               for i in every_layer for point in ("post_attention", "post_ffn"))
+    assert "logits_stats/mean" in metrics
+    assert layers_logging(metrics, "gekko_stats") == EFFICIENT
+    assert layers_logging(metrics, "moe_utilization_stats") == routed_layers
+    assert layers_logging(metrics, "mova_value_utilization") == (routed_layers if routed == "mova" else [])
 
 
 @pytest.mark.parametrize("efficient, mixer", [("gekko", "gca"), ("hare", "mega")])
@@ -247,3 +283,28 @@ def test_a_missing_required_gekko_parameter_is_an_error(monkeypatch):
 
     with pytest.raises(RuntimeError, match="Expected 16 matrix parameters for layer 0, found 15"):
         _weight_norms(_shard_block(block, "fsdp2", monkeypatch))
+
+
+# What the config accepts
+
+EVERY_FAMILY = dict(
+    enabled=True, query_key_stats=True, weight_norms=True, gradient_norms=True, logits_stats=True,
+    gekko_stats=True, norm_gains=True,
+)
+
+
+@pytest.mark.parametrize("efficient", ["gekko", "hare"])
+@pytest.mark.parametrize("routed", ROUTED)
+def test_the_config_accepts_every_family_on_a_hybrid_model(efficient, routed):
+    model = ModelConf(arch="hybrid", efficient_attention_layer=efficient, num_layers=3, **TINY, **ROUTED[routed])
+
+    HealthConf(**EVERY_FAMILY, moe_stats=routed != "dense", mova_stats=routed == "mova").check(model)
+
+
+@pytest.mark.parametrize("health, model, message", [
+    (dict(gekko_stats=True), dict(arch="transformer"), "Gekko statistics require model.arch=hybrid"),
+    (dict(), dict(arch="hybrid", efficient_attention_layer="gekko", attn_act_func="softdelta"), "softmax attention"),
+])
+def test_the_config_rejects_what_a_model_cannot_log(health, model, message):
+    with pytest.raises(AssertionError, match=message):
+        HealthConf(enabled=True, **health).check(ModelConf(num_layers=3, **TINY, **model))
