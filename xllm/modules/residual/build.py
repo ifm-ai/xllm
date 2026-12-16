@@ -9,6 +9,10 @@ from .base import (
     RepeatResidualWrite
 )
 from .ortho import OrthoResidualWrite
+from .hc import (
+    IdentityHyperConnectionRead,
+    IdentityHyperConnectionWrite
+)
 
 
 def build_residual(
@@ -36,6 +40,10 @@ def build_residual_read(
         return BaseResidualRead(model_dim)
     elif read_func == 'pool':
         return PoolResidualRead(model_dim, ops='sum')
+    elif read_func == 'ihc':
+        return IdentityHyperConnectionRead(
+            model_dim, stream_width, num_heads, eps
+        )
     else:
         raise ValueError(f"Unknown residual read function: {read_func}")
 
@@ -54,6 +62,10 @@ def build_residual_write(
         return RepeatResidualWrite(model_dim, stream_width)
     elif write_func == 'ortho':
         return OrthoResidualWrite(model_dim, num_heads, eps)
+    elif write_func == 'ihc':
+        return IdentityHyperConnectionWrite(
+            model_dim, stream_width, num_heads, eps
+        )
     else:
         raise ValueError(f"Unknown residual write function: {write_func}")
 

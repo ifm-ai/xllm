@@ -1,4 +1,5 @@
 import abc
+from abc import ABC
 
 import torch
 from torch import Tensor
@@ -6,7 +7,7 @@ from torch import nn
 from einops import repeat
 
 
-class ResidualRead(nn.Module):
+class ResidualRead(nn.Module, ABC):
     def __init__(self):
         super().__init__()
 
@@ -15,11 +16,12 @@ class ResidualRead(nn.Module):
         raise NotImplemented
 
 
-class ResidualWrite(nn.Module):
+class ResidualWrite(nn.Module, ABC):
 
     def __init__(self):
         super().__init__()
 
+    @abc.abstractmethod
     def forward(self, y, streams=None) -> Tensor:
         raise NotImplemented
 
