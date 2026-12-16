@@ -276,6 +276,7 @@ class MovingAverageGatedAttention(nn.Module):
         if self.forget_gate is not None:
             register_role(self.forget_gate, "alphabet", "hidden_vector")
         # register CEMA params
+        register_role(self.cema, 'theta', "hidden_vector")
         register_role(self.kv_cema, 'theta', "hidden_vector")
 
     def _receive_prev_count(self, x, bos_mask):
@@ -291,8 +292,8 @@ class MovingAverageGatedAttention(nn.Module):
     def _receive_prev_tensors(self, x):
         bsz, seq_len, _ = x.size()
         n_groups = self.timenorm.groups_per_partition
-        ndim = self.kv_cema.ndim
-        cdim = self.local_kv_heads * (self.head_dim + self.v_head_dim)
+        ndim = self.cema.ndim
+        cdim = self.local_kv_heads * (self.head_dim + self.v_head_dim) + self.local_mdim
         csize = self.chunk_size
         sdim = self.local_kv_heads * (self.head_dim * 3 + self.v_head_dim)
         adim = self.local_kv_heads * (self.head_dim * self.v_head_dim + self.head_dim + (self.head_dim if self.awm_forget_gate else 0))
@@ -328,7 +329,7 @@ class MovingAverageGatedAttention(nn.Module):
         n_kv_heads = self.local_kv_heads
         kdim = self.head_dim
         vdim = self.v_head_dim
-        ndim = self.kv_cema.ndim
+        ndim = self.cema.ndim
         cdim_x = self.local_mdim
         cdim_kv = n_kv_heads * (kdim + vdim)
         csize = self.chunk_size
