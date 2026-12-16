@@ -19,6 +19,7 @@ class TransformerBlock(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
@@ -63,6 +64,7 @@ class TransformerBlock(nn.Module):
             attention_dropout=cfg.attention_dropout,
             hidden_dropout=cfg.hidden_dropout,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -83,6 +85,7 @@ class TransformerBlock(nn.Module):
             memory_efficient_norm=cfg.memory_efficient_norm,
             apply_rmsnorm=cfg.apply_rmsnorm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -90,7 +93,7 @@ class TransformerBlock(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segments: Optional[Any] = None,
@@ -104,7 +107,7 @@ class TransformerBlock(nn.Module):
             fn = TransformerBlockFunction
             return fn.apply(
                 self.layer_id,
-                x,
+                streams,
                 None if self.apply_nope else freqs_cis,
                 bos_mask,
                 segments,
@@ -151,14 +154,14 @@ class TransformerBlock(nn.Module):
                 self.recompute_fc3_out,
             )
 
-        y, cache = self.attention(
-            x, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache
+        streams, cache = self.attention(
+            streams, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache
         )
-        health.record_activation(self.layer_id, y, "post_attention")
+        health.record_activation(self.layer_id, streams, "post_attention")
         # FFN
-        out = self.nffn(y)
+        streams = self.nffn(streams)
 
-        return out, None, cache
+        return streams, None, cache
 
     def num_parameters(self):
         model_dim = self.attention.mdim
@@ -175,12 +178,13 @@ class TransformerBlock(nn.Module):
         # MHA
         mha_params = mha_num_params(
             model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, apply_attn_gate,
-            qknorm, self.apply_rmsnorm, self.residual_func, self.residual_heads
+            qknorm, self.apply_rmsnorm, self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         # FFN
         ffn_params = ffn_num_params(
-            model_dim, ffn_hidden_dim, swiglu, self.apply_rmsnorm, self.residual_func, self.residual_heads
+            model_dim, ffn_hidden_dim, swiglu, self.apply_rmsnorm,
+            self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         activated_params = mha_params + ffn_params
@@ -197,21 +201,20 @@ class TransformerBlock(nn.Module):
 
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + mha_non_matmul_flops_per_token(
-            seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads,
-            conv_width, qknorm, self.residual_func, self.residual_heads
+            seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, qknorm
         )
         return tflops_per_token
 
 
 def mha_num_params(
-    model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width,
-    apply_attn_gate, qknorm, apply_rmsnorm, residual_func, residual_heads
+    model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, apply_attn_gate,
+    qknorm, apply_rmsnorm, residual_func, residual_stream_width, residual_heads
 ):
     # MHA
     attn_params = model_dim * (n_heads * 2 + n_kv_heads * 2) * head_dim
     if apply_attn_gate:
         attn_params += model_dim * n_heads * head_dim
-    attn_params += num_params_in_residual(residual_func, model_dim, residual_heads, n_heads * head_dim)
+    attn_params += num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
     # Norm
     norm_params = model_dim * (1 if apply_rmsnorm else 2)
     if qknorm:
@@ -223,20 +226,19 @@ def mha_num_params(
 
 
 def ffn_num_params(
-    model_dim, ffn_hidden_dim, swiglu, apply_rmsnorm, residual_func, residual_heads
+    model_dim, ffn_hidden_dim, swiglu, apply_rmsnorm, residual_func, residual_stream_width, residual_heads
 ):
     # Norm
     norm_params = model_dim * (1 if apply_rmsnorm else 2)
     # FFN
     ffn_params = model_dim * ffn_hidden_dim * (3 if swiglu else 2)
-    ffn_params += num_params_in_residual(residual_func, model_dim, residual_heads, ffn_hidden_dim)
+    ffn_params += num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
 
     return ffn_params + norm_params
 
 
 def mha_non_matmul_flops_per_token(
-    seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads,
-    conv_width, qknorm, residual_func, residual_heads
+    seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, qknorm
 ):
     qdim = n_heads * head_dim
     kdim = vdim = n_kv_heads * head_dim
@@ -252,9 +254,6 @@ def mha_non_matmul_flops_per_token(
     norm_flops = model_dim * 2 + ((qdim + kdim) if qknorm else 0)
     # conv flops
     conv_flops = conv_width * (qdim + kdim + vdim) * 2
-    # residual
-    # TODO
-    res_flops = 0.0
 
-    tflops_per_token += norm_flops + conv_flops + res_flops
+    tflops_per_token += norm_flops + conv_flops
     return tflops_per_token

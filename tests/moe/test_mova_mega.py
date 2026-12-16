@@ -18,7 +18,7 @@ import tests.health.helpers  # noqa: F401  installs the CPU stubs before any xll
 from xllm.config import ModelConf
 from xllm.models.blocks import GekkoBlock, GekkoMoEBlock, GekkoMoVABlock, TransformerMoVABlock
 from xllm.models.gekko import Gekko
-from xllm.models.hybrid import HybridGekko
+from xllm.models.hybrid import HybridModel
 from xllm.modules.moe import mova_layer_ids
 from xllm.modules.rotary_positional_embedding import RotaryEmbedding
 
@@ -69,7 +69,7 @@ def test_gekko_without_values_gets_moe():
 
 
 def test_hybrid_gekko_layers_get_mova_like_its_attention_layers():
-    model = HybridGekko(conf(arch="hybrid", num_layers=4, full_attn_layer_list="1,3"), TOKENIZER)
+    model = HybridModel(conf(arch="hybrid", num_layers=4, full_attn_layer_list="1,3"), TOKENIZER)
     assert [type(layer) for layer in model.layers] == [
         GekkoBlock, TransformerMoVABlock, GekkoMoVABlock, TransformerMoVABlock
     ]

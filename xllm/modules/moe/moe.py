@@ -53,6 +53,7 @@ class NormalizedMoE(nn.Module):
         memory_efficient_norm: bool = False,
         apply_rmsnorm: bool = False,
         residual_func: str = 'base',
+        residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
         init_mode: str = 'gaussian',
         init_std: Optional[float] = None,
@@ -139,9 +140,8 @@ class NormalizedMoE(nn.Module):
             init_method=init_fn
         ) if ffn_hidden_dim > 0 else None
 
-        self.residual = build_residual(
-            residual_func, 2 * layer_id + 2, model_dim, num_heads=residual_heads,
-            num_features=model_dim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
+        self.res_read, self.res_write = build_residual(
+            residual_func, model_dim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
         )
 
         for fc, tp_dim in ((self.fc1, 1), (self.fc2, 0), (self.fc3, 1)):  # row, column, row parallel
@@ -151,12 +151,13 @@ class NormalizedMoE(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         load_balancing_type: Optional[str] = None
     ) -> Tuple[Tensor, Optional[Tensor]]:
+        # read from residual streams
+        x = self.res_read(streams)
         bsz, slen, _ = x.shape
-        # B x L x D/TP
-        residual = x
+
         x = self.norm(x)
         if self.norm.gather_input:
             x = scatter_to_model_parallel_region(x)
@@ -206,9 +207,10 @@ class NormalizedMoE(nn.Module):
         # combine shared expert
         y = y1 + y2 if y1 is not None else y2
         y = memory_efficient_dropout(y, self.dropout, self.training)
-        # residual
-        out = self.residual(y, residual, c=y)
-        return out, aux_loss
+
+        # write to residual streams
+        streams = self.res_write(y, streams)
+        return streams, aux_loss
 
     def extra_repr(self) -> str:
         return 'mdim={}, edim={}, experts={} ({}, {}), init={} ({})'.format(

@@ -22,6 +22,7 @@ class TransformerMoEBlock(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
@@ -67,6 +68,7 @@ class TransformerMoEBlock(nn.Module):
             attention_dropout=cfg.attention_dropout,
             hidden_dropout=cfg.hidden_dropout,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -95,6 +97,7 @@ class TransformerMoEBlock(nn.Module):
             memory_efficient_norm=cfg.memory_efficient_norm,
             apply_rmsnorm=cfg.apply_rmsnorm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -102,7 +105,7 @@ class TransformerMoEBlock(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segments: Optional[Any] = None,
@@ -116,7 +119,7 @@ class TransformerMoEBlock(nn.Module):
             fn = TransformerMoEBlockFunction
             return fn.apply(
                 self.layer_id,
-                x,
+                streams,
                 None if self.apply_nope else freqs_cis,
                 bos_mask,
                 segments,
@@ -179,14 +182,14 @@ class TransformerMoEBlock(nn.Module):
                 self.recompute_router,
             )
 
-        y, cache = self.attention(
-            x, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache
+        streams, cache = self.attention(
+            streams, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache
         )
-        health.record_activation(self.layer_id, y, "post_attention")
+        health.record_activation(self.layer_id, streams, "post_attention")
         # MoE
-        out, aux_loss = self.moe(y, moe_router_load_balancing_type)
+        streams, aux_loss = self.moe(streams, moe_router_load_balancing_type)
 
-        return out, aux_loss, cache
+        return streams, aux_loss, cache
 
     def num_parameters(self):
         model_dim = self.attention.mdim
@@ -205,13 +208,13 @@ class TransformerMoEBlock(nn.Module):
         # MHA
         mha_params = mha_num_params(
             model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, apply_attn_gate,
-            qknorm, self.apply_rmsnorm, self.residual_func, self.residual_heads
+            qknorm, self.apply_rmsnorm, self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         # MoE
         total_moe_params, activated_moe_params = moe_num_params(
             model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
-            self.apply_rmsnorm, self.residual_func, self.residual_heads
+            self.apply_rmsnorm, self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         activated_params = mha_params + activated_moe_params
@@ -230,15 +233,14 @@ class TransformerMoEBlock(nn.Module):
 
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + mha_non_matmul_flops_per_token(
-            seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads,
-            conv_width, qknorm, self.residual_func, self.residual_heads
+            seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, qknorm
         )
         return tflops_per_token
 
 
 def moe_num_params(
     model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
-    apply_rmsnorm, residual_func, residual_heads
+    apply_rmsnorm, residual_func, residual_stream_width, residual_heads
 ):
     # Norm
     norm_params = model_dim * (1 if apply_rmsnorm else 2)
@@ -247,7 +249,7 @@ def moe_num_params(
     routed_expert_params = model_dim * expert_inter_dim * n_experts * 3
     activated_expert_params = model_dim * expert_inter_dim * n_activated_experts * 3
     router_params = model_dim * n_experts
-    residual_params = num_params_in_residual(residual_func, model_dim, residual_heads, model_dim)
+    residual_params = num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
 
     activated_params = shared_expert_params + activated_expert_params + router_params + residual_params + norm_params
     total_params = shared_expert_params + routed_expert_params + router_params + residual_params + norm_params

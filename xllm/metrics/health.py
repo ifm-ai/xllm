@@ -6,6 +6,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
+from xllm.data import IGNORE_INDEX
 from xllm.distributed.initialize import get_model_parallel_rank
 from xllm.metrics.matrix_norms import (
     MatrixSlice,
@@ -110,6 +111,13 @@ class _RouterRecord(NamedTuple):
     bias: Optional[torch.Tensor]
 
 
+class LogitsStats(NamedTuple):
+    sum: torch.Tensor
+    count: torch.Tensor
+    minimum: torch.Tensor
+    maximum: torch.Tensor
+
+
 def _matrix_parameter_paths(layer: Any, fqns: list[str]) -> _MatrixParameterPaths:
     """Resolve the norm parameter set of one decoder layer from its parameter names."""
     if not hasattr(layer, "gda"):
@@ -187,10 +195,6 @@ def _layer_matrix_counts(layer: Any, paths: _MatrixParameterPaths) -> Tuple[int,
     return matrix_counts(layer, len(_MATRIX_PARAMETER_PATHS))
 
 
-def active_collector() -> Optional["HealthMetricCollector"]:
-    return _ACTIVE_COLLECTOR
-
-
 def record_activation(layer_idx: int, x: torch.Tensor, point: str = "post_ffn") -> None:
     if _ACTIVE_COLLECTOR is not None:
         _ACTIVE_COLLECTOR.record_activation(layer_idx, x, point)
@@ -211,6 +215,27 @@ def record_router_stats(
         _ACTIVE_COLLECTOR.record_router_stats(family, layer_idx, tokens_per_route, topk_scores, router_bias, aux_loss)
 
 
+def gekko_stats_enabled() -> bool:
+    return _ACTIVE_COLLECTOR is not None and _ACTIVE_COLLECTOR.enable_gekko_stats
+
+
+def record_gekko_query_key_stats(
+    layer_idx: int, query: torch.Tensor, key: torch.Tensor, sca_query: torch.Tensor, sca_key_l2: Optional[torch.Tensor],
+) -> None:
+    if _ACTIVE_COLLECTOR is not None:
+        _ACTIVE_COLLECTOR.record_gekko_query_key_stats(layer_idx, query, key, sca_query, sca_key_l2)
+
+
+def record_gekko_update_ratio(layer_idx: Optional[int], ratio: torch.Tensor) -> None:
+    if _ACTIVE_COLLECTOR is not None and layer_idx is not None:
+        _ACTIVE_COLLECTOR.record_gekko_update_ratio(layer_idx, ratio)
+
+
+def record_gekko_branches(layer_idx: int, sca: torch.Tensor, awk: torch.Tensor, output_gate: torch.Tensor) -> None:
+    if _ACTIVE_COLLECTOR is not None:
+        _ACTIVE_COLLECTOR.record_gekko_branches(layer_idx, sca, awk, output_gate)
+
+
 def logits_stats_enabled() -> bool:
     return _ACTIVE_COLLECTOR is not None and _ACTIVE_COLLECTOR.enable_logits_stats
 
@@ -221,24 +246,21 @@ def record_logits(logits: torch.Tensor, targets: Optional[torch.Tensor], mask: O
         return
     # Diagnostics must not change tensors saved for checkpoint recomputation.
     logits = logits.detach()
-    valid = targets.ne(-100)
+    valid = targets.ne(IGNORE_INDEX)
     if mask is not None:
         valid.logical_and_(mask.to(torch.bool))
     minimums, maximums = torch.aminmax(logits, dim=-1)
-    record_logits_stats(
-        logits.sum(dim=-1).masked_fill(~valid, 0.0).sum(),
-        valid.sum() * logits.shape[-1],
-        minimums.masked_fill(~valid, float("inf")).min(),
-        maximums.masked_fill(~valid, -float("inf")).max(),
-    )
+    record_logits_stats(LogitsStats(
+        sum=logits.sum(dim=-1).masked_fill(~valid, 0.0).sum(),
+        count=valid.sum() * logits.shape[-1],
+        minimum=minimums.masked_fill(~valid, float("inf")).min(),
+        maximum=maximums.masked_fill(~valid, -float("inf")).max(),
+    ))
 
 
-def record_logits_stats(
-    logits_sum: torch.Tensor, logits_count: torch.Tensor,
-    logits_minimum: torch.Tensor, logits_maximum: torch.Tensor,
-) -> None:
+def record_logits_stats(stats: LogitsStats) -> None:
     if _ACTIVE_COLLECTOR is not None:
-        _ACTIVE_COLLECTOR.record_logits_stats(logits_sum, logits_count, logits_minimum, logits_maximum)
+        _ACTIVE_COLLECTOR.record_logits_stats(stats.sum, stats.count, stats.minimum, stats.maximum)
 
 
 def _pack_extrema(values: list[torch.Tensor]) -> torch.Tensor:

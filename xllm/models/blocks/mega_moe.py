@@ -15,11 +15,12 @@ from xllm.models.blocks.mega_ffn import (
 from xllm.models.blocks.mha_moe import moe_num_params
 
 
-class GekkoMoEBlock(nn.Module):
+class HareMoEBlock(nn.Module):
     def __init__(self, cfg: ModelConf, layer_id: int):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
@@ -28,7 +29,6 @@ class GekkoMoEBlock(nn.Module):
         self.recompute_awk = cfg.recompute_awk
         self.recompute_fc1_out = cfg.recompute_fc1_out
         self.recompute_fc3_out = cfg.recompute_fc3_out
-        self.apply_causal_conv = cfg.apply_conv_in_sca
         self.apply_rmsnorm = cfg.apply_rmsnorm
         self.rmsnorm_eps = cfg.rmsnorm_eps
 
@@ -49,10 +49,6 @@ class GekkoMoEBlock(nn.Module):
             cema_backend=cfg.cema_backend,
             cema_residual=cfg.cema_residual,
             sca_backend=cfg.sca_backend,
-            apply_causal_conv=cfg.apply_conv_in_sca,
-            causal_conv_width=cfg.causal_conv_width,
-            causal_conv_backend=cfg.causal_conv_backend,
-            causal_conv_weight_normalization=cfg.causal_conv_weight_normalization,
             dropout=cfg.dropout,
             attention_dropout=cfg.attention_dropout,
             hidden_dropout=cfg.hidden_dropout,
@@ -66,6 +62,7 @@ class GekkoMoEBlock(nn.Module):
             apply_bias_term=cfg.apply_bias_term,
             memory_efficient_norm=cfg.memory_efficient_norm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -94,6 +91,7 @@ class GekkoMoEBlock(nn.Module):
             memory_efficient_norm=cfg.memory_efficient_norm,
             apply_rmsnorm=cfg.apply_rmsnorm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -101,7 +99,7 @@ class GekkoMoEBlock(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segment_idx: Optional[Tensor] = None,
@@ -111,19 +109,19 @@ class GekkoMoEBlock(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor],
-                              Tensor, Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
+
         if self.fused_block and self.training:
             raise NotImplementedError
 
-        y, cache = self.mega(
-            x, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
+        streams, cache = self.mega(
+            streams, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
         )
-        health.record_activation(self.layer_id, y, "post_attention")
+        health.record_activation(self.layer_id, streams, "post_attention")
         # MoE
-        out, aux_loss = self.moe(y, moe_router_load_balancing_type)
-        return out, aux_loss, cache
+        streams, aux_loss = self.moe(streams, moe_router_load_balancing_type)
+        return streams, aux_loss, cache
 
     def num_parameters(self):
         model_dim = self.mega.mdim
@@ -134,8 +132,6 @@ class GekkoMoEBlock(nn.Module):
         n_kv_heads = self.mega.num_kv_heads
         apply_bias_term = self.mega.apply_bias_term
         fgate = self.mega.awm_forget_gate
-        apply_causal_conv = self.mega.causal_conv
-        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         attn_act_func = self.mega.attn_act_func
         expert_inter_dim = self.moe.inter_dim
         n_shared_experts = self.moe.n_shared_experts
@@ -144,14 +140,14 @@ class GekkoMoEBlock(nn.Module):
 
         # MEGA
         mega_params = mega_num_params(
-            model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            fgate, conv_width, apply_bias_term, self.residual_func, self.residual_heads
+            model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, fgate,
+            apply_bias_term, self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         # MoE
         total_moe_params, activated_moe_params = moe_num_params(
             model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
-            self.apply_rmsnorm, self.residual_func, self.residual_heads
+            self.apply_rmsnorm, self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         activated_params = mega_params + activated_moe_params
@@ -166,15 +162,12 @@ class GekkoMoEBlock(nn.Module):
         v_head_dim = self.mega.v_head_dim
         n_heads = self.mega.num_heads
         n_kv_heads = self.mega.num_kv_heads
-        apply_causal_conv = self.mega.causal_conv
-        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         attn_act_func = self.mega.attn_act_func
 
         # TFLoPs
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + mega_non_matmul_flops_per_token(
-            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            conv_width, self.residual_func, self.residual_heads
+            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads
         )
 
         return tflops_per_token

@@ -15,11 +15,12 @@ from xllm.models.blocks.mega_ffn import (
 from xllm.models.blocks.mha_moe import moe_num_params
 
 
-class GekkoMoVABlock(nn.Module):
+class HareMoVABlock(nn.Module):
     def __init__(self, cfg: ModelConf, layer_id: int):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
@@ -28,7 +29,6 @@ class GekkoMoVABlock(nn.Module):
         self.recompute_awk = cfg.recompute_awk
         self.recompute_fc1_out = cfg.recompute_fc1_out
         self.recompute_fc3_out = cfg.recompute_fc3_out
-        self.apply_causal_conv = cfg.apply_conv_in_sca
         self.apply_rmsnorm = cfg.apply_rmsnorm
         self.rmsnorm_eps = cfg.rmsnorm_eps
 
@@ -53,10 +53,6 @@ class GekkoMoVABlock(nn.Module):
             cema_residual=cfg.cema_residual,
             value_backend=cfg.mova_backend,
             permutation_backend=cfg.moe_permutation_backend,
-            apply_causal_conv=cfg.apply_conv_in_sca,
-            causal_conv_width=cfg.causal_conv_width,
-            causal_conv_backend=cfg.causal_conv_backend,
-            causal_conv_weight_normalization=cfg.causal_conv_weight_normalization,
             dropout=cfg.dropout,
             attention_dropout=cfg.attention_dropout,
             hidden_dropout=cfg.hidden_dropout,
@@ -74,6 +70,7 @@ class GekkoMoVABlock(nn.Module):
             router_bias_update_rate=cfg.moe_router_bias_update_rate,
             router_scaling_factor=cfg.moe_router_scaling_factor,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -102,6 +99,7 @@ class GekkoMoVABlock(nn.Module):
             memory_efficient_norm=cfg.memory_efficient_norm,
             apply_rmsnorm=cfg.apply_rmsnorm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -109,7 +107,7 @@ class GekkoMoVABlock(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segment_idx: Optional[Tensor] = None,
@@ -118,24 +116,23 @@ class GekkoMoVABlock(nn.Module):
         attn_stability_control: int = 0,
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
-        Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-        Tuple[Tensor, Tensor, Tensor],
-        Tensor, Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
+                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             raise NotImplementedError
 
-        y, aux_loss_mova, cache = self.mega(
-            x, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control,
+        streams, aux_loss_mova, cache = self.mega(
+            streams, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control,
             deterministic, cache, moe_router_load_balancing_type
         )
-        health.record_activation(self.layer_id, y, "post_attention")
+        health.record_activation(self.layer_id, streams, "post_attention")
 
         # MoE
-        out, aux_loss_moe = self.moe(y, moe_router_load_balancing_type)
+        streams, aux_loss_moe = self.moe(streams, moe_router_load_balancing_type)
         aux_loss = None if aux_loss_mova is None else (aux_loss_mova + aux_loss_moe) * 0.5
 
-        return out, aux_loss, cache
+        return streams, aux_loss, cache
 
     def num_parameters(self):
         model_dim = self.mega.mdim
@@ -146,8 +143,6 @@ class GekkoMoVABlock(nn.Module):
         n_kv_heads = self.mega.num_kv_heads
         apply_bias_term = self.mega.apply_bias_term
         fgate = self.mega.awm_forget_gate
-        apply_causal_conv = self.mega.causal_conv
-        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         n_values = self.mega.n_values
         n_activated_values = self.mega.topk
         attn_act_func = self.mega.attn_act_func
@@ -159,14 +154,14 @@ class GekkoMoVABlock(nn.Module):
         # MEGA
         total_mega_params, activated_mega_params = mega_mova_num_params(
             model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            fgate, conv_width, n_values, n_activated_values, apply_bias_term,
-            self.residual_func, self.residual_heads
+            n_values, n_activated_values, fgate, apply_bias_term,
+            self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         # MoE
         total_moe_params, activated_moe_params = moe_num_params(
             model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
-            self.apply_rmsnorm, self.residual_func, self.residual_heads
+            self.apply_rmsnorm, self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         activated_params = activated_mega_params + activated_moe_params
@@ -181,27 +176,25 @@ class GekkoMoVABlock(nn.Module):
         v_head_dim = self.mega.v_head_dim
         n_heads = self.mega.num_heads
         n_kv_heads = self.mega.num_kv_heads
-        apply_causal_conv = self.mega.causal_conv
-        conv_width = self.mega.v_conv.kernel_size if apply_causal_conv else 0
         attn_act_func = self.mega.attn_act_func
 
         # TFLoPs
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + mega_non_matmul_flops_per_token(
-            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            conv_width, self.residual_func, self.residual_heads
+            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads
         )
 
         return tflops_per_token
 
 
 def mega_mova_num_params(
-    model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-    fgate, conv_width, n_values, n_activated_values, apply_bias_term, residual_func, residual_heads
+    model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, n_values,
+    n_activated_values, fgate, apply_bias_term, residual_func, residual_stream_width, residual_heads
 ):
     # MEGA: wq, wk, wr (the value projection is routed and counted below)
     mega_params = model_dim * (n_heads * (head_dim + v_head_dim) + n_kv_heads * head_dim)
-    cema_params = model_dim * cema_ndim * 4 + model_dim
+    cdim = n_kv_heads * (head_dim + v_head_dim)
+    cema_params = cdim * cema_ndim * 4 + cdim
     # AWM forget gate
     if fgate:
         mega_params += (model_dim + 2) * n_kv_heads * head_dim
@@ -216,13 +209,11 @@ def mega_mova_num_params(
     activated_value_params = model_dim * n_kv_heads * v_head_dim * n_activated_values
     router_params = model_dim * n_values
     # residual
-    mega_params += num_params_in_residual(residual_func, model_dim, residual_heads, n_heads * v_head_dim)
-    # conv params
-    conv_params = conv_width * n_kv_heads * v_head_dim
+    mega_params += num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
     # norm params
     norm_params = model_dim * 2 + head_dim * (n_heads + n_kv_heads)
 
-    activated_params = mega_params + cema_params + conv_params + norm_params + activated_value_params + router_params
-    total_params = mega_params + cema_params + conv_params + norm_params + routed_value_params + router_params
+    activated_params = mega_params + cema_params + norm_params + activated_value_params + router_params
+    total_params = mega_params + cema_params + norm_params + routed_value_params + router_params
 
     return total_params, activated_params

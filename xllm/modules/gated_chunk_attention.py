@@ -3,7 +3,6 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
-from einops import rearrange
 
 from xllm.distributed import (
     get_model_parallel_world_size,
@@ -43,7 +42,7 @@ from xllm.optim.roles import register_role
 
 class GatedChunkAttention(nn.Module):
     """
-        Gated Chunk Attention: gated sliding chunk attention with AWM
+    Gated Chunk Attention: gated sliding chunk attention with AWM
     """
 
     def __init__(
@@ -77,6 +76,7 @@ class GatedChunkAttention(nn.Module):
         apply_bias_term: bool = False,
         memory_efficient_norm: bool = False,
         residual_func: str = 'base',
+        residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
@@ -96,6 +96,7 @@ class GatedChunkAttention(nn.Module):
         assert self.num_heads % self.num_kv_heads == 0
         assert 0 <= self.rope_head_dim <= self.head_dim
 
+        qdim = self.head_dim * self.num_heads
         kdim = self.head_dim * self.num_kv_heads
         vdim = self.v_head_dim * self.num_kv_heads
         hdim = self.v_head_dim * self.num_heads
@@ -127,17 +128,17 @@ class GatedChunkAttention(nn.Module):
 
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
 
-        # query project
+        # query
         self.wq = ColumnParallelLinear(
             mdim,
-            self.num_heads * self.head_dim,
+            qdim,
             bias=False,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
             init_method=init_fn
         )
-        # key & value projections
+        # key & value
         self.wk = ColumnParallelLinear(
             mdim,
             kdim,
@@ -147,19 +148,18 @@ class GatedChunkAttention(nn.Module):
             gather_output=False,
             init_method=init_fn
         )
-        self.wv = ColumnParallelLinear(
+        self.wv = RowParallelLinear(
             mdim,
             vdim,
-            bias=True,
-            input_is_parallel=False,
-            disable_input_reduce=True,
-            gather_output=False,
+            bias=False,
+            input_is_parallel=True,
+            parallel_output=True,
             init_method=init_fn
         )
 
         # qkv shortconvs
         self.q_conv = CausalConv1d(
-            self.num_heads * self.head_dim,
+            qdim,
             causal_conv_width,
             bias=False,
             apply_weight_normalization=causal_conv_weight_normalization,
@@ -266,9 +266,8 @@ class GatedChunkAttention(nn.Module):
             init_method=get_init_fn(init_mode, dim=hdim, std=init_std)
         )
 
-        self.residual = build_residual(
-            residual_func, 2 * layer_id + 1, mdim, num_heads=residual_heads,
-            num_features=hdim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
+        self.res_read, self.res_write = build_residual(
+            residual_func, mdim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
         )
 
         # Muon (xllm/optim/muon.py): one Newton-Schulz block per head (each of a kv head's two softdelta
@@ -276,7 +275,7 @@ class GatedChunkAttention(nn.Module):
         # forget gate, stored [in, out], one per kv head's head_dim output columns); wo is whole
         register_muon(self.wq, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
         register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
-        register_muon(self.wv, layout="(h d) m", fan_out="d", fan_in="m", d=self.v_head_dim, tp_dim=0)
+        register_muon(self.wv, layout="(h d) m", fan_out="d", fan_in="m", d=self.v_head_dim, tp_dim=1)
         register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=self.v_head_dim, tp_dim=0)
         if self.forget_gate is not None:
             register_muon(self.forget_gate, layout="m (h d)", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
@@ -379,7 +378,7 @@ class GatedChunkAttention(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segment_idx: Optional[Tensor] = None,
@@ -391,8 +390,9 @@ class GatedChunkAttention(nn.Module):
                               Tuple[Tensor, Tensor, Tensor],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Optional[Any]]:
+        # read from residual streams
+        x = self.res_read(streams)
         bsz, seq_len, _ = x.size()
-        residual = x
 
         if cache is not None:
             cache_sca, cache_awk, cache_norm, cache_conv = cache
@@ -429,6 +429,12 @@ class GatedChunkAttention(nn.Module):
         # B x L x D/TP
         x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
 
+        # B x L x V/TP
+        output_final_state = cache is not None or should_send_to_next()
+        xv, conv_state_v = self.v_conv(
+            self.wv(x), conv_state_v, bos_mask_curr, output_final_state, deterministic
+        )
+
         # awm gate
         prev_length = prev_akk.shape[2] if prev_akk is not None else 0
         ag = self.forget_gate(x, prev_length) if self.awm_forget_gate else None
@@ -436,7 +442,6 @@ class GatedChunkAttention(nn.Module):
         # B x L x D
         mx = gather_copy_model_parallel_region(x)
 
-        output_final_state = cache_conv is not None or should_send_to_next()
         # B x L x Q/TP
         xq, conv_state_q = self.q_conv(
             self.wq(mx), conv_state_q, bos_mask_curr, output_final_state, deterministic
@@ -444,10 +449,6 @@ class GatedChunkAttention(nn.Module):
         # B x L x K/TP
         xk, conv_state_k = self.k_conv(
             self.wk(mx), conv_state_k, bos_mask_curr, output_final_state, deterministic
-        )
-        # B x L x V/TP
-        v, conv_state_v = self.v_conv(
-            self.wv(mx), conv_state_v, bos_mask_curr, output_final_state, deterministic
         )
 
         # qk-norm
@@ -462,35 +463,32 @@ class GatedChunkAttention(nn.Module):
         else:
             raise ValueError(f"Unknown attention gate function {self.attn_gate_fn}")
 
-        health_collector = health.active_collector()
-        if health_collector is not None:
-            sca_key_l2 = None
-            if health_collector.enable_gekko_stats:
-                sca_key_l2 = torch.linalg.vector_norm(
-                    sk.detach().unflatten(-1, (self.local_kv_heads, self.head_dim)),
-                    dim=-1, dtype=torch.float32,
-                )
-            health_collector.record_gekko_query_key_stats(
-                self.layer_id, xq.unflatten(-1, (self.local_heads, self.head_dim)),
-                xk.unflatten(-1, (self.local_kv_heads, self.head_dim)),
-                sq.unflatten(-1, (self.local_heads, self.head_dim)),
-                sca_key_l2=sca_key_l2,
+        sca_key_l2 = None
+        if health.gekko_stats_enabled():
+            sca_key_l2 = torch.linalg.vector_norm(
+                sk.detach().unflatten(-1, (self.local_kv_heads, self.head_dim)),
+                dim=-1, dtype=torch.float32,
             )
+        health.record_gekko_query_key_stats(
+            self.layer_id, xq.unflatten(-1, (self.local_heads, self.head_dim)),
+            xk.unflatten(-1, (self.local_kv_heads, self.head_dim)),
+            sq.unflatten(-1, (self.local_heads, self.head_dim)),
+            sca_key_l2=sca_key_l2,
+        )
 
         prev_sv = prev_v
         prev_av = prev_v.transpose(1, 2) if prev_v is not None else None
         # SCA
         sca, prev_sk, prev_v = self.sliding_chunk_attention(
-            sq, sk, v, freqs_cis, prev_sk, prev_sv,
+            sq, sk, xv, freqs_cis, prev_sk, prev_sv,
             bos_mask, segment_idx, stability_control, deterministic
         )
         # AWM
         awk, memory, log_norm_term, prev_aqk, prev_akk, _, prev_ag = self.adaptive_working_memory(
-            xq, xk, v, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
+            xq, xk, xv, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
         )
 
-        if health_collector is not None:
-            health_collector.record_gekko_branches(self.layer_id, sca, awk, r)
+        health.record_gekko_branches(self.layer_id, sca=sca, awk=awk, output_gate=r)
 
         # B x L x E/TP
         attn = self.attn_norm(sca + awk) * r
@@ -527,13 +525,14 @@ class GatedChunkAttention(nn.Module):
         # B x L x D/TP
         h = self.wo(attn)
         h = memory_efficient_dropout(h, self.dropout, self.training)
-        # residual
-        out = self.residual(h, residual, c=attn)
+
+        # write to residual streams
+        streams = self.res_write(h, streams)
 
         if cache is not None:
             cache = (cache_sca, cache_awk, cache_norm, cache_conv)
 
-        return out, cache
+        return streams, cache
 
     def extra_repr(self) -> str:
         return 'dim={}, heads={} ({}), head_dim={} ({}), v_head_dim={}, chunk={}, backends=({}, {}, {}), gate={}, init={} ({})'.format(

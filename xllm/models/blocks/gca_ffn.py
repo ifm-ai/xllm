@@ -10,14 +10,15 @@ from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
 from xllm.metrics import health
 from xllm.models.fused_blocks import GCABlockFunction
-from xllm.models.blocks.mha_moe import moe_num_params
+from xllm.models.blocks.mha_ffn import ffn_num_params
 
 
-class GCABlock(nn.Module):
+class GekkoBlock(nn.Module):
     def __init__(self, cfg: ModelConf, layer_id: int):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
@@ -59,6 +60,7 @@ class GCABlock(nn.Module):
             apply_bias_term=cfg.apply_bias_term,
             memory_efficient_norm=cfg.memory_efficient_norm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -79,6 +81,7 @@ class GCABlock(nn.Module):
             apply_rmsnorm=cfg.apply_rmsnorm,
             memory_efficient_norm=cfg.memory_efficient_norm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -86,7 +89,7 @@ class GCABlock(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segment_idx: Optional[Tensor] = None,
@@ -99,11 +102,12 @@ class GCABlock(nn.Module):
                               Tuple[Tensor, Tensor, Tensor],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
+
         if self.fused_block and self.training:
             fn = GCABlockFunction
             return fn.apply(
                 self.layer_id,
-                x,
+                streams,
                 freqs_cis,
                 bos_mask,
                 segment_idx,
@@ -167,12 +171,12 @@ class GCABlock(nn.Module):
                 self.recompute_fc3_out,
             )
 
-        y, cache = self.gca(
-            x, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
+        streams, cache = self.gca(
+            streams, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
         )
-        health.record_activation(self.layer_id, y, "post_attention")
-        out = self.nffn(y)
-        return out, None, cache
+        health.record_activation(self.layer_id, streams, "post_attention")
+        streams = self.nffn(streams)
+        return streams, None, cache
 
     def num_parameters(self):
         model_dim = self.gca.mdim
@@ -183,30 +187,24 @@ class GCABlock(nn.Module):
         apply_bias_term = self.gca.apply_bias_term
         conv_width = self.gca.q_conv.kernel_size
         attn_act_func = self.gca.attn_act_func
+        fgate = self.gca.awm_forget_gate
         ffn_hidden_dim = self.nffn.hidden_dim
         swiglu = self.nffn.swiglu
-        # GDA
-        gca_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
-        # AWM forget gate
-        if self.gca.forget_gate:
-            gca_params += (model_dim + 2) * n_kv_heads * head_dim
-        # out proj
-        gca_params += model_dim * n_heads * v_head_dim
-        # bias term
-        gca_params += (n_kv_heads + n_heads) * v_head_dim if apply_bias_term else n_kv_heads * v_head_dim
-        # residual
-        gca_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, n_heads * v_head_dim)
-        # conv params
-        conv_params = conv_width * (n_heads * head_dim + n_kv_heads * (head_dim + v_head_dim))
-        # norm params
-        norm_params = model_dim * (3 if self.apply_rmsnorm else 4) + head_dim * (n_heads + n_kv_heads)
-        # FFN
-        ffn_params = model_dim * ffn_hidden_dim * (3 if swiglu else 2)
-        ffn_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, ffn_hidden_dim)
 
-        activated_params = gca_params + conv_params + norm_params + ffn_params
-        total_params = activated_params
-        return total_params, activated_params
+        # GCA
+        gca_params = gca_num_params(
+            model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width, fgate,
+            apply_bias_term, self.residual_func, self.residual_stream_width, self.residual_heads
+        )
+
+        # FFN
+        ffn_params = ffn_num_params(
+            model_dim, ffn_hidden_dim, swiglu, self.apply_rmsnorm,
+            self.residual_func, self.residual_stream_width, self.residual_heads
+        )
+
+        activated_params = gca_params + ffn_params
+        return activated_params, activated_params
 
     def tflops_per_token(self, seq_len: int):
         chunk_size = self.gca.chunk_size
@@ -218,28 +216,59 @@ class GCABlock(nn.Module):
         conv_width = self.gca.q_conv.kernel_size
         attn_act_func = self.gca.attn_act_func
 
-        qdim = n_heads * head_dim
-        kdim = n_kv_heads * head_dim
-        vdim = n_kv_heads * v_head_dim
-        hdim = n_heads * v_head_dim
         # TFLoPs
         _, tflops_per_token = self.num_parameters()
-        # norm flops
-        norm_flops = model_dim * 8 + hdim * 2 + qdim + kdim
-        # conv flops
-        conv_flops = conv_width * (qdim + kdim + vdim) * 2
-        tflops_per_token += norm_flops + conv_flops
-        # SCA flops
-        if attn_act_func == 'softmax':
-            tflops_per_token += (qdim + hdim) * chunk_size * 1.5
-        elif attn_act_func == 'softdelta':
-            tflops_per_token += (qdim + hdim + kdim) * chunk_size * 1.5
-        else:
-            raise ValueError(f"Unknown attention activation function: {attn_act_func}")
-        # AWM flops
-        tflops_per_token += (kdim * 2 + qdim) * v_head_dim
-        # residual
-        # TODO
-        res_flops = 0.0
+        tflops_per_token = tflops_per_token + gca_non_matmul_flops_per_token(
+            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width
+        )
 
         return tflops_per_token
+
+
+def gca_num_params(
+    model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width,
+    fgate, apply_bias_term, residual_func, residual_stream_width, residual_heads
+):
+    # GCA
+    gca_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
+    # AWM forget gate
+    if fgate:
+        gca_params += (model_dim + 2) * n_kv_heads * head_dim
+    # out proj
+    gca_params += model_dim * n_heads * v_head_dim
+    # bias term
+    if apply_bias_term:
+        gca_params += n_heads * v_head_dim
+    # residual
+    gca_params += num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
+    # conv params
+    conv_params = conv_width * (n_heads * head_dim + n_kv_heads * (head_dim + v_head_dim))
+    # norm params
+    norm_params = model_dim * 2 + head_dim * (n_heads + n_kv_heads)
+
+    return gca_params + conv_params + norm_params
+
+
+def gca_non_matmul_flops_per_token(
+    chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, conv_width
+):
+    qdim = n_heads * head_dim
+    kdim = n_kv_heads * head_dim
+    vdim = n_kv_heads * v_head_dim
+    hdim = n_heads * v_head_dim
+    # norm flops
+    norm_flops = model_dim * 8 + hdim * 2 + qdim + kdim
+    # conv flops
+    conv_flops = conv_width * (qdim + kdim + vdim) * 2
+    # SCA flops
+    if attn_act_func == 'softmax':
+        tflops_per_token = (qdim + hdim) * chunk_size * 1.5
+    elif attn_act_func == 'softdelta':
+        tflops_per_token = (qdim + hdim + kdim) * chunk_size * 1.5
+    else:
+        raise ValueError(f"Unknown attention activation function: {attn_act_func}")
+    # AWM flops
+    awm_flops = (kdim * 2 + qdim) * v_head_dim
+
+    tflops_per_token += norm_flops + conv_flops + awm_flops
+    return tflops_per_token
