@@ -76,6 +76,7 @@ class GatedChunkAttention(nn.Module):
         apply_bias_term: bool = False,
         memory_efficient_norm: bool = False,
         residual_func: str = 'base',
+        residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
@@ -265,9 +266,8 @@ class GatedChunkAttention(nn.Module):
             init_method=get_init_fn(init_mode, dim=hdim, std=init_std)
         )
 
-        self.residual = build_residual(
-            residual_func, 2 * layer_id + 1, mdim, num_heads=residual_heads,
-            num_features=hdim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
+        self.res_read, self.res_write = build_residual(
+            residual_func, mdim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
         )
 
         # Muon (xllm/optim/muon.py): one Newton-Schulz block per head (each of a kv head's two softdelta
@@ -378,7 +378,7 @@ class GatedChunkAttention(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segment_idx: Optional[Tensor] = None,
@@ -390,8 +390,9 @@ class GatedChunkAttention(nn.Module):
                               Tuple[Tensor, Tensor, Tensor],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Optional[Any]]:
+        # read from residual streams
+        x = self.res_read(streams)
         bsz, seq_len, _ = x.size()
-        residual = x
 
         if cache is not None:
             cache_sca, cache_awk, cache_norm, cache_conv = cache
@@ -527,13 +528,14 @@ class GatedChunkAttention(nn.Module):
         # B x L x D/TP
         h = self.wo(attn)
         h = memory_efficient_dropout(h, self.dropout, self.training)
-        # residual
-        out = self.residual(h, residual, c=attn)
+
+        # write to residual streams
+        streams = self.res_write(h, streams)
 
         if cache is not None:
             cache = (cache_sca, cache_awk, cache_norm, cache_conv)
 
-        return out, cache
+        return streams, cache
 
     def extra_repr(self) -> str:
         return 'dim={}, heads={} ({}), head_dim={} ({}), v_head_dim={}, chunk={}, backends=({}, {}, {}), gate={}, init={} ({})'.format(

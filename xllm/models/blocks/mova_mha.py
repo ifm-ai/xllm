@@ -21,6 +21,7 @@ class TransformerMoVABlock(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
@@ -74,6 +75,7 @@ class TransformerMoVABlock(nn.Module):
             router_bias_update_rate=cfg.moe_router_bias_update_rate,
             router_scaling_factor=cfg.moe_router_scaling_factor,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -102,6 +104,7 @@ class TransformerMoVABlock(nn.Module):
             memory_efficient_norm=cfg.memory_efficient_norm,
             apply_rmsnorm=cfg.apply_rmsnorm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -109,7 +112,7 @@ class TransformerMoVABlock(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segments: Optional[Any] = None,
@@ -123,7 +126,7 @@ class TransformerMoVABlock(nn.Module):
             fn = TransformerMoVABlockFunction
             return fn.apply(
                 self.layer_id,
-                x,
+                streams,
                 None if self.apply_nope else freqs_cis,
                 bos_mask,
                 segments,
@@ -190,14 +193,14 @@ class TransformerMoVABlock(nn.Module):
                 self.recompute_router,
             )
 
-        y, aux_loss_mova, cache = self.mova(
-            x, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache, moe_router_load_balancing_type
+        streams, aux_loss_mova, cache = self.mova(
+            streams, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache, moe_router_load_balancing_type
         )
         # MoE
-        out, aux_loss_moe = self.moe(y, moe_router_load_balancing_type)
+        streams, aux_loss_moe = self.moe(streams, moe_router_load_balancing_type)
         aux_loss = None if aux_loss_mova is None else (aux_loss_mova + aux_loss_moe) * 0.5
 
-        return out, aux_loss, cache
+        return streams, aux_loss, cache
 
     def num_parameters(self):
         model_dim = self.mova.mdim
@@ -218,14 +221,14 @@ class TransformerMoVABlock(nn.Module):
         # MoVA
         total_mova_params, activated_mova_params = mova_num_params(
             model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width,
-            n_values, n_activated_values, apply_attn_gate, qknorm,
-            self.apply_rmsnorm, self.residual_func, self.residual_heads
+            n_values, n_activated_values, apply_attn_gate, qknorm, self.apply_rmsnorm,
+            self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         # MoE
         total_moe_params, activated_moe_params = moe_num_params(
             model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
-            self.apply_rmsnorm, self.residual_func, self.residual_heads
+            self.apply_rmsnorm, self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         activated_params = activated_mova_params + activated_moe_params
@@ -244,8 +247,7 @@ class TransformerMoVABlock(nn.Module):
 
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + mha_non_matmul_flops_per_token(
-            seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads,
-            conv_width, qknorm, self.residual_func, self.residual_heads
+            seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, qknorm
         )
         return tflops_per_token
 
@@ -253,7 +255,7 @@ class TransformerMoVABlock(nn.Module):
 def mova_num_params(
     model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width,
     n_values, n_activated_values, apply_attn_gate, qknorm,
-    apply_rmsnorm, residual_func, residual_heads
+    apply_rmsnorm, residual_func, residual_stream_width, residual_heads
 ):
     # Norm
     norm_params = model_dim * (1 if apply_rmsnorm else 2)
@@ -268,7 +270,7 @@ def mova_num_params(
     if apply_attn_gate:
         mova_qko_params += model_dim * n_heads * head_dim
 
-    mova_qko_params += num_params_in_residual(residual_func, model_dim, residual_heads, n_heads * head_dim)
+    mova_qko_params += num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
     # Value
     routed_value_params = model_dim * n_kv_heads * head_dim * n_values
     activated_value_params = model_dim * n_kv_heads * head_dim * n_activated_values

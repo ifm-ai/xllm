@@ -16,6 +16,7 @@ class HareBlock(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
@@ -57,6 +58,7 @@ class HareBlock(nn.Module):
             apply_bias_term=cfg.apply_bias_term,
             memory_efficient_norm=cfg.memory_efficient_norm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -77,6 +79,7 @@ class HareBlock(nn.Module):
             apply_rmsnorm=cfg.apply_rmsnorm,
             memory_efficient_norm=cfg.memory_efficient_norm,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
@@ -84,7 +87,7 @@ class HareBlock(nn.Module):
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segment_idx: Optional[Tensor] = None,
@@ -99,11 +102,11 @@ class HareBlock(nn.Module):
         if self.fused_block and self.training:
             raise NotImplementedError
 
-        y, cache = self.mega(
-            x, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
+        streams, cache = self.mega(
+            streams, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
         )
-        out = self.nffn(y)
-        return out, None, cache
+        streams = self.nffn(streams)
+        return streams, None, cache
 
     def num_parameters(self):
         model_dim = self.mega.mdim
@@ -119,12 +122,14 @@ class HareBlock(nn.Module):
         swiglu = self.nffn.swiglu
         # MEGA
         mega_params = mega_num_params(
-            model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-            fgate, apply_bias_term, self.residual_func, self.residual_heads
+            model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, fgate,
+            apply_bias_term, self.residual_func, self.residual_stream_width, self.residual_heads
         )
+
         # FFN
         ffn_params = ffn_num_params(
-            model_dim, ffn_hidden_dim, swiglu, self.apply_rmsnorm, self.residual_func, self.residual_heads
+            model_dim, ffn_hidden_dim, swiglu, self.apply_rmsnorm,
+            self.residual_func, self.residual_stream_width, self.residual_heads
         )
 
         activated_params = mega_params + ffn_params
@@ -142,8 +147,7 @@ class HareBlock(nn.Module):
         # TFLoPs
         _, tflops_per_token = self.num_parameters()
         tflops_per_token = tflops_per_token + mega_non_matmul_flops_per_token(
-            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim,
-            n_heads, n_kv_heads, self.residual_func, self.residual_heads
+            chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads
         )
 
         return tflops_per_token
@@ -151,7 +155,7 @@ class HareBlock(nn.Module):
 
 def mega_num_params(
     model_dim, cema_ndim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads,
-    fgate, apply_bias_term, residual_func, residual_heads
+    fgate, apply_bias_term, residual_func, residual_stream_width, residual_heads
 ):
     # MEGA
     mega_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
@@ -166,7 +170,7 @@ def mega_num_params(
     if apply_bias_term:
         mega_params += n_heads * v_head_dim
     # residual
-    mega_params += num_params_in_residual(residual_func, model_dim, residual_heads, n_heads * v_head_dim)
+    mega_params += num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
     # norm params
     norm_params = model_dim * 2 + head_dim * (n_heads + n_kv_heads)
 
@@ -174,7 +178,7 @@ def mega_num_params(
 
 
 def mega_non_matmul_flops_per_token(
-    chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads, residual_func, residual_heads
+    chunk_size, model_dim, attn_act_func, head_dim, v_head_dim, n_heads, n_kv_heads
 ):
     qdim = n_heads * head_dim
     kdim = n_kv_heads * head_dim
@@ -190,10 +194,7 @@ def mega_non_matmul_flops_per_token(
     else:
         raise ValueError(f"Unknown attention activation function: {attn_act_func}")
     # AWM flops
-    tflops_per_token += (kdim * 2 + qdim) * v_head_dim
-    # residual
-    # TODO
-    res_flops = 0.0
+    awm_flops = (kdim * 2 + qdim) * v_head_dim
 
-    tflops_per_token += norm_flops + res_flops
+    tflops_per_token += awm_flops + norm_flops
     return tflops_per_token
