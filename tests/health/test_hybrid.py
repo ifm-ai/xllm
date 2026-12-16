@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from tests.health.helpers import logged_metrics, stats
+from tests.health.helpers import MASK, TARGETS, TOKENS, logged_metrics, stats
 from tests.health.test_decoder_activations import BLOCK_CONF, BLOCKS
 from xllm.config import ModelConf
 from xllm.distributed import FullyShardedDataParallel
@@ -105,6 +105,18 @@ def test_gekko_and_hare_layers_log_the_tensors_their_mixer_computed(monkeypatch,
         assert metrics[f"gekko_stats/{layer}/sca_rms"] == pytest.approx(rms, rel=1e-5)
         assert metrics[f"gekko_stats/{layer}/awk_rms"] == pytest.approx(2 * rms, rel=1e-5)
         assert metrics[f"gekko_stats/{layer}/awk_energy_fraction"] == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("efficient", ["gekko", "hare"])
+def test_the_unfused_output_layer_logs_logit_stats_over_valid_tokens(efficient):
+    model = tiny_hybrid(efficient)
+    with torch.no_grad():
+        logits, _, _ = model.eval()(TOKENS, multi_segments=False)  # no targets: the model returns logits
+    valid = logits[TARGETS.ne(-100) & MASK]
+
+    metrics = logged_metrics(model, TOKENS, TARGETS, MASK, enable_logits_stats=True)
+
+    assert stats(metrics, "logits_stats") == pytest.approx([x.item() for x in (valid.mean(), valid.min(), valid.max())])
 
 
 @pytest.mark.parametrize("efficient", ["gekko", "hare"])
