@@ -14,6 +14,7 @@ from xllm.metrics.matrix_norms import (
     flat_slice_squared_l2,
     matrix_counts,
     matrix_slices,
+    mixer_of,
     squared_l2,
 )
 
@@ -25,55 +26,40 @@ logger = getLogger()
 _ACTIVE_COLLECTOR: Optional["HealthMetricCollector"] = None
 _LocalStats = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
 
-_MATRIX_PARAMETER_PATHS = (
-    ("attention.wq.weight", "attention/q_proj"),
-    ("attention.wk.weight", "attention/k_proj"),
-    ("attention.wv.weight", "attention/v_proj"),
-    ("attention.wo.weight", "attention/o_proj"),
-    ("nffn.fc1.weight", "mlp/gate_proj"),
-    ("nffn.fc3.weight", "mlp/up_proj"),
-    ("nffn.fc2.weight", "mlp/down_proj"),
+# What each mixer logs, by parameter name inside it. Every mixer logs its projections; the Gekko (gca)
+# and Hare (mega) mixers log every other parameter they hold as well.
+_PROJECTION_PATHS = (
+    ("wq.weight", "attention/q_proj"),
+    ("wk.weight", "attention/k_proj"),
+    ("wv.weight", "attention/v_proj"),
+    ("wo.weight", "attention/o_proj"),
 )
-
-# Gekko and Hare layers log every parameter they hold. ``{mixer}`` is the attribute the block keeps its
-# mixer under: ``gca`` in a GekkoBlock, ``mega`` in a HareBlock.
-_GEKKO_MATRIX_PARAMETER_PATHS = (
-    ("{mixer}.wq.weight", "attention/q_proj"),
-    ("{mixer}.wk.weight", "attention/k_proj"),
-    ("{mixer}.wv.weight", "attention/v_proj"),
-    ("{mixer}.wo.weight", "attention/o_proj"),
-    ("{mixer}.wr.weight", "attention/output_gate"),
-    ("{mixer}.query_norm.weight", "attention/query_norm"),
-    ("{mixer}.key_norm.weight", "attention/key_norm"),
-    ("{mixer}.timenorm.weight", "attention/time_norm/weight"),
-    ("{mixer}.timenorm.bias", "attention/time_norm/bias"),
-    ("nffn.fc1.weight", "mlp/gate_proj"),
-    ("nffn.fc3.weight", "mlp/up_proj"),
-    ("nffn.fc2.weight", "mlp/down_proj"),
+_GATED_PATHS = _PROJECTION_PATHS + (
+    ("wr.weight", "attention/output_gate"),
+    ("query_norm.weight", "attention/query_norm"),
+    ("key_norm.weight", "attention/key_norm"),
+    ("timenorm.weight", "attention/time_norm/weight"),
+    ("timenorm.bias", "attention/time_norm/bias"),
 )
-
-# What only one of the two mixers holds.
-_GEKKO_MIXER_MATRIX_PARAMETER_PATHS = {
-    "gca": (
-        ("gca.q_conv.weight", "attention/q_conv"),
-        ("gca.k_conv.weight", "attention/k_conv"),
-        ("gca.v_conv.weight", "attention/v_conv"),
+_MIXER_PATHS = {  # keyed by matrix_norms.MIXERS
+    "attention": _PROJECTION_PATHS,
+    "mova": _PROJECTION_PATHS,
+    "gca": _GATED_PATHS + (
+        ("q_conv.weight", "attention/q_conv"),
+        ("k_conv.weight", "attention/k_conv"),
+        ("v_conv.weight", "attention/v_conv"),
     ),
-    "mega": (
-        ("mega.cema.alpha", "attention/cema/alpha"),
-        ("mega.cema.delta", "attention/cema/delta"),
-        ("mega.cema.theta", "attention/cema/theta"),
-        ("mega.cema.gamma", "attention/cema/gamma"),
+    "mega": _GATED_PATHS + (
+        ("cema.alpha", "attention/cema/alpha"),
+        ("cema.delta", "attention/cema/delta"),
+        ("cema.theta", "attention/cema/theta"),
+        ("cema.gamma", "attention/cema/gamma"),
     ),
 }
-
-# Logged only when the layer has them (the gate bias, the AWM forget gate and an affine MLP norm).
-_GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS = (
-    ("{mixer}.wr.bias", "attention/output_gate/bias"),
-    ("{mixer}.forget_gate.weight", "attention/forget_gate"),
-    ("{mixer}.forget_gate.alphabet", "attention/forget_gate/alphabet"),
-    ("nffn.norm.weight", "mlp/norm/weight"),
-    ("nffn.norm.bias", "mlp/norm/bias"),
+_FFN_PATHS = (
+    ("nffn.fc1.weight", "mlp/gate_proj"),
+    ("nffn.fc3.weight", "mlp/up_proj"),
+    ("nffn.fc2.weight", "mlp/down_proj"),
 )
 
 # Residual-stream points each decoder layer records, in packing order, and the metric name each
@@ -134,25 +120,25 @@ class LogitsStats(NamedTuple):
     maximum: torch.Tensor
 
 
-def _gekko_mixer(layer: Any) -> Optional[str]:
-    """The attribute a Gekko or Hare layer keeps its mixer under; None for a Transformer layer."""
-    return next((mixer for mixer in _GEKKO_MIXER_MATRIX_PARAMETER_PATHS if hasattr(layer, mixer)), None)
-
-
 def _matrix_parameter_paths(layer: Any, fqns: list[str]) -> _MatrixParameterPaths:
-    """Resolve the norm parameter set of one decoder layer from its parameter names."""
-    mixer = _gekko_mixer(layer)
-    if mixer is None:
-        return _MATRIX_PARAMETER_PATHS
-
-    def named(paths: _MatrixParameterPaths) -> _MatrixParameterPaths:
-        return tuple((suffix.format(mixer=mixer), matrix_path) for suffix, matrix_path in paths)
-
-    return named(_GEKKO_MATRIX_PARAMETER_PATHS) + _GEKKO_MIXER_MATRIX_PARAMETER_PATHS[mixer] + tuple(
-        (suffix, matrix_path)
-        for suffix, matrix_path in named(_GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS)
-        if any(fqn.endswith(suffix) for fqn in fqns)
-    )
+    """Every one-matrix parameter a decoder layer logs, resolved from the mixer and channel it is built of."""
+    name, mixer = mixer_of(layer)
+    paths = [(f"{name}.{suffix}", matrix_path) for suffix, matrix_path in _MIXER_PATHS[name]]
+    if hasattr(mixer, "n_values"):  # MoVA packs its values into wv; matrix_slices splits them
+        paths.remove((f"{name}.wv.weight", "attention/v_proj"))
+        paths.append((f"{name}.router.weight", "mova/router"))
+    channel, channel_path = ("moe", "moe") if hasattr(layer, "moe") else ("nffn", "mlp")
+    paths.extend([("moe.router.weight", "moe/router")] if channel == "moe" else _FFN_PATHS)  # experts: matrix_slices
+    # Logged only when the layer has them: a Transformer's output gate; a Gekko or Hare layer's gate bias,
+    # forget gate and affine channel norm.
+    optional = [
+        (f"{name}.wr.bias", "attention/output_gate/bias"),
+        (f"{name}.forget_gate.weight", "attention/forget_gate"),
+        (f"{name}.forget_gate.alphabet", "attention/forget_gate/alphabet"),
+        (f"{channel}.norm.weight", f"{channel_path}/norm/weight"),
+        (f"{channel}.norm.bias", f"{channel_path}/norm/bias"),
+    ] if name in ("gca", "mega") else [(f"{name}.wr.weight", "attention/output_gate")]
+    return (*paths, *(path for path in optional if any(fqn.endswith(path[0]) for fqn in fqns)))
 
 
 def _matrix_metric_path(
@@ -201,24 +187,6 @@ def _dtensor_squared_l2_contributions(
             )
     values = dtensor_squared_l2(x, selections, partitions)
     return values if replica_count == 1 else values / replica_count
-
-
-def _layer_matrix_selections(
-    layer: Any, layer_idx: int, fqn: str, shape: Any, paths: _MatrixParameterPaths,
-) -> list[MatrixSlice]:
-    """Logical matrices stored in one parameter: one for a dense matrix, one per expert/value for packed ones."""
-    dense_path = _matrix_metric_path(layer_idx, fqn, paths)
-    if _gekko_mixer(layer) is not None:
-        # Gekko and Hare layers are dense (enforced in config); their paths already include the output gate.
-        return [] if dense_path is None else [MatrixSlice(dense_path)]
-    return matrix_slices(layer, layer_idx, fqn, shape, dense_path)
-
-
-def _layer_matrix_counts(layer: Any, paths: _MatrixParameterPaths) -> Tuple[int, int]:
-    """(parameters that hold logged matrices, logical matrices logged) for one decoder layer."""
-    if _gekko_mixer(layer) is not None:
-        return len(paths), len(paths)
-    return matrix_counts(layer, len(_MATRIX_PARAMETER_PATHS))
 
 
 def record_activation(layer_idx: int, x: torch.Tensor, point: str = "post_ffn") -> None:
@@ -530,7 +498,7 @@ class HealthMetricCollector:
         for layer_idx, layer in enumerate(layers):
             named_parameters = list(layer.named_parameters())
             paths = _matrix_parameter_paths(layer, [fqn for fqn, _ in named_parameters])
-            num_parameters, num_logical_matrices = _layer_matrix_counts(layer, paths)
+            num_parameters, num_logical_matrices = matrix_counts(layer, len(paths))
             num_matrices += num_logical_matrices
             num_layer_matrices = 0
             for fqn, weight in named_parameters:
@@ -577,7 +545,7 @@ class HealthMetricCollector:
     ) -> _MatrixNormLayout:
         key = (layer_idx, fqn)
         if key not in self.matrix_norm_layouts:
-            selections = _layer_matrix_selections(layer, layer_idx, fqn, shape, paths)
+            selections = matrix_slices(layer, layer_idx, fqn, shape, _matrix_metric_path(layer_idx, fqn, paths))
             parts = selections[0].path.split("/") if selections else []
             # Dashboards get statistics over the routed experts or MoVA values, not one curve each.
             routed = len(selections) > 1 and parts[-3] in ("experts", "values")
@@ -764,7 +732,7 @@ class HealthMetricCollector:
                     f"FSDP1 parameter shard metadata is unavailable for layer {layer_idx}"
                 )
             paths = _matrix_parameter_paths(module, list(fqns))
-            num_parameters, num_logical_matrices = _layer_matrix_counts(module, paths)
+            num_parameters, num_logical_matrices = matrix_counts(module, len(paths))
             num_matrices += num_logical_matrices
             shapes = getattr(flat_param, "_shapes", None)
             if shapes is None or len(shapes) != len(fqns):

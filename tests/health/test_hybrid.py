@@ -6,8 +6,11 @@ import torch
 import torch.distributed as dist
 
 from tests.health.helpers import logged_metrics, stats
+from tests.health.test_decoder_activations import BLOCK_CONF, BLOCKS
 from xllm.config import ModelConf
-from xllm.metrics.health import gekko_stats_layer_ids
+from xllm.distributed import FullyShardedDataParallel
+from xllm.metrics.health import HealthMetricCollector, gekko_stats_layer_ids
+from xllm.models import blocks
 from xllm.models.hybrid import HybridModel
 from xllm.modules.adaptive_working_memory import AdaptiveWorkingMemory
 from xllm.modules.causal_conv import CausalConv1d
@@ -125,3 +128,110 @@ def test_gekko_stats_layers_are_the_ones_with_a_working_memory(efficient, routed
 def test_a_model_without_gekko_or_hare_layers_fails_when_the_layers_are_resolved():
     with pytest.raises(ValueError, match="no Gekko or Hare layer"):
         gekko_stats_layer_ids(tiny_hybrid("gekko", full_attn_layer_list="0,1,2"))
+
+
+# Weight norms: every parameter of every block
+
+# Metric path -> parameter name inside the mixer or channel; optional parameters are logged when present.
+PROJECTIONS = {f"attention/{letter}_proj": f"w{letter}.weight" for letter in "qkvo"}
+GATED = {
+    **PROJECTIONS, "attention/output_gate": "wr.weight", "attention/output_gate/bias": "wr.bias",
+    "attention/query_norm": "query_norm.weight", "attention/key_norm": "key_norm.weight",
+    "attention/time_norm/weight": "timenorm.weight", "attention/time_norm/bias": "timenorm.bias",
+    "attention/forget_gate": "forget_gate.weight", "attention/forget_gate/alphabet": "forget_gate.alphabet",
+}
+MIXERS = {
+    "attention": {**PROJECTIONS, "attention/output_gate": "wr.weight"},
+    "mova": {**PROJECTIONS, "attention/output_gate": "wr.weight"},
+    "gca": {**GATED, **{f"attention/{letter}_conv": f"{letter}_conv.weight" for letter in "qkv"}},
+    "mega": {**GATED, **{f"attention/cema/{name}": f"cema.{name}" for name in ("alpha", "delta", "theta", "gamma")}},
+}
+CHANNELS = {
+    "nffn": {"mlp/gate_proj": "fc1.weight", "mlp/up_proj": "fc3.weight", "mlp/down_proj": "fc2.weight"},
+    "moe": {"moe/router": "router.weight"},
+}
+CHANNEL_NORMS = {"nffn": "mlp/norm", "moe": "moe/norm"}
+EXPERTS = {"gate_proj": "weight1", "down_proj": "weight2", "up_proj": "weight3"}
+OPTIONS = {
+    "default": {},
+    "gates": dict(apply_bias_term=True, apply_awm_gate=True, apply_attn_gate=True),
+    "affine_norms": dict(apply_bias_term=True, apply_rmsnorm=False),
+}
+
+
+def block_of(name, **overrides):
+    torch.manual_seed(0)
+    return getattr(blocks, name)(ModelConf(**{**BLOCKS[name][0], **BLOCK_CONF, **overrides}), layer_id=0)
+
+
+def _shard_block(block, backend, monkeypatch):
+    """Shard one decoder layer. FSDP1 builds its handles on the first forward, so run an identity one."""
+    if backend == "fsdp1":
+        wrapped = FullyShardedDataParallel(block, device_id=torch.device("cpu"))
+        monkeypatch.setattr(type(block), "forward", lambda self, x, *args, **kwargs: (x, None, None))
+        wrapped(torch.zeros(1, 4, 8))
+        return wrapped
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+    fully_shard(block, mesh=init_device_mesh("cpu", (1,)))
+    return SimpleNamespace(layers=[block])  # the FSDP2 path reads decoder layers off the model
+
+
+def _weight_norms(model):
+    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1, enable_weight_norms=True)
+    collector.begin_step(1)
+    collector.record_activation(0, torch.ones(1))
+    collector.end_forward()
+    collector.record_matrix_norms(model)
+    logged = {}
+    collector.flush(SimpleNamespace(log=lambda metrics, step, **_: logged.update(metrics)), 1)
+    return {name: value for name, value in logged.items() if name.startswith("weight_norms/")}
+
+
+def expected_weight_norms(block, mixer, channel):
+    """(metric -> l2 with packed values and experts sliced by hand, the parameters left unlogged)."""
+    parameters = dict(block.named_parameters())
+    named = {path: f"{mixer}.{name}" for path, name in MIXERS[mixer].items()}
+    named.update({path: f"{channel}.{name}" for path, name in CHANNELS[channel].items()})
+    if mixer in ("gca", "mega"):
+        named.update({f"{CHANNEL_NORMS[channel]}/{name}": f"{channel}.norm.{name}" for name in ("weight", "bias")})
+    tensors = {path: parameters.pop(fqn) for path, fqn in named.items() if fqn in parameters}
+    attention = getattr(block, mixer)
+    if hasattr(attention, "n_values"):
+        tensors["mova/router"] = parameters.pop(f"{mixer}.router.weight")
+        values = tensors.pop("attention/v_proj").chunk(attention.n_values)
+        tensors.update({f"mova/values/value_{i:03d}/v_proj": value for i, value in enumerate(values)})
+    if channel == "moe":
+        for projection, name in EXPERTS.items():
+            for i, expert in enumerate(parameters.pop(f"moe.experts.{name}").chunk(block.moe.n_experts)):
+                tensors[f"moe/experts/expert_{i:03d}/{projection}"] = expert
+    return {f"weight_norms/layer_000/{path}/l2": tensor.norm().item() for path, tensor in tensors.items()}, parameters
+
+
+@pytest.mark.usefixtures("single_process_group")
+@pytest.mark.parametrize("backend", ["fsdp1", "fsdp2"])
+@pytest.mark.parametrize("options", OPTIONS)
+@pytest.mark.parametrize("name", sorted(BLOCKS))
+def test_weight_norms_cover_every_parameter_of_every_block(monkeypatch, name, options, backend):
+    _, mixer, _, channel, _ = BLOCKS[name]
+    block = block_of(name, **OPTIONS[options])
+    with torch.no_grad():
+        for parameter in block.parameters():  # norms and biases start at zero
+            parameter.normal_()
+    expected, unlogged = expected_weight_norms(block, mixer, channel)
+
+    logged = _weight_norms(_shard_block(block, backend, monkeypatch))
+
+    # A Transformer layer leaves its two norms to the norm_gains family; Gekko and Hare layers log everything.
+    norms = set() if mixer in ("gca", "mega") else {f"{mixer}.norm", f"{channel}.norm"}
+    assert {fqn.rsplit(".", 1)[0] for fqn in unlogged} == norms
+    assert logged == pytest.approx(expected, rel=1e-5)
+
+
+@pytest.mark.usefixtures("single_process_group")
+def test_a_missing_required_gekko_parameter_is_an_error(monkeypatch):
+    block = block_of("GekkoBlock")
+    block.gca.q_conv.register_parameter("weight", None)
+
+    with pytest.raises(RuntimeError, match="Expected 16 matrix parameters for layer 0, found 15"):
+        _weight_norms(_shard_block(block, "fsdp2", monkeypatch))
