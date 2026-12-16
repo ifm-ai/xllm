@@ -1,6 +1,6 @@
 import math
 from logging import getLogger
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -96,6 +96,20 @@ class _RouterRecord(NamedTuple):
     num_routes: int
     has_auxiliary_loss: bool
     bias: Optional[torch.Tensor]
+
+
+def _merge_local_stats(a: _LocalStats, b: _LocalStats) -> _LocalStats:
+    return a[0] + b[0], torch.minimum(a[1], b[1]), torch.maximum(a[2], b[2]), a[3] + b[3]
+
+
+def _merge_router_records(a: _RouterRecord, b: _RouterRecord) -> _RouterRecord:
+    # every entry of the packet is a sum; the bias does not change between the forwards of a step
+    return a._replace(packet=a.packet + b.packet)
+
+
+def _merge_records(a: Dict[Any, Any], b: Dict[Any, Any], merge: Callable[[Any, Any], Any]) -> Dict[Any, Any]:
+    # A record missing from one forward is dropped, so that flush sees the step as incomplete.
+    return {key: merge(value, b[key]) for key, value in a.items() if key in b}
 
 
 def _matrix_parameter_paths(layer: Any, fqns: list[str]) -> _MatrixParameterPaths:
@@ -238,23 +252,64 @@ class HealthMetricCollector:
             torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
         ]] = None
         self.router_stats_records: Dict[str, Dict[int, _RouterRecord]] = {}
+        # Records of the earlier forwards of the step (gradient accumulation), merged; None with one forward.
+        self.earlier_forward_records: Optional[Tuple[Any, ...]] = None
 
     def begin_step(self, step: int) -> None:
         global _ACTIVE_COLLECTOR
         self.step = step
-        self.decoder_layer_activation_records = {}
-        self.query_key_stats_records = {}
-        self.gekko_stats_records = {}
-        self.matrix_norm_blocks = []
-        self.expected_matrix_norm_records = None
-        self.logits_stats_record = None
-        self.router_stats_records = {}
+        self._clear_records()
         self.recording = self.enabled and step % self.freq == 0
         _ACTIVE_COLLECTOR = self if self.recording else None
+
+    def begin_forward(self) -> None:
+        """Start another forward of the step: the step logs the statistics over all its forwards."""
+        global _ACTIVE_COLLECTOR
+        if not self.recording:
+            return
+        self.earlier_forward_records = self._merged_forward_records()
+        self._set_forward_records({}, {}, {}, None, {})
+        _ACTIVE_COLLECTOR = self
 
     def end_forward(self) -> None:
         global _ACTIVE_COLLECTOR
         _ACTIVE_COLLECTOR = None
+
+    def _set_forward_records(self, activations, query_key_stats, gekko_stats, logits_stats, router_stats) -> None:
+        self.decoder_layer_activation_records = activations
+        self.query_key_stats_records = query_key_stats
+        self.gekko_stats_records = gekko_stats
+        self.logits_stats_record = logits_stats
+        self.router_stats_records = router_stats
+
+    def _merged_forward_records(self) -> Tuple[Any, ...]:
+        """The records of this forward, merged with those of the earlier forwards of the step."""
+        records = (
+            self.decoder_layer_activation_records, self.query_key_stats_records, self.gekko_stats_records,
+            self.logits_stats_record, self.router_stats_records,
+        )
+        if self.earlier_forward_records is None:
+            return records
+        activations, query_key_stats, gekko_stats, logits_stats, router_stats = self.earlier_forward_records
+
+        def merge_layers(a, b):
+            return _merge_records(a, b, _merge_local_stats)
+
+        if logits_stats is not None and self.logits_stats_record is not None:
+            (total, count, minimum, maximum), (total_, count_, minimum_, maximum_) = logits_stats, self.logits_stats_record
+            logits_stats = (total + total_, count + count_, torch.minimum(minimum, minimum_), torch.maximum(maximum, maximum_))
+        else:
+            logits_stats = None
+        return (
+            merge_layers(activations, self.decoder_layer_activation_records),
+            _merge_records(query_key_stats, self.query_key_stats_records, merge_layers),
+            _merge_records(gekko_stats, self.gekko_stats_records, merge_layers),
+            logits_stats,
+            _merge_records(
+                router_stats, self.router_stats_records,
+                lambda a, b: _merge_records(a, b, _merge_router_records),
+            ),
+        )
 
     @staticmethod
     def _local_stats(x: torch.Tensor) -> _LocalStats:
@@ -695,6 +750,7 @@ class HealthMetricCollector:
         self.expected_matrix_norm_records = None
         self.logits_stats_record = None
         self.router_stats_records = {}
+        self.earlier_forward_records = None
 
     @staticmethod
     def _packed_norm_summaries(
@@ -722,6 +778,8 @@ class HealthMetricCollector:
             return
 
         self.recording = False
+        self._set_forward_records(*self._merged_forward_records())
+        self.earlier_forward_records = None
         layers = list(range(self.num_layers))
         problems = []
         if step != self.step or sorted(self.decoder_layer_activation_records) != layers:
