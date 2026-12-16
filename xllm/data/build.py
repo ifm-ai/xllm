@@ -19,6 +19,7 @@ def build_data_loader(tokenizer: Tokenizer, cfg: TrainerConf) -> MultiSourceData
     cfg.dataloader.num_workers   : source reader/tokenizer worker threads
     cfg.dataloader.max_consecutive_skips : invalid records allowed before a source fails
     cfg.dataloader.skip_long_docs : skip overlong non-text records with bestfit
+    cfg.dataloader.drop_datasets : comma-separated checkpoint datasets to discard on resume
 
     Defaults come from DataLoaderConfig; this builder does not override them.
     """
@@ -41,4 +42,5 @@ def build_data_loader(tokenizer: Tokenizer, cfg: TrainerConf) -> MultiSourceData
         num_workers=num_workers,
         max_consecutive_skips=max_consecutive_skips,
         skip_long_docs=skip_long_docs,
+        drop_datasets=dataloader_cfg.drop_datasets,
     )

@@ -54,6 +54,9 @@ class MultiSourceDataLoader:
     - num_workers: Number of tokenizer worker threads used during buffer refill.
     - max_consecutive_skips: Fail a source after this many consecutive records
       fail to produce tokenized features.
+    - drop_datasets: Comma-separated dataset paths to discard when resuming from a
+      checkpoint that has them. Any other checkpoint dataset missing from
+      data_mix_str is an error.
     """
     def __init__(
         self,
@@ -69,6 +72,7 @@ class MultiSourceDataLoader:
         num_workers: int = 1,
         max_consecutive_skips: int = 10000,
         skip_long_docs: bool = False,
+        drop_datasets: str = "",
     ):
         dataset_weights, dataset_json_keys, dataset_source_formats = self._parse_data_mix_str(data_mix_str)
 
@@ -130,6 +134,7 @@ class MultiSourceDataLoader:
             max_consecutive_skips=max_consecutive_skips,
             world_rank=world_rank,
             world_size=world_size,
+            drop_datasets=[path.strip() for path in drop_datasets.split(",") if path.strip()],
         )
         self._steps = 0
 
