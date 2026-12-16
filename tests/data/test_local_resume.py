@@ -1,7 +1,9 @@
 import copy
 import json
 import os
+import pickle
 import tempfile
+from collections import Counter
 from types import SimpleNamespace
 
 import numpy as np
@@ -78,7 +80,7 @@ def test_invalid_packing_type_reports_supported_names(tmp_path, packing_type):
 @pytest.mark.parametrize("overrides", [
     {},
     dict(buffer_size=7, num_workers=2, packing_type="bestfit",
-         skip_long_docs=True, max_consecutive_skips=23),
+         skip_long_docs=True, max_consecutive_skips=23, drop_datasets="/data/old"),
 ])
 def test_build_data_loader_preserves_config_values(monkeypatch, overrides):
     import xllm.data.build as build_module
@@ -96,7 +98,7 @@ def test_build_data_loader_preserves_config_values(monkeypatch, overrides):
         num_buffered_seq=data_cfg.buffer_size, world_rank=1, world_size=4,
         packing_type=data_cfg.packing_type, num_workers=data_cfg.num_workers,
         max_consecutive_skips=data_cfg.max_consecutive_skips,
-        skip_long_docs=data_cfg.skip_long_docs,
+        skip_long_docs=data_cfg.skip_long_docs, drop_datasets=data_cfg.drop_datasets,
     )
 
 
@@ -251,10 +253,10 @@ def test_resume_drops_every_trace_of_a_dataset_removed_from_the_mix(packing_type
                 for i in range(64):
                     handle.write(json.dumps({"text": (chr(97 + i % 26) * length)}) + "\n")
 
-        def build(mix):
+        def build(mix, drop_datasets=""):
             loader = MultiSourceDataLoader(
                 tokenizer=_Tokenizer(), data_mix_str=mix, seq_len=4, batch_size=1, num_buffered_seq=2,
-                world_rank=0, world_size=1, packing_type=packing_type, num_workers=1,
+                world_rank=0, world_size=1, packing_type=packing_type, num_workers=1, drop_datasets=drop_datasets,
             )
             loader.assembler._sync_refill = True
             return loader
@@ -273,7 +275,7 @@ def test_resume_drops_every_trace_of_a_dataset_removed_from_the_mix(packing_type
             kept_pending = {c[2].line_num for c in saved["active_packer_state"][chunks_key] if c[2].dataset == kept}
             kept_line = saved["active_start_state"][kept]["data_iterator"]["reader"]["line_num"]
 
-            restored = build(f"{kept}:1.0:text:text")
+            restored = build(f"{kept}:1.0:text:text", drop_datasets=dropped)
             restored.set_state(state)
             resumed = restored.assembler.get_state()
             assert list(resumed["active_start_state"]) == [kept]
@@ -293,3 +295,186 @@ def test_resume_drops_every_trace_of_a_dataset_removed_from_the_mix(packing_type
             loader.close()
             if restored is not None:
                 restored.close()
+
+
+_LINE = 1000  # ids per line in _IdTokenizer
+_DATASET = 1000 * _LINE
+
+
+class _IdTokenizer:
+    """Every token id is unique to its (dataset, line, position), so batches show exactly what was trained."""
+    bos_id = 1
+
+    def encode(self, text, bos, eos):
+        dataset, line, length = map(int, text.split())
+        start = (dataset + 1) * _DATASET + line * _LINE
+        return list(range(start, start + length))
+
+
+# mostly documents that share a sequence, some split across several (seq_len is 8)
+_LENGTHS = [(7 * i) % 11 + 3 + 20 * (i % 9 == 0) for i in range(300)]
+
+
+def _write_id_datasets(root, n):
+    paths = []
+    for d in range(n):
+        path = root / f"ds{d}"
+        path.mkdir()
+        (path / "data.chunk0.jsonl").write_text(
+            "".join(json.dumps({"text": f"{d} {i} {length}"}) + "\n" for i, length in enumerate(_LENGTHS)),
+            encoding="utf-8",
+        )
+        paths.append(str(path))
+    return paths
+
+
+def _id_loader(mix, packing_type, state=None, num_buffered_seq=16, **kwargs):
+    loader = MultiSourceDataLoader(
+        tokenizer=_IdTokenizer(), data_mix_str=",".join(f"{path}:{weight}:text:text" for path, weight in mix.items()),
+        seq_len=8, batch_size=1, num_buffered_seq=num_buffered_seq, world_rank=0, world_size=1, packing_type=packing_type, **kwargs,
+    )
+    loader.assembler._sync_refill = True
+    if state is not None:
+        loader.set_state(state)
+    return loader
+
+
+def _save_and_close(loader):
+    state = pickle.loads(pickle.dumps(loader.get_state()))
+    loader.close()
+    return state
+
+
+def _pairs(x, y, mask):
+    """The next-token pairs a batch trains, each named by its first token."""
+    assert np.array_equal(y[mask], x[mask] + 1)
+    return Counter(x[mask].tolist())
+
+
+def _train(loader, steps, trained):
+    for _ in range(steps):
+        batch = next(loader)
+        trained.update(_pairs(batch.x, batch.y, batch.mask))
+
+
+def _assert_nothing_lost_or_repeated(loader, trained, path, dataset):
+    """Pairs trained + pairs still in the loader == pairs of the lines the streamer has read, each counted once."""
+    assembler = loader.assembler
+    assert not any(assembler._consumed.values())  # the refills are past every line the filter holds
+    have = Counter(trained)
+    active = assembler._active
+    for seq in assembler._buffers[active][assembler._idxs[active]:] + assembler._buffers[1 - active]:
+        have.update(_pairs(seq.x, seq.y, np.ones(8, bool) if seq.mask is None else seq.mask))
+    for chunks in loader.packer.get_state().values():
+        for tokens, _, _ in chunks:
+            have.update(tokens[:-1])
+    have = Counter({pair: n for pair, n in have.items() if pair // _DATASET == dataset + 1})
+
+    iterator = loader.streamers[path].data_iterator
+    assert iterator.repetition == 0
+    read = Counter()
+    for i, length in enumerate(_LENGTHS[:iterator.reader.line_num]):
+        start = (dataset + 1) * _DATASET + i * _LINE
+        read.update(range(start, start + length - 1))
+    assert have - read == Counter(), "repeated"
+    assert read - have == Counter(), "lost"
+
+
+@pytest.mark.parametrize("packing_type", ["simple", "bestfit"])
+# steps into the run at the drop: at the start, inside and at the end of a buffer, and later buffers
+@pytest.mark.parametrize("steps", [1, 8, 16, 22, 40])
+# 0.2: the kept dataset reads less per refill than before, so later refills still meet lines already trained
+@pytest.mark.parametrize("kept_weight", [1.0, 0.2])
+def test_drop_neither_loses_nor_repeats_tokens(tmp_path, packing_type, steps, kept_weight):
+    kept, dropped, added = _write_id_datasets(tmp_path, 3)
+    trained = Counter()
+    loader = _id_loader({kept: 0.5, dropped: 0.5}, packing_type)
+    _train(loader, steps, trained)
+
+    mix = {kept: 1.0} if kept_weight == 1.0 else {kept: kept_weight, added: 1 - kept_weight}
+    loader = _id_loader(mix, packing_type, _save_and_close(loader), drop_datasets=dropped)
+    # resume again inside the rebuilt buffer; the option may stay although the checkpoint no longer has the dataset
+    _train(loader, 5, trained)
+    state = pickle.loads(pickle.dumps(loader.get_state()))
+    expected = [next(loader) for _ in range(40)]
+    loader.close()
+    loader = _id_loader(mix, packing_type, state, drop_datasets=dropped)
+    for batch in expected:
+        actual = next(loader)
+        _assert_batch_equal(batch, actual)
+        trained.update(_pairs(actual.x, actual.y, actual.mask))
+    _train(loader, 60, trained)
+    try:
+        _assert_nothing_lost_or_repeated(loader, trained, kept, 0)
+    finally:
+        loader.close()
+
+
+@pytest.mark.parametrize("packing_type", ["simple", "bestfit"])
+@pytest.mark.parametrize("change", ["reweight", "add", "reorder", "buffer_size"])
+def test_mix_change_neither_loses_nor_repeats_tokens(tmp_path, packing_type, change):
+    first, second, added = _write_id_datasets(tmp_path, 3)
+    trained = Counter()
+    loader = _id_loader({first: 0.5, second: 0.5}, packing_type)
+    _train(loader, 22, trained)
+    mix = {
+        "reweight": {first: 0.8, second: 0.2},
+        "add": {first: 0.3, second: 0.3, added: 0.4},
+        "reorder": {second: 0.5, first: 0.5},
+        "buffer_size": {first: 0.5, second: 0.5},
+    }[change]
+    kwargs = {"num_buffered_seq": 24} if change == "buffer_size" else {}
+    loader = _id_loader(mix, packing_type, _save_and_close(loader), **kwargs)
+    _train(loader, 60, trained)
+    try:
+        _assert_nothing_lost_or_repeated(loader, trained, first, 0)
+        _assert_nothing_lost_or_repeated(loader, trained, second, 1)
+    finally:
+        loader.close()
+
+
+@pytest.mark.parametrize("packing_type", ["simple", "bestfit"])
+def test_second_drop_inside_the_rebuilt_buffer(tmp_path, packing_type):
+    kept, first, added = _write_id_datasets(tmp_path, 3)
+    trained = Counter()
+    loader = _id_loader({kept: 0.5, first: 0.5}, packing_type)
+    _train(loader, 24, trained)
+    loader = _id_loader({kept: 0.5, added: 0.5}, packing_type, _save_and_close(loader), drop_datasets=first)
+    _train(loader, 6, trained)
+    loader = _id_loader({kept: 1.0}, packing_type, _save_and_close(loader), drop_datasets=f"{first}, {added}")
+    _train(loader, 40, trained)
+    try:
+        _assert_nothing_lost_or_repeated(loader, trained, kept, 0)
+    finally:
+        loader.close()
+
+
+def test_missing_dataset_fails_unless_named_in_drop_datasets(tmp_path):
+    kept, other = _write_id_datasets(tmp_path, 2)
+    loader = _id_loader({kept: 0.5, other: 0.5}, "bestfit")
+    next(loader)
+    state = _save_and_close(loader)
+
+    # the same directory spelled differently must not restart from line 0
+    with pytest.raises(ValueError, match="not in --data"):
+        _id_loader({kept: 0.5, other + "/": 0.5}, "bestfit", state)
+    with pytest.raises(ValueError, match="not in --data"):
+        _id_loader({kept: 1.0}, "bestfit", state, drop_datasets=other + "/")
+    with pytest.raises(ValueError, match="in both"):
+        _id_loader({kept: 0.5, other: 0.5}, "bestfit", drop_datasets=other)
+
+
+def test_drop_from_a_checkpoint_without_popped_spans(tmp_path, caplog):
+    kept, dropped = _write_id_datasets(tmp_path, 2)
+    loader = _id_loader({kept: 0.5, dropped: 0.5}, "bestfit")
+    _train(loader, 5, Counter())
+    state = _save_and_close(loader)
+    del state["assembler"]["popped_spans"], state["assembler"]["active_consumed_state"]
+
+    loader = _id_loader({kept: 1.0}, "bestfit", state, drop_datasets=dropped)
+    try:
+        assert "does not record which lines were trained" in caplog.text
+        assert loader.get_state()["assembler"]["popping_idx"] == 5
+        next(loader)
+    finally:
+        loader.close()

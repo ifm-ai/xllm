@@ -48,6 +48,7 @@ class DataLoaderConfig(Config):
     packing_type: str = "simple"  # Sequence packing strategy: simple = concatenation, bestfit = find best sequence to pack into to reduce truncations
     skip_long_docs: bool = False  # True skips overlong non-text docs; otherwise they are split into seq_len chunks
     max_consecutive_skips: int = 10000  # Fail a source that repeatedly produces no tokenized sample
+    drop_datasets: str = ""  # Comma-separated dataset paths, as written in the checkpoint's --data, to discard on resume
 
 
 @dataclass
