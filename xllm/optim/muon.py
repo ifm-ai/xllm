@@ -329,6 +329,8 @@ def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
     muon_params, specs, names, adamw_params = split_muon_params(model)
     if not muon_params or not hasattr(muon_params[0], "device_mesh"):
         raise ValueError("Muon requires a model wrapped with FSDP2 and at least one registered weight.")
+    if not cfg.muon.per_head:
+        specs = [spec.override() if spec.fan_out_override is not None else spec for spec in specs]
     seen = set()
     for name, spec, p in zip(names, specs, muon_params):  # one line per kind of weight
         if name in seen:
