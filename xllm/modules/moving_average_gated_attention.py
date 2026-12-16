@@ -344,7 +344,7 @@ class MovingAverageGatedAttention(nn.Module):
             dim=-1
         )
         hx = _r2c(hx.view(bsz, cdim_x, ndim, 2))
-        hkv = _r2c(hx.view(bsz, cdim_kv, ndim, 2))
+        hkv = _r2c(hkv.view(bsz, cdim_kv, ndim, 2))
         prev_sk = prev_sk.view(bsz, csize, n_kv_heads, kdim).to(x)
         prev_aqk = prev_aqk.view(bsz, n_kv_heads, csize, kdim).to(x)
         prev_akk = prev_akk.view(bsz, n_kv_heads, csize, kdim).to(x)
