@@ -98,11 +98,14 @@ class AdamWConf(Config):
     beta2: float = 0.95
     epsilon: float = 1e-8
     weight_decay: float = 0.1  # decoupled weight decay
-    # Per-role values (optim.optimizer=muon). Modules tag their parameters with a role (register_role,
+    # Per-role values (optim.optimizer=muon or adamw). Modules tag their parameters with a role (register_role,
     # xllm/optim/roles.py); AdamW then steps one param group per role, each at the values above unless the role
-    # replaces them. All unset: one AdamW group, as before. The Muon matrices are optim.muon's, not a role.
+    # replaces them. All unset: one AdamW group, as before. The matrices have no role: they take optim.muon's values
+    # with Muon, the values above with standalone AdamW.
     # Scaling rules (muP, Complete(d)P) are the launcher's: it sets these, model.embed_multiplier and the init stds.
     embed: AdamWRoleConf = field(default_factory=AdamWRoleConf)
+    affine_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # norm scales; no module registers it yet
+    bias_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # additive biases; no module registers it yet
     hidden_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # norm gains, biases, gekko's conv kernels in the blocks
     final_norm: AdamWRoleConf = field(default_factory=AdamWRoleConf)
     readout: AdamWRoleConf = field(default_factory=AdamWRoleConf)
@@ -160,8 +163,6 @@ class OptimConf(Config):
 
     def __post_init__(self):
         assert self.optimizer in ['adamw', 'muon']
-        assert not self.adamw.roles_set() or self.optimizer == "muon", \
-            "per-role AdamW values (--optim.adamw.<role>.*) require optim.optimizer=muon"
         assert self.scheduler in ['linear', 'cosine', 'constant', 'wsd']
         assert self.warmup >= 0
         if self.scheduler == 'wsd':
@@ -524,6 +525,8 @@ class TrainerConf(Config):
         if self.optim.optimizer == "muon":
             assert self.model.ddp_backend == "fsdp2", "Muon requires FSDP2."
             assert self.dcp_for_optimizer, "Muon requires dcp_for_optimizer (sharded momentum)."
+        if self.optim.adamw.roles_set():  # FSDP1 flattens the parameters, so the roles' tags no longer find them
+            assert self.model.ddp_backend == "fsdp2", "per-role AdamW values (--optim.adamw.<role>.*) require FSDP2."
 
         # MoE
         if self.model.num_experts > 0:

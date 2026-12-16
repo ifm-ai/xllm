@@ -71,7 +71,7 @@
   entry point explicitly reapplies the configured hyperparameters via
   `restore_optimizer_config`; the scheduler keeps its position and uses configured base
   LRs, including on the first resumed step. Loading a base model with optimizer state
-  uses the new schedule's initial LR. Standalone AdamW retains upstream's resume policy.
+  uses the new schedule's initial LR. Standalone AdamW without roles retains upstream's resume policy.
 - **Missing gradients.** `grad=None` skips momentum, parameter updates and weight decay;
   an actual zero gradient still updates state. The fixed collective sequence is preserved.
 
