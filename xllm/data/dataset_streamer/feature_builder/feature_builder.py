@@ -82,7 +82,10 @@ class ChatTemplateFeatureBuilder(FeatureBuilder):
                 conversation_key=self.conversation_key,
                 rng=self._rng_for_instance(instance),
             )
-        except ChatTemplateError as error:
+        except (ChatTemplateError, ValueError) as error:
+            # Propagate internal transformers AssistantTracker concurrency errors so TP ranks never desync.
+            if isinstance(error, ValueError) and "AssistantTracker" in str(error):
+                raise
             _log_skipped_sample(instance, error)
             return None
 
