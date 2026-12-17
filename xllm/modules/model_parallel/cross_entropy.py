@@ -38,7 +38,7 @@ class VocabParallelCrossEntropy(torch.autograd.Function):
         vocab_end_idx = partial_voc_size * (rank + 1)
 
         # B*L
-        target_1d = target.clone().view(-1)
+        target_1d = target.to(torch.int64).reshape(-1)
         ignore_index_mask = target_1d == ignore_index
         target_mask = (target_1d < vocab_start_idx) | (target_1d >= vocab_end_idx)
         target_1d = target_1d - vocab_start_idx
@@ -56,7 +56,7 @@ class VocabParallelCrossEntropy(torch.autograd.Function):
         # B*L x V
         logits_2d = partial_logits.view(-1, partial_voc_size)
         # B*L
-        arange_1d = torch.arange(logits_2d.shape[0], device=logits_2d.device)
+        arange_1d = torch.arange(logits_2d.shape[0], dtype=torch.int64, device=logits_2d.device)
         predicted_logits = logits_2d[arange_1d, target_1d]
         predicted_logits = predicted_logits.clone().contiguous()
         predicted_logits[target_mask] = 0.0
@@ -91,12 +91,12 @@ class VocabParallelCrossEntropy(torch.autograd.Function):
         scores, target_mask, masked_target_1d, ignore_index_mask = ctx.saved_tensors
         partial_voc_size = scores.shape[-1]
         # B*L
-        grad_output_1d = grad_output.view(-1)
+        grad_output_1d = grad_output.reshape(-1).clone()
         grad_output_1d[ignore_index_mask] = 0.0
         # B*L x V
         grad_input = scores
         # B*L
-        arange_1d = torch.arange(grad_input.shape[0], device=scores.device)
+        arange_1d = torch.arange(grad_input.shape[0], dtype=torch.int64, device=scores.device)
         softmax_update = 1.0 - target_mask.float()
 
         grad_input[arange_1d, masked_target_1d] -= softmax_update
@@ -148,7 +148,7 @@ def vocab_parallel_cross_entropy(
     """
     bsz, seq_len, _ = logits.shape
     if get_model_parallel_world_size() == 1:
-        losses = F.cross_entropy(logits.flatten(0, 1), target.flatten(0, 1), reduction="none",
+        losses = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), target.to(torch.int64).reshape(-1), reduction="none",
                                  weight=weight, ignore_index=ignore_index, label_smoothing=label_smoothing)
         losses = losses.view(bsz, seq_len)
     else:
