@@ -76,5 +76,7 @@ def num_params_in_residual(
     stream_width: int,
     num_heads: Optional[int],
 ) -> int:
-    # TODO
+    if residual_func == 'ihc':
+        # read & write each have: weight [N*D, N], bias [N], scale [1]
+        return 2 * ((stream_width * model_dim + 1) * stream_width + 1)
     return 0

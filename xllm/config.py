@@ -236,7 +236,7 @@ class ModelConf(Config):
     rmsnorm_eps: float = 1e-6
     apply_rmsnorm: bool = False  # True = RMSNorm, False = LayerNorm
     residual_func: str = "base"  # Residual connection type: base/add means standard addition, ortho for orthogonal residuals.
-    residual_heads: Optional[int] = None  # Num of feature groups for orthogonal residuals. Required when using residual_func='ortho'.
+    residual_heads: Optional[int] = None  # Num of feature groups for orthogonal residuals. Required when using residual_func='ortho'. hc doesn't support this now
     residual_stream_width: int = 1  # stream width of residual connection
     # Rope base
     rope_base: float = 100000  # RoPE frequency base
@@ -302,6 +302,12 @@ class ModelConf(Config):
         assert self.attn_act_func in ['softmax', 'softdelta']
         assert self.attn_gate_func in ['silu', 'softplus']
         assert self.residual_func in ['base', 'ortho', 'ihc']
+        if self.residual_func == 'ihc':
+            assert self.residual_stream_width > 1, 'ihc requires residual_stream_width > 1'
+            assert self.residual_heads == 1, 'ihc gates whole tokens: requires residual_heads=1'
+            assert not self.fused_block, 'ihc does not support fused blocks yet'
+        else:
+            assert self.residual_stream_width == 1, f'{self.residual_func} residual has a single stream'
 
         if self.num_values > 0:
             assert 0 < self.num_activated_values <= self.num_values
@@ -364,7 +370,7 @@ class ValidConf(Config):
         if "mmlu" in set(tasks):
             from xllm.eval.task.mmlu import MMLUTask
             tasks = [t for t in tasks if t != "mmlu"] + list(MMLUTask.mmlu_tasks.keys())
-        
+
         if "arabic_mmlu" in set(tasks):
             from xllm.eval.task.arabic_mmlu import ArabicMMLUTask
             tasks = [t for t in tasks if t != "arabic_mmlu"] + list(ArabicMMLUTask.arabic_mmlu_tasks.keys())
