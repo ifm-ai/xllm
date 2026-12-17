@@ -43,7 +43,7 @@ class IdentityHyperConnectionRead(HyperConnectionRead):
 
     def extra_repr(self) -> str:
         return 'dim={}, width={}, heads={} ({}), head_dim={}, eps={}'.format(
-            self.model_dim, self.width, self.num_heads, self.n_local_heads, self.head_dim, self.eps
+            self.model_dim, self.width, self.n_heads, self.n_local_heads, self.head_dim, self.eps
         )
 
 
@@ -73,5 +73,5 @@ class IdentityHyperConnectionWrite(HyperConnectionWrite):
 
     def extra_repr(self) -> str:
         return 'dim={}, width={}, heads={} ({}), head_dim={}, eps={}'.format(
-            self.model_dim, self.width, self.num_heads, self.n_local_heads, self.head_dim, self.eps
+            self.model_dim, self.width, self.n_heads, self.n_local_heads, self.head_dim, self.eps
         )
