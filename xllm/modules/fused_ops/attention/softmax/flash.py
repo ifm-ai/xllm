@@ -1,5 +1,7 @@
+from contextlib import nullcontext
+import math
 import os
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 from torch.autograd.function import FunctionCtx
@@ -21,6 +23,194 @@ else:
     import flash_attn_2_cuda as flash_attn_gpu
     FLASH_ATTN_4 = False
     FLASH_ATTN_3 = False
+
+
+# Locked FlashAttention-4 SM100 backward (`FlashAttentionBackwardSm100`) issues
+# 1D bulk TMA transfers (`cp.reduce.async.bulk...add.f32` of 4-64 KiB on
+# `dq_accum`/`dk_accum`/`dv_accum`, and `CopyBulkG2SOp` of 512 B on
+# `dpsum`/`lse_log2`). Under `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`,
+# PyTorch maps 20 MiB VMM physical slabs while only guaranteeing 512 B tensor
+# alignment; any 1D bulk TMA op crossing a 20 MiB slab boundary faults.
+# Aligning those internal FP32 scratch buffers to 64 KiB (which divides both
+# 2 MiB VMM pages and 20 MiB expandable segments exactly) eliminates all slab
+# straddles without modifying locked FA4 or adding persistent HBM.
+_FA4_VMM_DEFAULT_ALIGN_BYTES: int = 65536
+_FA4_VMM_SLAB_BYTES: int = 20 * 1024 * 1024
+_FA4_VMM_SAFE_CACHE_KEY: Optional[Tuple[Optional[str], Optional[str], Optional[str]]] = None
+_FA4_VMM_SAFE_CACHE_VAL: bool = False
+_FA4_VMM_ALIGN_CACHE_KEY: Optional[str] = "__unset__"
+_FA4_VMM_ALIGN_CACHE_VAL: int = _FA4_VMM_DEFAULT_ALIGN_BYTES
+_FA4_VMM_MODE_CACHE: Dict[int, "_FA4VMMAlignedAllocMode"] = {}
+_FA4_VMM_STATS: Dict[str, int] = {
+    "bwd_calls_wrapped": 0,
+    "aligned_allocs": 0,
+    "aligned_zeros": 0,
+}
+
+
+def _alloc_conf_has_expandable_segments(conf: Optional[str]) -> bool:
+    if not conf:
+        return False
+    for token in conf.split(","):
+        parts = token.strip().split(":", 1)
+        if len(parts) == 2 and parts[0].strip().lower() == "expandable_segments":
+            return parts[1].strip().lower() in ("true", "1", "yes", "on")
+    return False
+
+
+def fa4_vmm_safe_alloc_enabled() -> bool:
+    """Return True when FA4 backward FP32 scratch allocations should be VMM-aligned.
+
+    Defaults to enabled whenever ``expandable_segments:True`` is active in
+    ``PYTORCH_CUDA_ALLOC_CONF`` / ``PYTORCH_ALLOC_CONF``. Can be explicitly
+    forced on/off with ``XLLM_FA4_VMM_SAFE_ALLOC=1|0``.
+    """
+    global _FA4_VMM_SAFE_CACHE_KEY, _FA4_VMM_SAFE_CACHE_VAL
+    env_flag = os.getenv("XLLM_FA4_VMM_SAFE_ALLOC")
+    cuda_conf = os.getenv("PYTORCH_CUDA_ALLOC_CONF")
+    alloc_conf = os.getenv("PYTORCH_ALLOC_CONF")
+    key = (env_flag, cuda_conf, alloc_conf)
+    if key == _FA4_VMM_SAFE_CACHE_KEY:
+        return _FA4_VMM_SAFE_CACHE_VAL
+
+    if env_flag is not None and env_flag.strip().lower() not in ("", "auto"):
+        val = env_flag.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        val = (
+            _alloc_conf_has_expandable_segments(cuda_conf)
+            or _alloc_conf_has_expandable_segments(alloc_conf)
+        )
+    _FA4_VMM_SAFE_CACHE_KEY = key
+    _FA4_VMM_SAFE_CACHE_VAL = val
+    return val
+
+
+def _fa4_vmm_align_bytes() -> int:
+    global _FA4_VMM_ALIGN_CACHE_KEY, _FA4_VMM_ALIGN_CACHE_VAL
+    raw = os.getenv("XLLM_FA4_VMM_ALIGN_BYTES")
+    if raw == _FA4_VMM_ALIGN_CACHE_KEY:
+        return _FA4_VMM_ALIGN_CACHE_VAL
+    if raw is None or not raw.strip():
+        align = _FA4_VMM_DEFAULT_ALIGN_BYTES
+    else:
+        align = int(raw.strip())
+        if align < _FA4_VMM_DEFAULT_ALIGN_BYTES or (align & (align - 1)) != 0 or (_FA4_VMM_SLAB_BYTES % align) != 0:
+            raise ValueError(
+                f"XLLM_FA4_VMM_ALIGN_BYTES must be a power of 2 in [{_FA4_VMM_DEFAULT_ALIGN_BYTES}, 4194304] "
+                f"dividing 20 MiB, got {align}"
+            )
+    _FA4_VMM_ALIGN_CACHE_KEY = raw
+    _FA4_VMM_ALIGN_CACHE_VAL = align
+    return align
+
+
+def get_fa4_vmm_safe_alloc_stats() -> Dict[str, int]:
+    return dict(_FA4_VMM_STATS)
+
+
+def reset_fa4_vmm_safe_alloc_stats() -> None:
+    for k in _FA4_VMM_STATS:
+        _FA4_VMM_STATS[k] = 0
+
+
+def _is_torch_compiling() -> bool:
+    compiler = getattr(torch, "compiler", None)
+    fn = getattr(compiler, "is_compiling", None)
+    return bool(fn()) if fn is not None else False
+
+
+def _parse_empty_shape(args: tuple, kwargs: dict) -> Optional[Tuple[int, ...]]:
+    if args:
+        if len(args) == 1 and isinstance(args[0], (tuple, list, torch.Size)):
+            shape = tuple(args[0])
+        else:
+            shape = tuple(args)
+    elif "size" in kwargs:
+        s = kwargs["size"]
+        if isinstance(s, (tuple, list, torch.Size)):
+            shape = tuple(s)
+        else:
+            return None
+    else:
+        return None
+    for d in shape:
+        if not isinstance(d, int) or isinstance(d, bool) or d < 0:
+            return None
+    return shape
+
+
+class _FA4VMMAlignedAllocMode(torch.overrides.TorchFunctionMode):
+    """Thread-local mode aligning FA4 backward FP32 CUDA scratch tensors to ``align_bytes``."""
+
+    def __init__(self, align_bytes: int) -> None:
+        super().__init__()
+        self._align_bytes = align_bytes
+        self._align_mask = align_bytes - 1
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if kwargs is None:
+            kwargs = {}
+        if func is not torch.empty and func is not torch.zeros:
+            return func(*args, **kwargs)
+        if (
+            kwargs.get("out") is not None
+            or kwargs.get("pin_memory", False)
+            or kwargs.get("requires_grad", False)
+            or kwargs.get("layout", torch.strided) != torch.strided
+            or kwargs.get("memory_format", torch.contiguous_format)
+            not in (None, torch.contiguous_format)
+        ):
+            return func(*args, **kwargs)
+
+        dtype = kwargs.get("dtype")
+        if dtype is None:
+            dtype = torch.get_default_dtype()
+        if dtype != torch.float32:
+            return func(*args, **kwargs)
+
+        dev = kwargs.get("device")
+        if dev is None:
+            dev = torch.get_default_device()
+        elif isinstance(dev, str):
+            dev = torch.device(dev)
+        elif isinstance(dev, int):
+            dev = torch.device("cuda", dev)
+        if not isinstance(dev, torch.device) or dev.type != "cuda":
+            return func(*args, **kwargs)
+
+        shape = _parse_empty_shape(args, kwargs)
+        if not shape:
+            return func(*args, **kwargs)
+        numel = math.prod(shape)
+        if numel == 0:
+            return func(*args, **kwargs)
+
+        elem_size = 4  # torch.float32
+        pad_elems = self._align_bytes // elem_size
+        raw = torch.empty((numel + pad_elems,), dtype=dtype, device=dev)
+        ptr = raw.data_ptr()
+        rem = ptr & self._align_mask
+        off_bytes = 0 if rem == 0 else (self._align_bytes - rem)
+        off_elems = off_bytes // elem_size
+        aligned = raw[off_elems : off_elems + numel].view(shape)
+        if func is torch.zeros:
+            aligned.zero_()
+            _FA4_VMM_STATS["aligned_zeros"] += 1
+        else:
+            _FA4_VMM_STATS["aligned_allocs"] += 1
+        return aligned
+
+
+def _fa4_vmm_safe_alloc_ctx():
+    if not fa4_vmm_safe_alloc_enabled() or _is_torch_compiling():
+        return nullcontext()
+    align = _fa4_vmm_align_bytes()
+    mode = _FA4_VMM_MODE_CACHE.get(align)
+    if mode is None:
+        mode = _FA4VMMAlignedAllocMode(align)
+        _FA4_VMM_MODE_CACHE[align] = mode
+    _FA4_VMM_STATS["bwd_calls_wrapped"] += 1
+    return mode
 
 
 class FlashAttentionFunc(torch.autograd.Function):
@@ -198,11 +388,12 @@ def _flash_attention_bwd(
 
     q_grad, k_grad, v_grad = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     if FLASH_ATTN_4:
-        _flash_attn_4_bwd(
-            q, k, v, out, out_grad, softmax_lse, scale, causal,
-            dq=q_grad, dk=k_grad, dv=v_grad, deterministic=deterministic,
-            window_size_left=-1, window_size_right=-1
-        )
+        with _fa4_vmm_safe_alloc_ctx():
+            _flash_attn_4_bwd(
+                q, k, v, out, out_grad, softmax_lse, scale, causal,
+                dq=q_grad, dk=k_grad, dv=v_grad, deterministic=deterministic,
+                window_size_left=-1, window_size_right=-1
+            )
     elif FLASH_ATTN_3:
         flash_attn_gpu.bwd(
             out_grad, q, k, v, out, softmax_lse, q_grad, k_grad, v_grad,
@@ -239,13 +430,14 @@ def _flash_attention_varlen_bwd(
 
     q_grad, k_grad, v_grad = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     if FLASH_ATTN_4:
-        _flash_attn_4_bwd(
-            q, k, v, out, out_grad, softmax_lse, scale, causal,
-            dq=q_grad, dk=k_grad, dv=v_grad, deterministic=deterministic,
-            cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
-            window_size_left=-1, window_size_right=-1
-        )
+        with _fa4_vmm_safe_alloc_ctx():
+            _flash_attn_4_bwd(
+                q, k, v, out, out_grad, softmax_lse, scale, causal,
+                dq=q_grad, dk=k_grad, dv=v_grad, deterministic=deterministic,
+                cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
+                window_size_left=-1, window_size_right=-1
+            )
     elif FLASH_ATTN_3:
         flash_attn_gpu.bwd(
             out_grad, q, k, v, out, softmax_lse, q_grad, k_grad, v_grad,
