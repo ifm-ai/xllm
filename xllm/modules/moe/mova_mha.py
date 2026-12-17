@@ -265,12 +265,12 @@ class MoVAttention(MultiheadAttention):
 
         # register muon params
         for w in (self.wq, self.wk):
-            register_muon(w, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
+            register_muon(w, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
         register_muon(
-            self.wv, layout="(n h d) m", fan_out="d", fan_in="m", h=self.n_kv_heads, d=self.head_dim, tp_dim=1
+            self.wv, layout="(n h d) m", fan_out="d", fan_in="m", h=self.n_kv_heads, d=self.head_dim, tp_dim=1, fan_out_override="h d"
         )
         if self.wr is not None:
-            register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
+            register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
         register_muon(self.wo, tp_dim=1)
 
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)

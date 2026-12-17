@@ -41,6 +41,21 @@ def test_any_norm(device, shape, norm):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("tall", [True, False])
+def test_first_step_rounding(device, tall):
+    # All entries are exact in bf16. With bf16 Gram products the first step's largest singular value
+    # goes from 1.6644 to 1.6894, past the next polynomial's unstable fixed point at 1.6830.
+    X = torch.eye(16, 8, device=device, dtype=torch.bfloat16)
+    X[:2, :2] = X.new_tensor([[-129, -149], [342, -328]])
+    X = (X if tall else X.mT.contiguous())[None]
+    out = newton_schulz(X)
+    assert torch.isfinite(out).all()
+    exact = polar(X)
+    err = ((out.double() - exact).norm() / exact.norm()).item()
+    assert err < 1e-2, f"{err:.3g} from U V^T"
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("shape", SHAPES)
 def test_scale_free(device, shape):
     X = momentum(shape, 1.0, device)

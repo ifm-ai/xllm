@@ -2,15 +2,22 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import json
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import copy
 import threading
 import numpy as np
+from logging import getLogger
 
 from xllm.data.dataset_streamer.dataset_streamer import DatasetStreamer
-from xllm.data.buffer_assembler.packer.packer import Packer
+from xllm.data.buffer_assembler.packer.packer import Packer, untrained_chunks, untrained_spans
 from xllm.data.data_types import Instance, PackedSeq
+
+logger = getLogger()
+
+# dataset -> (filename, line_num, repetition) -> token spans [start, end) of that line
+ConsumedSpans = Dict[str, Dict[Tuple[str, int, int], List[Tuple[int, int]]]]
 
 
 class BufferAssembler:
@@ -31,8 +38,17 @@ class BufferAssembler:
       - active_token_credits_state: per-source over-read credits captured
                               BEFORE the active slot's prefill.
       - popping_idx         : how far into the active slot we've consumed.
+      - popped_spans        : token spans of the sequences before popping_idx.
+                              Used only when the data mix changed.
+      - active_consumed_state: spans trained before a mix change that the streamers
+                              will still read again, captured BEFORE the active
+                              slot's prefill. Empty unless the mix changed.
+      - ds_budgets          : per-source budgets, in refill order, the slot was
+                              built with; different ones mean the mix changed.
       On reload we re-run one prefill+pack+shuffle synchronously (using the
       saved RNG state) to rebuild the active slot, then restore popping_idx.
+      When the data mix changed the rebuilt slot is a different one: its trained
+      spans are filtered out instead of skipped by position (_adapt_to_mix).
     """
 
     def __init__(
@@ -46,8 +62,13 @@ class BufferAssembler:
         max_consecutive_skips: int = 10000,
         world_rank: int = 0,
         world_size: int = 1,
+        drop_datasets: Sequence[str] = (),
     ):
         self.streamers = dataset_streamers
+        self.drop_datasets = set(drop_datasets)
+        in_mix = sorted(self.drop_datasets & set(self.streamers))
+        if in_mix:
+            raise ValueError(f"Datasets in both --data and --dataloader.drop_datasets: {in_mix}")
         self.streamer_iters = {ds: st.iter_raw() for ds, st in self.streamers.items()}
         self.packer = packer
         self.seq_len = int(seq_len)
@@ -75,6 +96,8 @@ class BufferAssembler:
         # many tokens. Future buffers subtract the credit from that source's
         # target before reading more records.
         self._token_credits: Dict[str, float] = {ds: 0.0 for ds in self.streamers}
+        # Trained spans to filter out when their line is read again; entries leave as they are met.
+        self._consumed: ConsumedSpans = {}
 
         # Double buffer owned here; Packer knows nothing about it.
         self._buffers: List[List[PackedSeq]] = [[], []]
@@ -97,6 +120,8 @@ class BufferAssembler:
         self._inactive_packer_state: Dict[str, Any] = {}
         self._active_token_credits_state: Dict[str, float] = {}
         self._inactive_token_credits_state: Dict[str, float] = {}
+        self._active_consumed_state: ConsumedSpans = {}
+        self._inactive_consumed_state: ConsumedSpans = {}
 
         self._timing_enabled = os.environ.get("XLLM_LOG_DATALOADER_TIMING", "0").lower() in {
             "1", "true", "yes", "on",
@@ -134,6 +159,7 @@ class BufferAssembler:
     ) -> Tuple[List[Instance], int]:
         streamer = self.streamers[ds]
         streamer_iter = self.streamer_iters[ds]
+        consumed = self._consumed.get(ds, {})
 
         instances: List[Instance] = []
         tokens_pushed = 0
@@ -157,8 +183,15 @@ class BufferAssembler:
             consecutive_skips = 0
             if ex.tokens is None:
                 raise RuntimeError(f"Dataset {ds!r} produced an instance without tokens")
-            instances.append(ex)
-            tokens_pushed += len(ex.tokens)
+            trained = consumed.pop((ex.filename, ex.line_num, ex.repetition), None) if consumed else None
+            if trained is None:
+                instances.append(ex)
+                tokens_pushed += len(ex.tokens)
+                continue
+            for a, b in untrained_spans(0, len(ex.tokens), trained):
+                mask = None if ex.target_mask is None else ex.target_mask[a:b]
+                instances.append(replace(ex, tokens=ex.tokens[a:b], target_mask=mask, token_start=a))
+                tokens_pushed += b - a
 
         return instances, tokens_pushed
 
@@ -263,6 +296,7 @@ class BufferAssembler:
         self._inactive_packer_state = self.packer.get_state()
         self._inactive_start_state = {ds: st.get_state() for ds, st in self.streamers.items()}
         self._inactive_token_credits_state = dict(self._token_credits)
+        self._inactive_consumed_state = copy.deepcopy(self._consumed)
         self._prefetch_pending = True
         if self._sync_refill:
             self._do_refill()
@@ -301,6 +335,7 @@ class BufferAssembler:
             self._active_rng_state = self._inactive_rng_state
             self._active_packer_state = self._inactive_packer_state
             self._active_token_credits_state = self._inactive_token_credits_state
+            self._active_consumed_state = self._inactive_consumed_state
             self._active = 1 - self._active
 
             active = self._active
@@ -323,32 +358,129 @@ class BufferAssembler:
                 "active_rng_state": self._active_rng_state,
                 "active_packer_state": self._active_packer_state,
                 "active_token_credits_state": self._active_token_credits_state,
+                "active_consumed_state": self._active_consumed_state,
                 "popping_idx": self._idxs[self._active],
+                "popped_spans": self._popped_spans(),
+                "ds_budgets": list(self.ds_budgets.items()),
             })
+
+    def _popped_spans(self) -> ConsumedSpans:
+        """Token spans of the active slot's popped sequences: what the model trained on since its refill."""
+        popped: ConsumedSpans = {}
+        active = self._active
+        for seq in self._buffers[active][:self._idxs[active]]:
+            for info in seq.src_infos or []:
+                if info.token_end - info.token_start < 2:
+                    continue  # a lone token at the sequence boundary: no next-token pair of this line
+                line = (info.filename, info.line_num, info.repetition)
+                popped.setdefault(info.dataset, {}).setdefault(line, []).append((info.token_start, info.token_end))
+        return popped
+
+    def _adapt_to_mix(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Fit a checkpoint to the current data mix; with the mix it was saved with, it is unchanged.
+
+        The datasets named in drop_datasets are removed. A dropped dataset leaves three things in the state: its streamer position, its tokenized chunks
+        pending in the packer (best-fit pending_chunks, simple-concat leftover_chunks) and its token credit.
+
+        With any change of the mix (a dataset dropped or added, other weights, order or buffer size) the active
+        slot is packed differently, so popping_idx no longer tells what was trained.
+        The kept datasets' trained spans (popped_spans) are filtered out of the data instead: here from the
+        pending chunks, and in the refills from the lines as they are read again. popping_idx restarts at 0.
+        """
+        start_state = state.get("active_start_state", {})
+        missing = sorted(ds for ds in start_state if ds not in self.streamers)
+        unnamed = [ds for ds in missing if ds not in self.drop_datasets]
+        if unnamed:
+            raise ValueError(
+                f"Datasets {unnamed} are in the checkpoint but not in --data {sorted(self.streamers)}. "
+                "Paths are compared as written: keep the checkpoint's spelling, or name the datasets in "
+                "--dataloader.drop_datasets to discard their position"
+            )
+        budgets = list(self.ds_budgets.items())
+        if not missing and state.get("ds_budgets", budgets) == budgets:
+            return state
+        if missing:
+            logger.warning(f"resume: dropping datasets {missing}; their saved position and pending chunks are discarded")
+
+        # trained spans the refills have not passed yet (an earlier mix change), then those of the active slot
+        consumed = {ds: dict(lines) for ds, lines in state.get("active_consumed_state", {}).items() if ds in self.streamers}
+        popping_idx = 0
+        if "popped_spans" in state:
+            for ds, lines in state["popped_spans"].items():
+                if ds in self.streamers:
+                    kept = consumed.setdefault(ds, {})
+                    for line, spans in lines.items():
+                        kept[line] = kept.get(line, []) + spans
+        elif state.get("popping_idx", 0) > 0:
+            popping_idx = state["popping_idx"]
+            logger.warning(
+                "resume: this checkpoint does not record which lines were trained, so some lines of the current "
+                "buffer will be skipped or repeated. To avoid it, first resume with the old --data and save a "
+                "checkpoint, then drop the datasets"
+            )
+
+        packer_state = dict(state.get("active_packer_state", {}))
+        for key in ("pending_chunks", "leftover_chunks"):
+            if key not in packer_state:
+                continue
+            chunks = []
+            pending_lines = set()
+            for chunk in packer_state[key]:
+                info = chunk[2]
+                if info.dataset not in self.streamers:
+                    continue
+                line = (info.filename, info.line_num, info.repetition)
+                trained = consumed.get(info.dataset, {}).get(line)
+                if trained is None:
+                    chunks.append(chunk)
+                else:
+                    chunks.extend(untrained_chunks(chunk, trained))
+                    pending_lines.add((info.dataset, line))
+            # a pending line was read before this slot and is not read again
+            for ds, line in pending_lines:
+                del consumed[ds][line]
+            packer_state[key] = chunks
+
+        return {
+            **state,
+            "active_start_state": {ds: st for ds, st in start_state.items() if ds in self.streamers},
+            "active_packer_state": packer_state,
+            "active_token_credits_state": {
+                ds: credit for ds, credit in state.get("active_token_credits_state", {}).items()
+                if ds in self.streamers
+            },
+            "active_consumed_state": {ds: lines for ds, lines in consumed.items() if lines},
+            "popping_idx": popping_idx,
+        }
 
     def set_state(self, state: Dict[str, Any]) -> None:
         self._wait_prefetch()
+        state = self._adapt_to_mix(state)
 
         # 1. Restore streamers to the start of the active slot's data.
         for ds, st_state in state.get("active_start_state", {}).items():
             self.streamers[ds].set_state(st_state)
+        # not the checkpoint's: it has no position for a dataset added since
+        active_start_state = {ds: st.get_state() for ds, st in self.streamers.items()}
         self.streamer_iters = {ds: st.iter_raw() for ds, st in self.streamers.items()}
 
         # 2. Restore tokenized chunks left pending before this refill, along
-        #    with source budget credits.
+        #    with source budget credits and the trained spans to filter out.
         self.packer.set_state(state.get("active_packer_state", {}))
         saved_credits = state.get("active_token_credits_state", {})
         self._token_credits = {ds: float(saved_credits.get(ds, 0.0)) for ds in self.streamers}
+        self._consumed = copy.deepcopy(state.get("active_consumed_state", {}))
 
         # 3. Rebuild the active slot synchronously, using the saved RNG state
         #    so the shuffle produces the same popping order.
         self._refill(rng_state=state.get("active_rng_state"))
         with self._state_lock:
             self._active = 1 - self._active  # make the just-filled slot active
-            self._active_start_state = state.get("active_start_state", {})
+            self._active_start_state = active_start_state
             self._active_rng_state = state.get("active_rng_state")
             self._active_packer_state = state.get("active_packer_state", {})
             self._active_token_credits_state = state.get("active_token_credits_state", {})
+            self._active_consumed_state = state.get("active_consumed_state", {})
 
             # 4. Restore exact popping position within the active slot.
             self._idxs[self._active] = state.get("popping_idx", 0)

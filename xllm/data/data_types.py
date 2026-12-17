@@ -17,6 +17,7 @@ class Instance:
     # Ready after Tokenizer. The packer performs the final x/y shift after packing.
     tokens: Optional[List[int]] = None
     target_mask: Optional[List[bool]] = None
+    token_start: int = 0  # offset of tokens[0] in the tokenized line; > 0 when its beginning was already trained
 
 
 @dataclass
@@ -26,6 +27,10 @@ class SourceInfo:
     filename: str       # actual JSONL file path
     line_num: int       # line number within that file
     is_truncation: bool = False  # True when a long doc was force-split across bins (BFP)
+    repetition: int = 0  # pass over the dataset this line was read in
+    # tokens [token_start, token_end) of the tokenized line
+    token_start: int = 0
+    token_end: int = 0
 
 @dataclass
 class PackedSeq:
