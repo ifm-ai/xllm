@@ -29,7 +29,7 @@ def build_optimizer(model: nn.Module, cfg: OptimConf, total_steps: int, param_dt
         optimizer = build_muon(model, cfg)
     else:
         optimizer = AdamW(
-            model.parameters(),
+            [p for p in model.parameters() if p.requires_grad],
             lr=cfg.adamw.lr,
             betas=(cfg.adamw.beta1, cfg.adamw.beta2),
             weight_decay=cfg.adamw.weight_decay,

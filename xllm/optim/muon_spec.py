@@ -198,8 +198,8 @@ def split_muon_params(model: nn.Module):
     up by name. Returns the Muon params, their specs and name patterns, and the AdamW params."""
     registered = {id(getattr(m, name)): (spec, name_pattern(f"{fqn}.{name}".lstrip(".")))
                   for fqn, m in model.named_modules() for name, spec in vars(m).get("muon_specs", {}).items()}
-    muon_params = [p for p in model.parameters() if id(p) in registered]
-    adamw_params = [p for p in model.parameters() if id(p) not in registered]
+    muon_params = [p for p in model.parameters() if p.requires_grad and id(p) in registered]
+    adamw_params = [p for p in model.parameters() if p.requires_grad and id(p) not in registered]
     specs = [registered[id(p)][0] for p in muon_params]
     names = [registered[id(p)][1] for p in muon_params]
     return muon_params, specs, names, adamw_params

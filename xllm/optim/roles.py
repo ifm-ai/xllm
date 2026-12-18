@@ -55,7 +55,7 @@ def param_groups(model: nn.Module, cfg: OptimConf, muon_params: List[nn.Paramete
     if mistagged:
         raise ValueError(f"roles: Muon steps these at optim.muon's values, so they must carry no role: {mistagged}")
 
-    untagged = [n for n, p in model.named_parameters() if role_of[id(p)] is None and id(p) not in muon_ids]
+    untagged = [n for n, p in model.named_parameters() if p.requires_grad and role_of[id(p)] is None and id(p) not in muon_ids]
     if untagged:
         logger.warning(f"roles: {len(untagged)} AdamW parameters have no role, so use the default optim.adamw group: {untagged[:5]} ...")
 

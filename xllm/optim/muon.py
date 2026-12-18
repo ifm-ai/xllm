@@ -278,6 +278,8 @@ class Muon(Optimizer):
     def _adamw_step(self, group: dict):
         """torch.optim.AdamW's update (foreach) on the group's params."""
         params = [p for p in group["params"] if p.grad is not None]
+        if not params:
+            return
         states = [self.state[p] for p in params]
         for p, state in zip(params, states):
             if "step" not in state:

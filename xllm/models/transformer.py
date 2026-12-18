@@ -8,6 +8,8 @@ from torch.utils.checkpoint import checkpoint
 from xllm.configuration import ConfStore
 from xllm.data.dataset_streamer.tokenizer import Tokenizer
 from xllm.modules.fused_ops import memory_efficient_dropout
+from xllm.modules.layer_norm import GroupLayerNorm
+from xllm.modules.rms_norm import GroupRMSNorm
 from xllm.modules.rotary_positional_embedding import RotaryEmbedding
 from xllm.modules.model_parallel import ParallelEmbedding
 from xllm.modules.context_parallel import gather_from_context_parallel_region
@@ -30,6 +32,26 @@ from xllm.models.blocks import (
 )
 from xllm.utils import get_init_fn
 from xllm.optim.roles import register_role
+
+
+def _freeze_preln_block_gains(layer: nn.Module, *, expect_affine: bool) -> None:
+    """Lock Pre-LN block norm gains (attention.norm, nffn.norm / moe.norm; NOT final_norm) to 1.0."""
+    frozen = 0
+    for sub_name in ("attention", "nffn", "moe"):
+        sub = getattr(layer, sub_name, None)
+        norm = getattr(sub, "norm", None) if sub is not None else None
+        weight = getattr(norm, "weight", None) if norm is not None else None
+        if weight is None:
+            continue
+        # GroupRMSNorm and GroupLayerNorm parameterize effective gain as (1.0 + weight), so 0.0 => gain 1.0.
+        if isinstance(norm, (GroupRMSNorm, GroupLayerNorm)):
+            weight.data.zero_()
+        else:
+            weight.data.fill_(1.0)
+        weight.requires_grad_(False)
+        frozen += 1
+    if expect_affine and frozen == 0:
+        raise RuntimeError(f"freeze_preln_gains=True found no Pre-LN norm weights on {type(layer).__name__}")
 
 
 class Transformer(XLLModel):
@@ -63,6 +85,8 @@ class Transformer(XLLModel):
             block_cls = TransformerBlock if layer_id < self.num_dense_layers else \
                 (TransformerMoVABlock if self.num_values > 0 else TransformerMoEBlock)
             layer = block_cls(cfg, layer_id)
+            if cfg.freeze_preln_gains:
+                _freeze_preln_block_gains(layer, expect_affine=cfg.norm_affine)
             self.layers.append(wrap(layer))
 
         self.output = wrap(TransformerOutputLayer(cfg))

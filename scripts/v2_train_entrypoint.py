@@ -122,6 +122,8 @@ SUPPORTED_KNOB_KEYS: frozenset[str] = frozenset(
         "cooldown_frac",
         "optimizer",
         "schedule",
+        "init_std",
+        "freeze_preln_gains",
     }
 )
 
@@ -340,6 +342,22 @@ def resolve_train_config(
                     f"but {label} implies wd={cand:.8g}"
                 )
 
+    init_std: float | None = None
+    if "init_std" in knob_diff:
+        raw_init_std = knob_diff["init_std"]
+        if type(raw_init_std) not in (int, float):
+            raise ValueError(f"knob_diff['init_std'] must be numeric (not bool), got {raw_init_std!r}")
+        init_std = float(raw_init_std)
+        if not math.isfinite(init_std) or init_std < 1e-4 or init_std > 1.0:
+            raise ValueError(f"knob_diff['init_std'] must be finite in [1e-4, 1.0], got {raw_init_std!r}")
+
+    freeze_preln_gains = False
+    if "freeze_preln_gains" in knob_diff:
+        raw_freeze = knob_diff["freeze_preln_gains"]
+        if type(raw_freeze) is not bool:
+            raise ValueError(f"knob_diff['freeze_preln_gains'] must be bool, got {raw_freeze!r}")
+        freeze_preln_gains = raw_freeze
+
     embed_mult = float(knob_diff.get("m_emb", math.sqrt(n_layers / 6.0)))
     d_tokens_total = global_batch * seq_len * steps
     tpp_tot = d_tokens_total / float(n_tot_raw)
@@ -389,6 +407,7 @@ def resolve_train_config(
         "--model.init_embed_std", f"{DEFAULT_INIT_EMBED_STD:.6g}",
         "--model.init_logits_std", f"{DEFAULT_INIT_LOGITS_STD:.6g}",
         "--model.init_mode", "gaussian",
+        "--model.freeze_preln_gains", "true" if freeze_preln_gains else "false",
         "--model.layernorm_eps", "1e-5",
         "--model.layernorm_num_groups", "1",
         "--model.layerwise_ckpt", "false",
@@ -432,6 +451,9 @@ def resolve_train_config(
         "--wandb_name", wandb_name,
         "--wandb_project", wandb_project,
     ]
+
+    if init_std is not None:
+        train_args.extend(["--model.init_std", f"{init_std:.8g}"])
 
     if schedule_knob == "wsd":
         train_args.extend([
@@ -492,6 +514,8 @@ def resolve_train_config(
         "seed": seed,
         "optimizer": optimizer_knob,
         "schedule": schedule_knob,
+        "init_std": init_std,
+        "freeze_preln_gains": freeze_preln_gains,
         "n_tot_params": n_tot_raw,
     }
     return meta, train_args
@@ -562,11 +586,7 @@ def _parse_health_row(row: dict[str, Any], n_layers: int) -> dict[str, Any]:
             g_body_sq += fv * fv
             continue
 
-        if k.startswith("weight_norms/") and (
-            k.endswith("/norm/gain_rms")
-            or k.endswith("/norm/rms")
-            or k in ("weight_norms/final_norm/gain_rms", "weight_norms/final_norm/rms")
-        ):
+        if re.match(r"^weight_norms/layer_\d+/(attention|mlp)/norm/(?:gain_rms|rms)$", k):
             norm_scales.append(fv)
             continue
 
