@@ -735,6 +735,27 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
     if not any(_finite(rec.get("w_body_frob")) is not None for rec in by_step.values()):
         raise RuntimeError(f"Training produced no measured health weight norms (w_body_frob) in {dump_dir}")
 
+    if meta.get("freeze_preln_gains"):
+        norm_means = [
+            _finite(rec.get("rms_norm_scale_mean"))
+            for rec in by_step.values()
+            if rec.get("rms_norm_scale_mean") is not None
+        ]
+        norm_maxs = [
+            _finite(rec.get("rms_norm_scale_max"))
+            for rec in by_step.values()
+            if rec.get("rms_norm_scale_max") is not None
+        ]
+        if not norm_means or not norm_maxs:
+            raise RuntimeError(
+                f"freeze_preln_gains=True produced no measured Pre-LN rms_norm_scale_mean/max in {dump_dir}"
+            )
+        for val in (*norm_means, *norm_maxs):
+            if val is None or abs(val - 1.0) > 1e-6:
+                raise RuntimeError(
+                    f"freeze_preln_gains=True invariant violated: observed Pre-LN gain {val!r} != 1.0 in {dump_dir}"
+                )
+
     return [by_step[s] for s in sorted(by_step)]
 
 

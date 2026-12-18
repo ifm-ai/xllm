@@ -302,6 +302,8 @@ class ModelConf(Config):
                 f'model.init_std must be finite and >= 0, got {self.init_std}'
 
         if self.freeze_preln_gains:
+            assert self.arch == 'transformer', 'model.freeze_preln_gains is only supported for model.arch=transformer'
+            assert self.apply_rmsnorm, 'model.freeze_preln_gains requires model.apply_rmsnorm=true'
             assert self.ddp_backend == 'fsdp2', 'model.freeze_preln_gains requires model.ddp_backend=fsdp2'
             assert not self.fused_block, 'model.freeze_preln_gains is not supported with fused_block=True'
 

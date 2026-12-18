@@ -36,10 +36,14 @@ from xllm.optim.roles import register_role
 
 def _freeze_preln_block_gains(layer: nn.Module, *, expect_affine: bool) -> None:
     """Lock Pre-LN block norm gains (attention.norm, nffn.norm / moe.norm; NOT final_norm) to 1.0."""
+    expected = 0
     frozen = 0
     for sub_name in ("attention", "nffn", "moe"):
         sub = getattr(layer, sub_name, None)
-        norm = getattr(sub, "norm", None) if sub is not None else None
+        if sub is None:
+            continue
+        expected += 1
+        norm = getattr(sub, "norm", None)
         weight = getattr(norm, "weight", None) if norm is not None else None
         if weight is None:
             continue
@@ -50,8 +54,11 @@ def _freeze_preln_block_gains(layer: nn.Module, *, expect_affine: bool) -> None:
             weight.data.fill_(1.0)
         weight.requires_grad_(False)
         frozen += 1
-    if expect_affine and frozen == 0:
-        raise RuntimeError(f"freeze_preln_gains=True found no Pre-LN norm weights on {type(layer).__name__}")
+    if expect_affine and (expected == 0 or frozen != expected):
+        raise RuntimeError(
+            f"freeze_preln_gains=True expected {expected} Pre-LN norm weights on {type(layer).__name__}, "
+            f"froze {frozen}"
+        )
 
 
 class Transformer(XLLModel):
