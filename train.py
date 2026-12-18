@@ -5,11 +5,14 @@ from dataclasses import dataclass
 from logging import getLogger
 from pathlib import Path
 import gc
+import hashlib
 import os
 import json
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.distributed.checkpoint as dist_ckpt
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from xllm.config import (
     TokenizerConf,
@@ -58,6 +61,7 @@ from xllm.utils import (
 )
 from xllm.models import build_model
 from xllm.optim import build_optimizer, rescale_grads, restore_optimizer_config
+from xllm.optim.optimizer import filter_optimizer_state_for_model, restore_fork_optimizer_config
 from xllm.monitor import GPUMonitor, Timings
 from xllm.metrics import MetricLogger, build_mlogger
 from xllm.health_metrics import HealthMetricCollector
@@ -79,6 +83,108 @@ class State:
     scale: float
     scale_updates: int
     clip_cumulative: int
+
+
+def _dtensor_or_local_sq_l2(tensor: torch.Tensor) -> torch.Tensor:
+    """Compute local squared-L2 contribution (float64 on tensor's device) normalized by replica count."""
+    if isinstance(tensor, DTensor):
+        replica_count = 1
+        for mesh_dim, placement in enumerate(tensor.placements):
+            if isinstance(placement, Replicate):
+                replica_count *= tensor.device_mesh.size(mesh_dim)
+            elif not isinstance(placement, Shard):
+                raise RuntimeError(f"Unsupported DTensor placement for invariance check: {placement}")
+        local = tensor.to_local().detach()
+        sq = local.to(torch.float64).square().sum()
+        if replica_count > 1:
+            sq = sq / float(replica_count)
+        return sq
+    local = tensor.detach()
+    sq = local.to(torch.float64).square().sum()
+    if dist.is_available() and dist.is_initialized():
+        sq = sq / float(dist.get_world_size())
+    return sq
+
+
+@torch.no_grad()
+def _compute_readout_invariance_snapshot(model) -> Dict[str, Any]:
+    """Compute exact global SHA-256 and float64 L2 norm of the frozen readout projection weight."""
+    out_mod = getattr(model, "output", None)
+    out_proj = getattr(out_mod, "output", None) if out_mod is not None else None
+    out_weight = getattr(out_proj, "weight", None) if out_proj is not None else None
+    if out_weight is None:
+        raise RuntimeError("freeze_readout=True could not locate model.output.output.weight")
+    if out_weight.requires_grad:
+        raise RuntimeError("freeze_readout=True invariant violated: model.output.output.weight.requires_grad is True")
+
+    local = out_weight.to_local().detach() if isinstance(out_weight, DTensor) else out_weight.detach()
+    raw_bytes = local.contiguous().reshape(-1).view(torch.uint8).cpu().numpy().tobytes()
+    local_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    sq_tensor = _dtensor_or_local_sq_l2(out_weight)
+
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(sq_tensor, op=dist.ReduceOp.SUM)
+        digests: List[str] = [""] * dist.get_world_size()
+        dist.all_gather_object(digests, local_sha256)
+    else:
+        digests = [local_sha256]
+
+    global_sha256 = hashlib.sha256("\n".join(digests).encode("ascii")).hexdigest()
+    return {
+        "sha256": global_sha256,
+        "l2": math.sqrt(max(0.0, float(sq_tensor.item()))),
+        "numel": int(out_weight.numel()),
+    }
+
+
+@torch.no_grad()
+def _summarize_loaded_optim_state(optimizer) -> Dict[str, Any]:
+    """Summarize populated optimizer state tensors across ranks to verify base optimizer reload."""
+    all_params = [p for g in optimizer.param_groups for p in g["params"]]
+    n_trainable = len(all_params)
+    n_loaded = 0
+    n_muon_momentum = 0
+    n_adamw_moments = 0
+    adamw_max_step = 0.0
+    muon_mom_sq = None
+    adamw_exp_avg_sq_sum = None
+
+    for p in all_params:
+        st = optimizer.state.get(p)
+        if not st:
+            continue
+        n_loaded += 1
+        if "momentum" in st and torch.is_tensor(st["momentum"]):
+            n_muon_momentum += 1
+            sq = _dtensor_or_local_sq_l2(st["momentum"])
+            muon_mom_sq = sq if muon_mom_sq is None else muon_mom_sq + sq
+        if "exp_avg" in st and torch.is_tensor(st["exp_avg"]):
+            n_adamw_moments += 1
+            sq = _dtensor_or_local_sq_l2(st["exp_avg"])
+            adamw_exp_avg_sq_sum = sq if adamw_exp_avg_sq_sum is None else adamw_exp_avg_sq_sum + sq
+        if "step" in st:
+            sv = float(st["step"].item()) if torch.is_tensor(st["step"]) else float(st["step"])
+            if sv > adamw_max_step:
+                adamw_max_step = sv
+
+    device = all_params[0].device if all_params else torch.device("cpu")
+    if muon_mom_sq is None:
+        muon_mom_sq = torch.zeros((), dtype=torch.float64, device=device)
+    if adamw_exp_avg_sq_sum is None:
+        adamw_exp_avg_sq_sum = torch.zeros((), dtype=torch.float64, device=device)
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(muon_mom_sq, op=dist.ReduceOp.SUM)
+        dist.all_reduce(adamw_exp_avg_sq_sum, op=dist.ReduceOp.SUM)
+
+    return {
+        "n_trainable_params": n_trainable,
+        "n_loaded_optim_state_params": n_loaded,
+        "n_muon_momentum_params": n_muon_momentum,
+        "muon_momentum_l2": math.sqrt(max(0.0, float(muon_mom_sq.item()))),
+        "n_adamw_moment_params": n_adamw_moments,
+        "adamw_exp_avg_l2": math.sqrt(max(0.0, float(adamw_exp_avg_sq_sum.item()))),
+        "adamw_max_step": adamw_max_step,
+    }
 
 
 def manual_seed(cfg: TrainerConf):
@@ -364,16 +470,38 @@ def main(cfg: TrainerConf):
         del reloaded_model_state_dict
         logger.info("Reloaded base model.")
 
+        if cfg.model.freeze_readout:
+            assert not model.output.output.weight.requires_grad, (
+                "freeze_readout=True lost requires_grad=False after reloading base model"
+            )
+
         if cfg.reload_base_optim_state:
             assert base_optim_path is not None, base_optim_path
             logger.info(f"Reloading base optimizer checkpoint from {base_optim_path} ...")
             if cfg.dcp_for_optimizer:
                 reloaded_optim_state_dict = get_sharded_optimizer_state(model, optimizer, cfg.dcp_for_optimizer)
+                expected_group_params = [list(g["params"]) for g in reloaded_optim_state_dict["param_groups"]]
                 dist_ckpt.load(reloaded_optim_state_dict, checkpoint_id=base_optim_path, process_group=hsdp_group)
+                filter_optimizer_state_for_model(reloaded_optim_state_dict, expected_group_params)
             else:
                 reloaded_optim_state_dict = torch.load(base_optim_path, map_location="cpu", weights_only=True)
             set_sharded_optimizer_state(model, optimizer, reloaded_optim_state_dict, cfg.dcp_for_optimizer)
             del reloaded_optim_state_dict
+            restore_fork_optimizer_config(optimizer, scheduler, cfg.optim)
+            fork_optim_summary = _summarize_loaded_optim_state(optimizer)
+            logger.info(f"Reloaded base optimizer state summary: {fork_optim_summary}")
+            if fork_optim_summary["n_loaded_optim_state_params"] == 0:
+                raise RuntimeError(
+                    f"reload_base_optim_state=True loaded 0 optimizer state tensors from {base_optim_path}"
+                )
+            if cfg.slurm.is_master:
+                fork_verif_path = Path(cfg.dump_dir) / "fork_resume_verification.json"
+                fork_verif_payload = {
+                    "base_model_dir": str(cfg.base_model_dir),
+                    "reload_base_optim_state": True,
+                    **fork_optim_summary,
+                }
+                fork_verif_path.write_text(json.dumps(fork_verif_payload, sort_keys=True, indent=2) + "\n")
 
     if cfg.optim.optimizer == "muon":
         restore_optimizer_config(optimizer, cfg.optim)
@@ -381,6 +509,14 @@ def main(cfg: TrainerConf):
         # keeps the newly constructed schedule, including its warmup LR.
         for group, lr in zip(optimizer.param_groups, scheduler.get_last_lr()):
             group["lr"] = lr
+
+    readout_init_snapshot = None
+    if cfg.model.freeze_readout:
+        readout_init_snapshot = _compute_readout_invariance_snapshot(model)
+        logger.info(
+            f"freeze_readout=True initial readout snapshot: "
+            f"sha256={readout_init_snapshot['sha256']}, l2={readout_init_snapshot['l2']:.10f}"
+        )
 
     # check gpu nodes
     check_cluster(
@@ -713,6 +849,34 @@ def main(cfg: TrainerConf):
 
     # end of training
     logger.info(f"Reached {cfg.steps} steps.")
+    if cfg.model.freeze_readout:
+        assert readout_init_snapshot is not None
+        out_weight = model.output.output.weight
+        if out_weight.grad is not None:
+            raise RuntimeError("freeze_readout=True invariant violated: readout weight received non-None grad")
+        readout_final_snapshot = _compute_readout_invariance_snapshot(model)
+        l2_delta = abs(readout_final_snapshot["l2"] - readout_init_snapshot["l2"])
+        hash_equal = readout_final_snapshot["sha256"] == readout_init_snapshot["sha256"]
+        invariance_payload = {
+            "freeze_readout": True,
+            "init_sha256": readout_init_snapshot["sha256"],
+            "final_sha256": readout_final_snapshot["sha256"],
+            "hash_equal": hash_equal,
+            "init_l2": readout_init_snapshot["l2"],
+            "final_l2": readout_final_snapshot["l2"],
+            "l2_delta": l2_delta,
+            "numel": readout_final_snapshot["numel"],
+            "steps_completed": int(state.step),
+        }
+        if cfg.slurm.is_master:
+            inv_path = Path(cfg.dump_dir) / "readout_invariance.json"
+            inv_path.write_text(json.dumps(invariance_payload, sort_keys=True, indent=2) + "\n")
+        logger.info(f"freeze_readout=True post-run invariance: {invariance_payload}")
+        if not hash_equal or l2_delta != 0.0:
+            raise RuntimeError(
+                f"freeze_readout=True invariant violated: readout weight changed "
+                f"(hash_equal={hash_equal}, l2_delta={l2_delta!r})"
+            )
     data_iterator.close()
     checkpointer.close()
     for mlogger in mloggers.values():

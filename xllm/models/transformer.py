@@ -61,6 +61,32 @@ def _freeze_preln_block_gains(layer: nn.Module, *, expect_affine: bool) -> None:
         )
 
 
+def _freeze_readout_weight(output_layer: nn.Module, embed: nn.Module, cfg: ModelConf) -> None:
+    """Lock readout/output projection weight (output.output.weight) with requires_grad=False; fail closed if tied."""
+    if getattr(cfg, "tie_word_embeddings", False):
+        raise RuntimeError("freeze_readout=True is forbidden when embeddings are tied")
+    out_proj = getattr(output_layer, "output", None)
+    out_weight = getattr(out_proj, "weight", None) if out_proj is not None else None
+    if out_weight is None:
+        raise RuntimeError(
+            f"freeze_readout=True could not locate readout weight on {type(output_layer).__name__}"
+        )
+    embed_weight = getattr(embed, "weight", None)
+    if embed_weight is not None:
+        if out_weight is embed_weight:
+            raise RuntimeError("freeze_readout=True is forbidden when readout weight is tied to embeddings")
+        try:
+            out_ptr = out_weight.untyped_storage().data_ptr()
+            emb_ptr = embed_weight.untyped_storage().data_ptr()
+        except Exception:
+            out_ptr, emb_ptr = 0, 0
+        if out_ptr != 0 and out_ptr == emb_ptr:
+            raise RuntimeError(
+                "freeze_readout=True is forbidden when readout weight shares storage with embeddings"
+            )
+    out_weight.requires_grad_(False)
+
+
 class Transformer(XLLModel):
     def __init__(self, cfg: ModelConf, tokenizer: Tokenizer):
         super().__init__(cfg, tokenizer)
@@ -96,7 +122,10 @@ class Transformer(XLLModel):
                 _freeze_preln_block_gains(layer, expect_affine=cfg.norm_affine)
             self.layers.append(wrap(layer))
 
-        self.output = wrap(TransformerOutputLayer(cfg))
+        output_layer = TransformerOutputLayer(cfg)
+        if cfg.freeze_readout:
+            _freeze_readout_weight(output_layer, embed, cfg)
+        self.output = wrap(output_layer)
 
     def forward(
         self,

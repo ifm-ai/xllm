@@ -1,4 +1,5 @@
-"""CPU unit tests for v2 causal knobs: init_std and freeze_preln_gains.
+"""CPU unit tests for v2 causal knobs: init_std, freeze_preln_gains, d_model=384, n_layers,
+freeze_readout, save_checkpoint_every, resume_from_run_id, and resume_from_step.
 
 Runnable via pytest (`PYTHONPATH=. pytest -q tests/test_v2_knobs.py`) or standalone
 (`PYTHONNOUSERSITE=1 PYTHONPATH=. python3 tests/test_v2_knobs.py`).
@@ -9,20 +10,32 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
-from torch import nn
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
 
 import scripts.v2_train_entrypoint as ep
 from xllm.config import AdamWConf, AdamWRoleConf, ModelConf, MuonConf, OptimConf
-from xllm.models.transformer import Transformer
+from xllm.models.transformer import Transformer, _freeze_readout_weight
 from xllm.optim import build_optimizer
+from xllm.optim.lr_scheduler import build_lr_fn
 from xllm.optim.muon import build_muon
 from xllm.optim.muon_spec import split_muon_params
+from xllm.optim.optimizer import filter_optimizer_state_for_model, restore_fork_optimizer_config
+from xllm.utils import (
+    get_model_state,
+    get_sharded_optimizer_state,
+    set_model_state,
+    set_sharded_optimizer_state,
+)
 
 
 _MODEL_BASE = dict(
@@ -117,18 +130,21 @@ def test_init_std_scales_body_weights_and_preserves_embed_logits() -> None:
 
 
 def test_freeze_preln_gains_model_config_guards() -> None:
-    """ModelConf rejects freeze_preln_gains=True on unsupported architectures/backends/norms."""
+    """ModelConf rejects freeze_preln_gains=True and freeze_readout=True on unsupported configs."""
     for bad_kwargs in (
         {"arch": "gekko", "freeze_preln_gains": True, "apply_rmsnorm": True},
         {"arch": "transformer", "freeze_preln_gains": True, "apply_rmsnorm": False},
         {"arch": "transformer", "freeze_preln_gains": True, "ddp_backend": "fsdp1"},
         {"arch": "transformer", "freeze_preln_gains": True, "fused_block": True, "causal_attn_backend": "xattn"},
+        {"arch": "gekko", "freeze_readout": True},
+        {"arch": "transformer", "freeze_readout": True, "ddp_backend": "fsdp1"},
     ):
+        raised = False
         try:
             ModelConf(**(_MODEL_BASE | bad_kwargs))
-            raise AssertionError(f"Expected AssertionError for {bad_kwargs}")
         except AssertionError:
-            pass
+            raised = True
+        assert raised, f"Expected AssertionError for {bad_kwargs}"
 
 
 def test_freeze_preln_gains_params_and_optimizers_adamw_and_muon() -> None:
@@ -390,6 +406,557 @@ def test_v2_train_entrypoint_knobs_health_regex_and_freeze_invariant() -> None:
             assert "freeze_preln_gains=True invariant violated" in str(exc)
 
 
+def _make_fake_ckpt(runs_root: Path, run_id: str, step: int, *, include_optim: bool = True, include_cfg: bool = True) -> Path:
+    ckpt = runs_root / run_id / "train_output" / "checkpoints" / f"checkpoint_{step:08d}"
+    (ckpt / "sharded_model.tp00").mkdir(parents=True, exist_ok=True)
+    if include_optim:
+        (ckpt / "optimizer.tp00").mkdir(parents=True, exist_ok=True)
+    if include_cfg:
+        (ckpt / "config.json").write_text('{"steps": 10}\n', encoding="utf-8")
+    return ckpt
+
+
+def test_d_model_384_and_n_layers_override_and_bounds() -> None:
+    """d_model=384 and n_layers in [2, 64] resolve architecture, param count, and embed_mult."""
+    meta384, args384 = ep.resolve_train_config(
+        {"d_model": 384, "train_steps": 10},
+        nproc=8,
+        nnodes=1,
+        dump_dir=Path("/tmp/d"),
+        wandb_entity="mbzuai-llm",
+        wandb_project="test",
+        wandb_name="test",
+    )
+    assert meta384["d_model"] == 384
+    assert meta384["n_layers"] == 6
+    assert meta384["ffn_hidden_dim"] == 1024
+    assert meta384["num_heads"] == 3
+    assert meta384["num_kv_heads"] == 3
+    assert math.isclose(meta384["m_emb"], 1.0, rel_tol=1e-12)
+    assert args384[args384.index("--model.model_dim") + 1] == "384"
+    assert args384[args384.index("--model.num_layers") + 1] == "6"
+    assert args384[args384.index("--model.ffn_hidden_dim") + 1] == "1024"
+    assert args384[args384.index("--model.num_heads") + 1] == "3"
+    assert args384[args384.index("--model.num_kv_heads") + 1] == "3"
+
+    # Override n_layers=8 on d_model=384: keeps (384, 1024, 3, 3), updates param count & embed_mult.
+    meta384_l8, args384_l8 = ep.resolve_train_config(
+        {"d_model": 384, "n_layers": 8, "train_steps": 10},
+        nproc=8,
+        nnodes=1,
+        dump_dir=Path("/tmp/d"),
+        wandb_entity="mbzuai-llm",
+        wandb_project="test",
+        wandb_name="test",
+    )
+    assert meta384_l8["n_layers"] == 8
+    assert meta384_l8["ffn_hidden_dim"] == 1024
+    assert meta384_l8["num_heads"] == 3
+    assert meta384_l8["num_kv_heads"] == 3
+    assert math.isclose(meta384_l8["m_emb"], math.sqrt(8.0 / 6.0), rel_tol=1e-12)
+    assert meta384_l8["n_tot_params"] > meta384["n_tot_params"]
+    assert args384_l8[args384_l8.index("--model.num_layers") + 1] == "8"
+    assert args384_l8[args384_l8.index("--model.embed_multiplier") + 1] == f"{math.sqrt(8.0 / 6.0):.6f}"
+
+    # Bounds & strict int checks for n_layers and d_model.
+    for bad in (
+        {"n_layers": 1},
+        {"n_layers": 65},
+        {"n_layers": 0},
+        {"n_layers": -4},
+        {"n_layers": True},
+        {"n_layers": False},
+        {"n_layers": 8.0},
+        {"n_layers": "8"},
+        {"d_model": True},
+        {"d_model": 512},
+    ):
+        raised = False
+        try:
+            ep.resolve_train_config(
+                bad,
+                nproc=8,
+                nnodes=1,
+                dump_dir=Path("/tmp/d"),
+                wandb_entity="mbzuai-llm",
+                wandb_project="test",
+                wandb_name="test",
+            )
+        except ValueError:
+            raised = True
+        assert raised, f"Should have rejected {bad}"
+
+
+def test_freeze_readout_tied_fail_closed_optimizers_and_fsdp2() -> None:
+    """freeze_readout rejects tied embeddings, excludes output weight from AdamW/Muon, and survives FSDP2."""
+    # Tied embeddings must fail closed.
+    model_untied = _build_transformer(freeze_readout=False)
+    model_untied.output.output.weight = model_untied.embed.weight
+    raised = False
+    try:
+        _freeze_readout_weight(model_untied.output, model_untied.embed, ModelConf(**(_MODEL_BASE | {"freeze_readout": True})))
+    except RuntimeError as exc:
+        raised = "tied" in str(exc)
+    assert raised, "Expected RuntimeError for tied embeddings"
+
+    # Shared storage (same underlying storage, distinct Parameter) must also fail closed.
+    model_shared = _build_transformer(freeze_readout=False)
+    model_shared.output.output.weight = torch.nn.Parameter(model_shared.embed.weight.detach())
+    raised = False
+    try:
+        _freeze_readout_weight(model_shared.output, model_shared.embed, ModelConf(**(_MODEL_BASE | {"freeze_readout": True})))
+    except RuntimeError as exc:
+        raised = "storage" in str(exc) or "tied" in str(exc)
+    assert raised, "Expected RuntimeError for shared storage embeddings"
+
+    # AdamW: output.output.weight is frozen & absent from optimizer; final_norm and embed still update.
+    m_adam = _build_transformer(freeze_readout=True)
+    ro_w = m_adam.output.output.weight
+    ro_init = ro_w.detach().clone()
+    assert ro_w.requires_grad is False
+    assert m_adam.embed.weight.requires_grad is True
+    assert m_adam.output.final_norm.weight.requires_grad is True
+
+    opt_adam, _ = build_optimizer(
+        m_adam,
+        OptimConf(optimizer="adamw", adamw=AdamWConf(lr=0.1, weight_decay=0.5), warmup=0, scheduler="constant"),
+        total_steps=10,
+        param_dtype="fp32",
+    )
+    adam_ids = {id(p) for g in opt_adam.param_groups for p in g["params"]}
+    assert id(ro_w) not in adam_ids
+    assert id(m_adam.embed.weight) in adam_ids
+    assert id(m_adam.output.final_norm.weight) in adam_ids
+
+    for p in m_adam.parameters():
+        if p.requires_grad:
+            p.grad = torch.ones_like(p)
+    opt_adam.step()
+    assert ro_w.grad is None
+    assert torch.equal(ro_w, ro_init)
+    assert not torch.equal(m_adam.output.final_norm.weight, torch.zeros_like(m_adam.output.final_norm.weight))
+
+    # Muon with roles: readout role group omitted, output weight unchanged after AdamW role steps.
+    m_muon = _build_transformer(freeze_readout=True)
+    mesh = _OneRankMesh()
+    for p in m_muon.parameters():
+        p.device_mesh = mesh
+    ro_m = m_muon.output.output.weight
+    ro_m_init = ro_m.detach().clone()
+    muon_params, _, _, adamw_params = split_muon_params(m_muon)
+    assert id(ro_m) not in {id(p) for p in (*muon_params, *adamw_params)}
+    opt_cfg_muon = OptimConf(
+        optimizer="muon",
+        muon=MuonConf(lr=0.05, weight_decay=0.5, per_head=False),
+        adamw=AdamWConf(
+            lr=0.05,
+            weight_decay=0.5,
+            embed=AdamWRoleConf(lr=0.05, weight_decay=0.0),
+            hidden_vector=AdamWRoleConf(lr=0.05, weight_decay=0.5),
+            final_norm=AdamWRoleConf(lr=0.05, weight_decay=0.5),
+            readout=AdamWRoleConf(lr=0.05, weight_decay=0.5),
+        ),
+        warmup=0,
+        scheduler="constant",
+    )
+    with _cpu_empty_patch():
+        opt_muon = build_muon(m_muon, opt_cfg_muon)
+        roles_present = [g.get("role") for g in opt_muon.param_groups]
+        assert "readout" not in roles_present
+        assert "final_norm" in roles_present
+        assert "embed" in roles_present
+        assert id(ro_m) not in {id(p) for g in opt_muon.param_groups for p in g["params"]}
+        for p in m_muon.parameters():
+            if p.requires_grad:
+                p.grad = torch.ones_like(p)
+        with torch.no_grad():
+            for group in opt_muon.param_groups:
+                if group["algorithm"] != "muon":
+                    opt_muon._adamw_step(group)
+        assert ro_m.grad is None
+        assert torch.equal(ro_m, ro_m_init)
+
+    # FSDP2 fully_shard + DCP partial optimizer reload (parent freeze_readout=False -> fork freeze_readout=True).
+    with tempfile.TemporaryDirectory() as td:
+        dist.init_process_group(
+            backend="gloo",
+            init_method=f"file://{td}/pg",
+            rank=0,
+            world_size=1,
+        )
+        try:
+            fsdp_mesh = init_device_mesh("cpu", (1,))
+
+            def _make_fsdp(freeze_ro: bool, opt_kind: str, lr: float, wd: float):
+                m = _build_transformer(freeze_readout=freeze_ro)
+                for i in range(len(m.layers)):
+                    m.layers[i] = fully_shard(m.layers[i], mesh=fsdp_mesh)
+                m.output = fully_shard(m.output, mesh=fsdp_mesh)
+                m = fully_shard(m, mesh=fsdp_mesh)
+                if opt_kind == "muon":
+                    ocfg = OptimConf(
+                        optimizer="muon",
+                        muon=MuonConf(lr=lr, weight_decay=wd, per_head=False),
+                        adamw=AdamWConf(
+                            lr=0.002,
+                            weight_decay=0.01,
+                            embed=AdamWRoleConf(lr=0.032, weight_decay=0.0),
+                            hidden_vector=AdamWRoleConf(lr=0.016, weight_decay=0.0),
+                            final_norm=AdamWRoleConf(lr=0.002, weight_decay=0.0),
+                            readout=AdamWRoleConf(lr=0.004, weight_decay=0.0),
+                        ),
+                        warmup=0,
+                        scheduler="wsd",
+                        wsd_decay_duration_steps=10,
+                        wsd_decay_style="linear",
+                        lr_end_ratio=0.0,
+                    )
+                else:
+                    ocfg = OptimConf(
+                        optimizer="adamw",
+                        adamw=AdamWConf(lr=lr, weight_decay=wd),
+                        warmup=0,
+                        scheduler="wsd",
+                        wsd_decay_duration_steps=10,
+                        wsd_decay_style="linear",
+                        lr_end_ratio=0.0,
+                    )
+                with _cpu_empty_patch():
+                    opt, sched = build_optimizer(m, ocfg, total_steps=10, param_dtype="fp32")
+                return m, opt, sched, ocfg
+
+            for opt_kind in ("muon", "adamw"):
+                parent_m, parent_opt, _, _ = _make_fsdp(False, opt_kind, lr=0.02, wd=0.1)
+                for p in parent_m.parameters():
+                    if p.requires_grad:
+                        p.grad = torch.full_like(p, 0.25)
+                with torch.no_grad():
+                    if opt_kind == "muon":
+                        for g in parent_opt.param_groups:
+                            if g["algorithm"] == "muon":
+                                for p in g["params"]:
+                                    parent_opt.state[p]["momentum"] = torch.full_like(p, 2.5, dtype=torch.float32)
+                            else:
+                                parent_opt._adamw_step(g)
+                    else:
+                        parent_opt.step()
+
+                ckpt_dir = Path(td) / f"ckpt_{opt_kind}"
+                dcp.save(get_model_state(parent_m, full_state=False), checkpoint_id=ckpt_dir / "model")
+                dcp.save(get_sharded_optimizer_state(parent_m, parent_opt, True), checkpoint_id=ckpt_dir / "optim")
+
+                fork_m, fork_opt, fork_sched, fork_cfg = _make_fsdp(True, opt_kind, lr=0.007, wd=0.33)
+                assert fork_m.output.output.weight.requires_grad is False
+
+                msd = get_model_state(fork_m, full_state=False)
+                dcp.load(msd, checkpoint_id=ckpt_dir / "model")
+                set_model_state(fork_m, msd, full_state=False)
+                assert fork_m.output.output.weight.requires_grad is False
+                assert torch.equal(
+                    fork_m.output.output.weight.to_local(),
+                    parent_m.output.output.weight.to_local(),
+                )
+
+                osd = get_sharded_optimizer_state(fork_m, fork_opt, True)
+                expected_groups = [list(g["params"]) for g in osd["param_groups"]]
+                dcp.load(osd, checkpoint_id=ckpt_dir / "optim")
+                filter_optimizer_state_for_model(osd, expected_groups)
+                set_sharded_optimizer_state(fork_m, fork_opt, osd, True)
+                restore_fork_optimizer_config(fork_opt, fork_sched, fork_cfg)
+
+                assert fork_m.output.output.weight not in fork_opt.state
+                trainable = [p for g in fork_opt.param_groups for p in g["params"]]
+                assert len(fork_opt.state) == len(trainable)
+                if opt_kind == "muon":
+                    assert math.isclose(fork_opt.param_groups[0]["lr"], 0.007, rel_tol=1e-12)
+                    assert math.isclose(fork_opt.param_groups[0]["weight_decay"], 0.33, rel_tol=1e-12)
+                    sample_p = fork_opt.param_groups[0]["params"][0]
+                    assert torch.equal(
+                        fork_opt.state[sample_p]["momentum"].to_local(),
+                        torch.full_like(sample_p.to_local(), 2.5, dtype=torch.float32),
+                    )
+                else:
+                    assert math.isclose(fork_opt.param_groups[0]["lr"], 0.007, rel_tol=1e-12)
+                    assert math.isclose(fork_opt.param_groups[0]["weight_decay"], 0.33, rel_tol=1e-12)
+                    sample_p = fork_opt.param_groups[0]["params"][0]
+                    assert "exp_avg" in fork_opt.state[sample_p]
+                    assert float(fork_opt.state[sample_p]["step"].item()) == 1.0
+        finally:
+            dist.destroy_process_group()
+
+
+def test_save_checkpoint_every_and_resume_validation_and_fork_schedules() -> None:
+    """Validate save_checkpoint_every, resume_from_run_id/step containment & traversal rejection, and fork schedules."""
+    # save_checkpoint_every maps to --dump_freq with --keep_n_last_checkpoints -1 and gcd log_freq.
+    meta_ckpt, args_ckpt = ep.resolve_train_config(
+        {"d_model": 384, "n_layers": 8, "train_steps": 1000, "save_checkpoint_every": 12},
+        nproc=8,
+        nnodes=1,
+        dump_dir=Path("/tmp/d"),
+        wandb_entity="mbzuai-llm",
+        wandb_project="test",
+        wandb_name="test",
+    )
+    assert meta_ckpt["save_checkpoint_every"] == 12
+    assert meta_ckpt["dump_freq"] == 12
+    assert args_ckpt[args_ckpt.index("--dump_freq") + 1] == "12"
+    assert args_ckpt[args_ckpt.index("--keep_n_last_checkpoints") + 1] == "-1"
+    log_freq = int(args_ckpt[args_ckpt.index("--log_freq") + 1])
+    eval_freq = int(args_ckpt[args_ckpt.index("--eval_freq") + 1])
+    assert 12 % log_freq == 0
+    assert eval_freq % log_freq == 0
+
+    for bad_save in (0, -5, 10_000_001, True, False, 10.0, "10"):
+        raised = False
+        try:
+            ep.resolve_train_config(
+                {"save_checkpoint_every": bad_save},
+                nproc=8,
+                nnodes=1,
+                dump_dir=Path("/tmp/d"),
+                wandb_entity="mbzuai-llm",
+                wandb_project="test",
+                wandb_name="test",
+            )
+        except ValueError:
+            raised = True
+        assert raised, f"Should have rejected save_checkpoint_every={bad_save!r}"
+
+    # freeze_readout strict bool rejection.
+    for bad_ro in (1, 0, "true", "false", None):
+        raised = False
+        try:
+            ep.resolve_train_config(
+                {"freeze_readout": bad_ro},
+                nproc=8,
+                nnodes=1,
+                dump_dir=Path("/tmp/d"),
+                wandb_entity="mbzuai-llm",
+                wandb_project="test",
+                wandb_name="test",
+            )
+        except ValueError:
+            raised = True
+        assert raised, f"Should have rejected freeze_readout={bad_ro!r}"
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "sealed_target"
+        root.mkdir()
+        outside = Path(td) / "outside_run"
+        _make_fake_ckpt(outside.parent, "outside_run", 10)
+        ckpt10 = _make_fake_ckpt(root, "parent_run_a", 10)
+        _make_fake_ckpt(root, "parent_run_a", 20)
+
+        # Valid explicit step fork with WSD cooldown_frac=1.0 -> warmup=0, lr_end_ratio=0.0, linear decay lr -> 0.
+        meta_fork, args_fork = ep.resolve_train_config(
+            {
+                "d_model": 384,
+                "n_layers": 8,
+                "train_steps": 10,
+                "resume_from_run_id": "parent_run_a",
+                "resume_from_step": 10,
+                "freeze_readout": True,
+                "schedule": "wsd",
+                "cooldown_frac": 1.0,
+                "lr": 0.01,
+            },
+            nproc=8,
+            nnodes=1,
+            dump_dir=root / "fork_run_b" / "train_output",
+            wandb_entity="mbzuai-llm",
+            wandb_project="test",
+            wandb_name="test",
+            sealed_runs_root=root,
+            current_run_id="fork_run_b",
+        )
+        assert meta_fork["warmup"] == 0
+        assert meta_fork["cool"] == 10
+        assert meta_fork["lr_end_ratio"] == 0.0
+        assert meta_fork["freeze_readout"] is True
+        assert meta_fork["resume_from_run_id"] == "parent_run_a"
+        assert meta_fork["resume_from_step"] == 10
+        assert args_fork[args_fork.index("--base_model_dir") + 1] == str(ckpt10.resolve())
+        assert args_fork[args_fork.index("--reload_base_optim_state") + 1] == "true"
+        assert args_fork[args_fork.index("--optim.warmup") + 1] == "0"
+        assert args_fork[args_fork.index("--optim.lr_end_ratio") + 1] == "0"
+        assert args_fork[args_fork.index("--optim.wsd_decay_duration_steps") + 1] == "10"
+        assert args_fork[args_fork.index("--model.freeze_readout") + 1] == "true"
+
+        # Verify actual lr_wsd schedule decays linearly from 1.0*lr to 0.0 over 10 steps.
+        wsd_fn = build_lr_fn(
+            OptimConf(
+                optimizer="muon",
+                warmup=0,
+                scheduler="wsd",
+                wsd_decay_duration_steps=10,
+                wsd_decay_style="linear",
+                lr_end_ratio=0.0,
+            ),
+            total_steps=10,
+        )
+        for s in range(11):
+            assert math.isclose(wsd_fn(s), 1.0 - s / 10.0, abs_tol=1e-12), (s, wsd_fn(s))
+
+        # Omitting resume_from_step resolves latest completed checkpoint (step 20); constant schedule holds lr.
+        meta_const, args_const = ep.resolve_train_config(
+            {
+                "train_steps": 10,
+                "resume_from_run_id": "parent_run_a",
+                "schedule": "constant",
+                "lr": 0.005,
+                "wd": 0.2,
+            },
+            nproc=8,
+            nnodes=1,
+            dump_dir=root / "fork_const" / "train_output",
+            wandb_entity="mbzuai-llm",
+            wandb_project="test",
+            wandb_name="test",
+            sealed_runs_root=root,
+            current_run_id="fork_const",
+        )
+        assert meta_const["resume_from_step"] == 20
+        assert meta_const["warmup"] == 0
+        assert args_const[args_const.index("--optim.warmup") + 1] == "0"
+        const_fn = build_lr_fn(OptimConf(optimizer="muon", warmup=0, scheduler="constant"), total_steps=10)
+        assert all(const_fn(s) == 1.0 for s in range(11))
+
+        # Symlink attack inside sealed_runs_root must fail closed.
+        os.symlink(outside, root / "symlink_parent")
+        for bad_knobs in (
+            {"resume_from_step": 10},  # missing resume_from_run_id
+            {"resume_from_run_id": "../outside_run"},
+            {"resume_from_run_id": "parent_run_a/train_output"},
+            {"resume_from_run_id": "/etc/passwd"},
+            {"resume_from_run_id": "bad;rm -rf /"},
+            {"resume_from_run_id": "UPPERCASE"},
+            {"resume_from_run_id": ""},
+            {"resume_from_run_id": 123},
+            {"resume_from_run_id": "fork_run_b"},  # self-resume
+            {"resume_from_run_id": "nonexistent_run", "resume_from_step": 10},
+            {"resume_from_run_id": "parent_run_a", "resume_from_step": 99},  # missing step
+            {"resume_from_run_id": "parent_run_a", "resume_from_step": 0},
+            {"resume_from_run_id": "parent_run_a", "resume_from_step": True},
+            {"resume_from_run_id": "symlink_parent", "resume_from_step": 10},
+        ):
+            raised = False
+            try:
+                ep.resolve_train_config(
+                    bad_knobs,
+                    nproc=8,
+                    nnodes=1,
+                    dump_dir=root / "fork_run_b" / "train_output",
+                    wandb_entity="mbzuai-llm",
+                    wandb_project="test",
+                    wandb_name="test",
+                    sealed_runs_root=root,
+                    current_run_id="fork_run_b",
+                )
+            except ValueError:
+                raised = True
+            assert raised, f"Should have rejected {bad_knobs!r}"
+
+        # Missing optimizer.tp00 in checkpoint must fail closed.
+        _make_fake_ckpt(root, "no_optim_run", 10, include_optim=False)
+        raised = False
+        try:
+            ep.resolve_train_config(
+                {"resume_from_run_id": "no_optim_run", "resume_from_step": 10},
+                nproc=8,
+                nnodes=1,
+                dump_dir=root / "fork_run_b" / "train_output",
+                wandb_entity="mbzuai-llm",
+                wandb_project="test",
+                wandb_name="test",
+                sealed_runs_root=root,
+                current_run_id="fork_run_b",
+            )
+        except ValueError:
+            raised = True
+        assert raised, "Should have rejected checkpoint missing optimizer.tp00"
+
+
+def test_collect_telemetry_freeze_readout_and_fork_invariants() -> None:
+    """collect_telemetry_records enforces readout invariance & fork optimizer verification fail-closed."""
+    with tempfile.TemporaryDirectory() as td:
+        dump = Path(td)
+        (dump / "metrics.train.jsonl").write_text(json.dumps({"step": 2, "loss": 5.0, "gnorm": 1.0}) + "\n")
+        (dump / "metrics.optim.jsonl").write_text(json.dumps({"step": 2, "lr": 1e-3, "avg_loss": 5.0, "g_norm": 1.0}) + "\n")
+        (dump / "metrics.eval.jsonl").write_text(json.dumps({"global_step": 2, "ppl/dom.jsonl": 100.0}) + "\n")
+        (dump / "metrics.health.jsonl").write_text(
+            json.dumps({"global_step": 1, "weight_norms/layer_000/attention/q_proj/l2": 10.0, "weight_norms/output/l2": 123.45}) + "\n"
+            + json.dumps({"global_step": 2, "weight_norms/layer_000/attention/q_proj/l2": 10.5, "weight_norms/output/l2": 123.45}) + "\n"
+        )
+        base_meta = {
+            "steps": 2,
+            "batch_size": 128,
+            "seq_len": 2048,
+            "wd": 0.04,
+            "d_model": 384,
+            "n_layers": 1,
+            "vocab_size": 32256,
+            "tpp": 0.1,
+            "m_emb": 1.0,
+            "n_eq": 0.1,
+            "freeze_readout": True,
+            "resume_from_run_id": "parent_a",
+        }
+        sha = "a" * 64
+        # Missing readout_invariance.json -> fail closed.
+        raised = False
+        try:
+            ep.collect_telemetry_records(dump, base_meta)
+        except RuntimeError:
+            raised = True
+        assert raised
+
+        (dump / "readout_invariance.json").write_text(
+            json.dumps({
+                "freeze_readout": True,
+                "init_sha256": sha,
+                "final_sha256": sha,
+                "hash_equal": True,
+                "init_l2": 123.45,
+                "final_l2": 123.45,
+                "l2_delta": 0.0,
+                "steps_completed": 2,
+            })
+        )
+        # Missing fork_resume_verification.json -> fail closed.
+        raised = False
+        try:
+            ep.collect_telemetry_records(dump, base_meta)
+        except RuntimeError:
+            raised = True
+        assert raised
+
+        (dump / "fork_resume_verification.json").write_text(
+            json.dumps({"reload_base_optim_state": True, "n_loaded_optim_state_params": 10})
+        )
+        recs = ep.collect_telemetry_records(dump, base_meta)
+        assert len(recs) == 2
+
+        # Perturb l2_delta -> fail closed.
+        (dump / "readout_invariance.json").write_text(
+            json.dumps({
+                "freeze_readout": True,
+                "init_sha256": sha,
+                "final_sha256": "b" * 64,
+                "hash_equal": False,
+                "init_l2": 123.45,
+                "final_l2": 123.46,
+                "l2_delta": 0.01,
+                "steps_completed": 2,
+            })
+        )
+        raised = False
+        try:
+            ep.collect_telemetry_records(dump, base_meta)
+        except RuntimeError as exc:
+            raised = "freeze_readout=True invariant violated" in str(exc)
+        assert raised
+
+
 if __name__ == "__main__":
     for fn in (
         test_init_std_scales_body_weights_and_preserves_embed_logits,
@@ -397,6 +964,10 @@ if __name__ == "__main__":
         test_freeze_preln_gains_params_and_optimizers_adamw_and_muon,
         test_freeze_preln_gains_preserved_across_fsdp2_fully_shard,
         test_v2_train_entrypoint_knobs_health_regex_and_freeze_invariant,
+        test_d_model_384_and_n_layers_override_and_bounds,
+        test_freeze_readout_tied_fail_closed_optimizers_and_fsdp2,
+        test_save_checkpoint_every_and_resume_validation_and_fork_schedules,
+        test_collect_telemetry_freeze_readout_and_fork_invariants,
     ):
         fn()
         print(f"PASS: {fn.__name__}")

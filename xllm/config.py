@@ -233,6 +233,7 @@ class ModelConf(Config):
     memory_efficient_norm: bool = False  # Whether to use norm output for backward to save activation memory. Unsupported by 'cub' timestep norm backend.
     norm_affine: bool = True  # Enable learnable scaling in attention/FFN input norms (plus bias for LayerNorm).
     freeze_preln_gains: bool = False  # Lock Pre-LN block norm gains (attention/FFN/MoE input norms, NOT final_norm) to 1.0 with requires_grad=False.
+    freeze_readout: bool = False  # Lock readout/output projection weight (output.output.weight) with requires_grad=False.
     timenorm_eps: float = 1e-5  # Used in timestep decay normalization.
     layernorm_eps: float = 1e-5
     rmsnorm_eps: float = 1e-6
@@ -306,6 +307,10 @@ class ModelConf(Config):
             assert self.apply_rmsnorm, 'model.freeze_preln_gains requires model.apply_rmsnorm=true'
             assert self.ddp_backend == 'fsdp2', 'model.freeze_preln_gains requires model.ddp_backend=fsdp2'
             assert not self.fused_block, 'model.freeze_preln_gains is not supported with fused_block=True'
+
+        if self.freeze_readout:
+            assert self.arch == 'transformer', 'model.freeze_readout is only supported for model.arch=transformer'
+            assert self.ddp_backend == 'fsdp2', 'model.freeze_readout requires model.ddp_backend=fsdp2'
 
         if self.num_kv_heads is not None:
             assert self.num_heads % self.num_kv_heads == 0

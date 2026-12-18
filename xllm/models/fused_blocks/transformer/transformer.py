@@ -595,7 +595,7 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
             final_norm_w_grad,
             final_norm_b_grad,
             None,  # norm_local_groups
-            wo_grad,
+            wo_grad if ctx.needs_input_grad[6] else None,
             None,  # stream_norm_eps
             None,  # apply rmsnorm
             None,  # gather before norm

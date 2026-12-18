@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import runpy
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -116,6 +117,7 @@ SUPPORTED_KNOB_KEYS: frozenset[str] = frozenset(
         "tpp",
         "m_emb",
         "d_model",
+        "n_layers",
         "vocab_size",
         "seed",
         "train_steps",
@@ -124,13 +126,140 @@ SUPPORTED_KNOB_KEYS: frozenset[str] = frozenset(
         "schedule",
         "init_std",
         "freeze_preln_gains",
+        "freeze_readout",
+        "save_checkpoint_every",
+        "resume_from_run_id",
+        "resume_from_step",
     }
 )
 
 PINNED_DENSE_ARCHS: dict[int, tuple[int, int, int, int, int]] = {
+    384: (384, 6, 1024, 3, 3),
     768: (768, 12, 2048, 6, 6),
     1280: (1280, 24, 3584, 10, 10),
 }
+
+_RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}\Z", re.ASCII)
+_CKPT_DIR_RE = re.compile(r"^checkpoint_(\d+)\Z", re.ASCII)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
+
+
+def _reject_symlink_components(path: Path) -> None:
+    cur = Path("/") if path.is_absolute() else Path(".")
+    for part in path.parts:
+        if part in {"/", ""}:
+            continue
+        cur = cur / part
+        if os.path.lexists(cur):
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Symlink component forbidden in path: {cur}")
+
+
+def _check_contained_dir(path: Path, root_real: Path, label: str) -> Path:
+    _reject_symlink_components(path)
+    if not os.path.lexists(path):
+        raise ValueError(f"{label} does not exist: {path}")
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{label} must be a regular non-symlink directory: {path}")
+    real = Path(os.path.realpath(path))
+    if not real.is_relative_to(root_real):
+        raise ValueError(f"{label} escapes trusted sealed runs root: {real}")
+    return real
+
+
+def _check_contained_file(path: Path, root_real: Path, label: str) -> Path:
+    _reject_symlink_components(path)
+    if not os.path.lexists(path):
+        raise ValueError(f"{label} does not exist: {path}")
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} must be a regular non-symlink file: {path}")
+    real = Path(os.path.realpath(path))
+    if not real.is_relative_to(root_real):
+        raise ValueError(f"{label} escapes trusted sealed runs root: {real}")
+    return real
+
+
+def _resolve_resume_checkpoint_dir(
+    sealed_runs_root: Path,
+    resume_from_run_id: str,
+    resume_from_step: int | None,
+    *,
+    current_run_id: str | None = None,
+) -> tuple[Path, int]:
+    """Resolve a parent run checkpoint strictly inside the trusted sealed runs root (fail-closed)."""
+    if not isinstance(resume_from_run_id, str) or not _RUN_ID_RE.match(resume_from_run_id):
+        raise ValueError(
+            f"knob_diff['resume_from_run_id'] must match {_RUN_ID_RE.pattern!r}, got {resume_from_run_id!r}"
+        )
+    if current_run_id is not None and resume_from_run_id == current_run_id:
+        raise ValueError(
+            f"knob_diff['resume_from_run_id'] cannot match current run_id {current_run_id!r}"
+        )
+    if resume_from_step is not None:
+        if type(resume_from_step) is not int or resume_from_step < 1 or resume_from_step > 10_000_000:
+            raise ValueError(
+                f"knob_diff['resume_from_step'] must be int in [1, 10000000], got {resume_from_step!r}"
+            )
+
+    _reject_symlink_components(sealed_runs_root)
+    if not os.path.lexists(sealed_runs_root):
+        raise ValueError(f"sealed_runs_root does not exist: {sealed_runs_root}")
+    st_root = os.lstat(sealed_runs_root)
+    if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+        raise ValueError(f"sealed_runs_root must be a regular directory: {sealed_runs_root}")
+    runs_root_real = Path(os.path.realpath(sealed_runs_root))
+
+    parent_run_dir = sealed_runs_root / resume_from_run_id
+    parent_real = _check_contained_dir(parent_run_dir, runs_root_real, "resume parent run dir")
+    if parent_real.parent != runs_root_real:
+        raise ValueError(
+            f"resume parent run dir must be a direct sibling under {runs_root_real}: {parent_real}"
+        )
+
+    checkpoints_dir = parent_run_dir / "train_output" / "checkpoints"
+    _check_contained_dir(checkpoints_dir, runs_root_real, "resume checkpoints dir")
+
+    if resume_from_step is not None:
+        ckpt_dir = checkpoints_dir / f"checkpoint_{resume_from_step:08d}"
+        resolved_step = resume_from_step
+    else:
+        candidates: list[tuple[int, Path]] = []
+        for entry in checkpoints_dir.iterdir():
+            m = _CKPT_DIR_RE.match(entry.name)
+            if not m:
+                continue
+            st_ent = os.lstat(entry)
+            if stat.S_ISLNK(st_ent.st_mode) or not stat.S_ISDIR(st_ent.st_mode):
+                continue
+            cfg_file = entry / "config.json"
+            if os.path.lexists(cfg_file):
+                st_cfg = os.lstat(cfg_file)
+                if not stat.S_ISLNK(st_cfg.st_mode) and stat.S_ISREG(st_cfg.st_mode):
+                    candidates.append((int(m.group(1)), entry))
+        if not candidates:
+            raise ValueError(
+                f"No completed checkpoints found in {checkpoints_dir} for resume_from_run_id={resume_from_run_id!r}"
+            )
+        candidates.sort(key=lambda pair: pair[0])
+        resolved_step, ckpt_dir = candidates[-1]
+
+    ckpt_real = _check_contained_dir(ckpt_dir, runs_root_real, "resume checkpoint dir")
+    _check_contained_file(ckpt_dir / "config.json", runs_root_real, "resume checkpoint config.json")
+
+    sharded_model = ckpt_dir / "sharded_model.tp00"
+    full_model = ckpt_dir / "full_model.tp00"
+    if os.path.lexists(sharded_model):
+        _check_contained_dir(sharded_model, runs_root_real, "resume checkpoint sharded_model.tp00")
+    elif os.path.lexists(full_model):
+        _check_contained_dir(full_model, runs_root_real, "resume checkpoint full_model.tp00")
+    else:
+        raise ValueError(f"Resume checkpoint missing model weights dir in {ckpt_dir}")
+
+    _check_contained_dir(ckpt_dir / "optimizer.tp00", runs_root_real, "resume checkpoint optimizer.tp00")
+    return ckpt_real, resolved_step
 
 
 def _dense_arch_for_d_model(d_model: int) -> tuple[int, int, int, int, int]:
@@ -207,8 +336,10 @@ def resolve_train_config(
     wandb_entity: str,
     wandb_project: str,
     wandb_name: str,
+    sealed_runs_root: Path | None = None,
+    current_run_id: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Map validated knob_diff onto the pinned Dense-135M/570M config and build train.py CLI argv."""
+    """Map validated knob_diff onto the pinned Dense-384/768/1280 config and build train.py CLI argv."""
     if not isinstance(knob_diff, dict):
         raise ValueError("knob_diff must be a dict")
     unsupported = sorted(set(knob_diff.keys()) - SUPPORTED_KNOB_KEYS)
@@ -219,8 +350,18 @@ def resolve_train_config(
         )
 
     world_size = max(1, nproc * nnodes)
-    d_model = int(knob_diff.get("d_model", 768))
-    d, n_layers, h_e, h, kv = _dense_arch_for_d_model(d_model)
+    raw_d_model = knob_diff.get("d_model", 768)
+    if type(raw_d_model) is not int:
+        raise ValueError(f"knob_diff['d_model'] must be int, got {raw_d_model!r}")
+    d, n_layers, h_e, h, kv = _dense_arch_for_d_model(raw_d_model)
+
+    if "n_layers" in knob_diff:
+        raw_n_layers = knob_diff["n_layers"]
+        if type(raw_n_layers) is not int or raw_n_layers < 2 or raw_n_layers > 64:
+            raise ValueError(
+                f"knob_diff['n_layers'] must be int in [2, 64], got {raw_n_layers!r}"
+            )
+        n_layers = raw_n_layers
 
     vocab_size = int(knob_diff.get("vocab_size", DEFAULT_VOCAB_SIZE))
     if vocab_size != DEFAULT_VOCAB_SIZE:
@@ -276,20 +417,63 @@ def resolve_train_config(
         )
     cooldown_frac = float(knob_diff.get("cooldown_frac", DEFAULT_COOLDOWN_FRAC)) if schedule_knob == "wsd" else 0.0
 
+    if "resume_from_step" in knob_diff and "resume_from_run_id" not in knob_diff:
+        raise ValueError("knob_diff['resume_from_step'] requires knob_diff['resume_from_run_id']")
+
+    resume_from_run_id: str | None = None
+    resume_from_step: int | None = None
+    resume_ckpt_dir: Path | None = None
+    if "resume_from_run_id" in knob_diff:
+        raw_resume_run = knob_diff["resume_from_run_id"]
+        if not isinstance(raw_resume_run, str) or not _RUN_ID_RE.match(raw_resume_run):
+            raise ValueError(
+                f"knob_diff['resume_from_run_id'] must match {_RUN_ID_RE.pattern!r}, got {raw_resume_run!r}"
+            )
+        resume_from_run_id = raw_resume_run
+        if "resume_from_step" in knob_diff:
+            raw_resume_step = knob_diff["resume_from_step"]
+            if type(raw_resume_step) is not int or raw_resume_step < 1 or raw_resume_step > 10_000_000:
+                raise ValueError(
+                    f"knob_diff['resume_from_step'] must be int in [1, 10000000], got {raw_resume_step!r}"
+                )
+            resume_from_step = raw_resume_step
+        if sealed_runs_root is None:
+            raise ValueError("resume_from_run_id requires sealed_runs_root")
+        resume_ckpt_dir, resume_from_step = _resolve_resume_checkpoint_dir(
+            sealed_runs_root,
+            resume_from_run_id,
+            resume_from_step,
+            current_run_id=current_run_id,
+        )
+    is_fork = resume_ckpt_dir is not None
+
+    save_checkpoint_every: int | None = None
+    if "save_checkpoint_every" in knob_diff:
+        raw_save_every = knob_diff["save_checkpoint_every"]
+        if type(raw_save_every) is not int or raw_save_every < 1 or raw_save_every > 10_000_000:
+            raise ValueError(
+                f"knob_diff['save_checkpoint_every'] must be int in [1, 10000000], got {raw_save_every!r}"
+            )
+        save_checkpoint_every = raw_save_every
+
     # Warmup / cooldown / eval / dump / health frequencies (matching setup.py invariants)
     if steps == DEFAULT_STEPS:
-        warmup = 240
+        warmup = 0 if is_fork else 240
         cool = int(round(steps * cooldown_frac)) if schedule_knob == "wsd" else 0
         eval_freq = 600
         log_freq = 25
         health_log_freq = 25
-        dump_freq = 9600 if steps - cool == 9600 else max(log_freq, ((steps - cool) // log_freq) * log_freq)
-        if dump_freq <= 0 or dump_freq > steps:
+        s_cool = steps - cool
+        if s_cool == 9600:
+            dump_freq = 9600
+        elif s_cool >= log_freq:
+            dump_freq = (s_cool // log_freq) * log_freq
+        else:
             dump_freq = steps
         valid_n_batches = DEFAULT_VALID_N_BATCHES
     elif steps <= 100:
         # Short / 20-step smoke cadence (matches setup.py smoke_specs)
-        warmup = min(2, max(1, steps // 10))
+        warmup = 0 if is_fork else min(2, max(1, steps // 10))
         if schedule_knob != "wsd" or cooldown_frac == 0.0:
             cool = 0
         else:
@@ -300,7 +484,7 @@ def resolve_train_config(
         dump_freq = steps
         valid_n_batches = min(DEFAULT_VALID_N_BATCHES, 16)
     else:
-        warmup = max(1, int(round(0.02 * steps)))
+        warmup = 0 if is_fork else max(1, int(round(0.02 * steps)))
         cool = min(max(0, steps - warmup), int(round(steps * cooldown_frac))) if schedule_knob == "wsd" else 0
         log_freq = 25 if steps % 25 == 0 else (10 if steps % 10 == 0 else 1)
         health_log_freq = log_freq
@@ -313,6 +497,14 @@ def resolve_train_config(
 
     if warmup > steps - cool:
         warmup = max(0, steps - cool)
+
+    if save_checkpoint_every is not None:
+        dump_freq = save_checkpoint_every
+        log_freq = math.gcd(log_freq, dump_freq)
+        if eval_freq > 0:
+            log_freq = math.gcd(log_freq, eval_freq)
+
+    lr_end_ratio = 0.0 if (is_fork and schedule_knob == "wsd") else DEFAULT_ALPHA_MIN
 
     # LR & WD resolution (require explicit lr for adamw; fail-closed on conflicting wd / tau_epoch / n_eq)
     if xllm_optimizer == "adamw" and "lr" not in knob_diff:
@@ -357,6 +549,13 @@ def resolve_train_config(
         if type(raw_freeze) is not bool:
             raise ValueError(f"knob_diff['freeze_preln_gains'] must be bool, got {raw_freeze!r}")
         freeze_preln_gains = raw_freeze
+
+    freeze_readout = False
+    if "freeze_readout" in knob_diff:
+        raw_freeze_ro = knob_diff["freeze_readout"]
+        if type(raw_freeze_ro) is not bool:
+            raise ValueError(f"knob_diff['freeze_readout'] must be bool, got {raw_freeze_ro!r}")
+        freeze_readout = raw_freeze_ro
 
     embed_mult = float(knob_diff.get("m_emb", math.sqrt(n_layers / 6.0)))
     d_tokens_total = global_batch * seq_len * steps
@@ -408,6 +607,7 @@ def resolve_train_config(
         "--model.init_logits_std", f"{DEFAULT_INIT_LOGITS_STD:.6g}",
         "--model.init_mode", "gaussian",
         "--model.freeze_preln_gains", "true" if freeze_preln_gains else "false",
+        "--model.freeze_readout", "true" if freeze_readout else "false",
         "--model.layernorm_eps", "1e-5",
         "--model.layernorm_num_groups", "1",
         "--model.layerwise_ckpt", "false",
@@ -433,7 +633,7 @@ def resolve_train_config(
         "--optim.adamw.beta2", "0.98",
         "--optim.adamw.epsilon", "1e-08",
         "--optim.clip", "1.0",
-        "--optim.lr_end_ratio", f"{DEFAULT_ALPHA_MIN:.6g}",
+        "--optim.lr_end_ratio", f"{lr_end_ratio:.6g}",
         "--optim.optimizer", xllm_optimizer,
         "--optim.scheduler", schedule_knob,
         "--optim.warmup", str(warmup),
@@ -454,6 +654,12 @@ def resolve_train_config(
 
     if init_std is not None:
         train_args.extend(["--model.init_std", f"{init_std:.8g}"])
+
+    if resume_ckpt_dir is not None:
+        train_args.extend([
+            "--base_model_dir", str(resume_ckpt_dir),
+            "--reload_base_optim_state", "true",
+        ])
 
     if schedule_knob == "wsd":
         train_args.extend([
@@ -516,6 +722,12 @@ def resolve_train_config(
         "schedule": schedule_knob,
         "init_std": init_std,
         "freeze_preln_gains": freeze_preln_gains,
+        "freeze_readout": freeze_readout,
+        "save_checkpoint_every": save_checkpoint_every,
+        "dump_freq": dump_freq,
+        "resume_from_run_id": resume_from_run_id,
+        "resume_from_step": resume_from_step,
+        "lr_end_ratio": lr_end_ratio,
         "n_tot_params": n_tot_raw,
     }
     return meta, train_args
@@ -756,6 +968,100 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
                     f"freeze_preln_gains=True invariant violated: observed Pre-LN gain {val!r} != 1.0 in {dump_dir}"
                 )
 
+    if meta.get("freeze_readout"):
+        inv_path = dump_dir / "readout_invariance.json"
+        if not inv_path.is_file():
+            raise RuntimeError(
+                f"freeze_readout=True missing readout invariance proof {inv_path}"
+            )
+        try:
+            inv = json.loads(inv_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"freeze_readout=True unreadable readout invariance proof {inv_path}: {exc}"
+            ) from exc
+        if not isinstance(inv, dict) or inv.get("freeze_readout") is not True:
+            raise RuntimeError(f"freeze_readout=True malformed invariance proof in {inv_path}")
+        init_sha = inv.get("init_sha256")
+        final_sha = inv.get("final_sha256")
+        if (
+            not isinstance(init_sha, str)
+            or not _SHA256_RE.match(init_sha)
+            or not isinstance(final_sha, str)
+            or not _SHA256_RE.match(final_sha)
+        ):
+            raise RuntimeError(f"freeze_readout=True invalid sha256 in {inv_path}")
+        init_l2 = _finite(inv.get("init_l2"))
+        final_l2 = _finite(inv.get("final_l2"))
+        l2_delta = _finite(inv.get("l2_delta"))
+        if init_l2 is None or final_l2 is None or l2_delta is None or init_l2 <= 0.0:
+            raise RuntimeError(f"freeze_readout=True missing/invalid readout L2 norm in {inv_path}")
+        if (
+            inv.get("hash_equal") is not True
+            or init_sha != final_sha
+            or l2_delta != 0.0
+            or final_l2 != init_l2
+        ):
+            raise RuntimeError(
+                f"freeze_readout=True invariant violated: readout weight changed "
+                f"(hash_equal={inv.get('hash_equal')}, l2_delta={l2_delta!r}) in {dump_dir}"
+            )
+        if inv.get("steps_completed") != final_step:
+            raise RuntimeError(
+                f"freeze_readout=True invariance proof steps_completed={inv.get('steps_completed')!r} "
+                f"!= final_step={final_step} in {inv_path}"
+            )
+
+        w_heads = [
+            _finite(rec.get("w_head_frob"))
+            for rec in by_step.values()
+            if rec.get("w_head_frob") is not None
+        ]
+        if not w_heads or any(v is None for v in w_heads):
+            raise RuntimeError(
+                f"freeze_readout=True produced no measured w_head_frob health norms in {dump_dir}"
+            )
+        valid_heads = [v for v in w_heads if v is not None]
+        if max(valid_heads) - min(valid_heads) != 0.0:
+            raise RuntimeError(
+                f"freeze_readout=True invariant violated: health w_head_frob drifted "
+                f"({min(valid_heads)}..{max(valid_heads)}) in {dump_dir}"
+            )
+        tol = 1e-4 * max(1.0, init_l2)
+        if abs(valid_heads[0] - init_l2) > tol:
+            raise RuntimeError(
+                f"freeze_readout=True health w_head_frob={valid_heads[0]} inconsistent with "
+                f"invariance proof init_l2={init_l2} in {dump_dir}"
+            )
+        for rec in by_step.values():
+            g_head = _finite(rec.get("g_head_frob"))
+            if g_head is not None and g_head != 0.0:
+                raise RuntimeError(
+                    f"freeze_readout=True invariant violated: non-zero g_head_frob={g_head} at step {rec.get('step')}"
+                )
+
+    if meta.get("resume_from_run_id"):
+        fork_verif_path = dump_dir / "fork_resume_verification.json"
+        if not fork_verif_path.is_file():
+            raise RuntimeError(
+                f"resume_from_run_id={meta['resume_from_run_id']!r} missing fork_resume_verification.json in {dump_dir}"
+            )
+        try:
+            fork_verif = json.loads(fork_verif_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Unreadable fork_resume_verification.json in {dump_dir}: {exc}"
+            ) from exc
+        if (
+            not isinstance(fork_verif, dict)
+            or fork_verif.get("reload_base_optim_state") is not True
+            or type(fork_verif.get("n_loaded_optim_state_params")) is not int
+            or fork_verif["n_loaded_optim_state_params"] <= 0
+        ):
+            raise RuntimeError(
+                f"resume_from_run_id={meta['resume_from_run_id']!r} did not reload base optimizer state: {fork_verif}"
+            )
+
     return [by_step[s] for s in sorted(by_step)]
 
 
@@ -875,6 +1181,8 @@ def main(argv: list[str] | None = None) -> int:
         wandb_entity=args.wandb_entity,
         wandb_project=args.wandb_project,
         wandb_name=f"{run_id}_j{slurm_job_id}",
+        sealed_runs_root=sealed_run_dir.parent,
+        current_run_id=run_id,
     )
     meta["run_id"] = run_id
     meta["wandb_project"] = args.wandb_project
