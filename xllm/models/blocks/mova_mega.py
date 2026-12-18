@@ -192,7 +192,7 @@ def mega_mova_num_params(
 ):
     # MEGA: wq, wk, wr (the value projection is routed and counted below)
     mega_params = model_dim * (n_heads * (head_dim + v_head_dim) + n_kv_heads * head_dim)
-    cdim = n_kv_heads * (head_dim + v_head_dim) + model_dim
+    cdim = n_kv_heads * v_head_dim + model_dim
     cema_params = cdim * cema_ndim * 4 + cdim
     # AWM forget gate
     if fgate:
