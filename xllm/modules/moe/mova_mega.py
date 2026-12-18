@@ -407,7 +407,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         xv = rearrange(xv, 'b l k v -> b l (k v)')
 
         # B x L x D/TP
-        mx = self.cema_norm(cema)
+        mx = self.cema_norm(cema + res)
         mx = memory_efficient_dropout(mx, self.hidden_dropout, self.training)
 
         # awm gate
