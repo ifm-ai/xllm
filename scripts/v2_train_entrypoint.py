@@ -163,7 +163,9 @@ def _parse_gpus_on_node() -> int:
         devs = [x for x in cvd.split(",") if x.strip()]
         if devs:
             return len(devs)
-    return 8
+    raise RuntimeError(
+        "Could not determine GPU count per node from SLURM_GPUS_ON_NODE, SLURM_GPUS_PER_NODE, or CUDA_VISIBLE_DEVICES"
+    )
 
 
 def _resolve_master_addr_port() -> tuple[str, int]:
@@ -266,16 +268,16 @@ def resolve_train_config(
     if schedule_knob not in ("wsd", "cosine", "constant"):
         raise ValueError(f"Unsupported schedule={schedule_knob!r}; expected 'wsd', 'cosine', or 'constant'")
 
-    cooldown_frac = float(knob_diff.get("cooldown_frac", DEFAULT_COOLDOWN_FRAC))
-    if schedule_knob == "constant":
-        if "cooldown_frac" in knob_diff and cooldown_frac != 0.0:
-            raise ValueError(f"Conflicting schedule='constant' and cooldown_frac={cooldown_frac}")
-        cooldown_frac = 0.0
+    if schedule_knob != "wsd" and "cooldown_frac" in knob_diff:
+        raise ValueError(
+            f"knob_diff['cooldown_frac'] is only supported for schedule='wsd', got schedule={schedule_knob!r}"
+        )
+    cooldown_frac = float(knob_diff.get("cooldown_frac", DEFAULT_COOLDOWN_FRAC)) if schedule_knob == "wsd" else 0.0
 
     # Warmup / cooldown / eval / dump / health frequencies (matching setup.py invariants)
     if steps == DEFAULT_STEPS:
         warmup = 240
-        cool = int(round(steps * cooldown_frac))
+        cool = int(round(steps * cooldown_frac)) if schedule_knob == "wsd" else 0
         eval_freq = 600
         log_freq = 25
         health_log_freq = 25
@@ -286,7 +288,10 @@ def resolve_train_config(
     elif steps <= 100:
         # Short / 20-step smoke cadence (matches setup.py smoke_specs)
         warmup = min(2, max(1, steps // 10))
-        cool = min(max(0, steps - warmup), max(1, int(round(steps * cooldown_frac)))) if schedule_knob != "constant" else 0
+        if schedule_knob != "wsd" or cooldown_frac == 0.0:
+            cool = 0
+        else:
+            cool = min(max(0, steps - warmup), max(1, int(round(steps * cooldown_frac))))
         log_freq = 1
         health_log_freq = max(1, min(10, steps // 2))
         eval_freq = steps
@@ -294,7 +299,7 @@ def resolve_train_config(
         valid_n_batches = min(DEFAULT_VALID_N_BATCHES, 16)
     else:
         warmup = max(1, int(round(0.02 * steps)))
-        cool = min(max(0, steps - warmup), int(round(steps * cooldown_frac))) if schedule_knob != "constant" else 0
+        cool = min(max(0, steps - warmup), int(round(steps * cooldown_frac))) if schedule_knob == "wsd" else 0
         log_freq = 25 if steps % 25 == 0 else (10 if steps % 10 == 0 else 1)
         health_log_freq = log_freq
         eval_freq = max(log_freq, (steps // 10 // log_freq) * log_freq) if steps >= 10 * log_freq else steps
@@ -307,8 +312,10 @@ def resolve_train_config(
     if warmup > steps - cool:
         warmup = max(0, steps - cool)
 
-    # LR & WD resolution (fail-closed on conflicting wd / tau_epoch / n_eq)
-    lr_mat = float(knob_diff.get("lr", DEFAULT_LR_MAT))
+    # LR & WD resolution (require explicit lr for adamw; fail-closed on conflicting wd / tau_epoch / n_eq)
+    if xllm_optimizer == "adamw" and "lr" not in knob_diff:
+        raise ValueError("knob_diff['lr'] is required when optimizer='adamw' (refusing to inherit Muon default lr)")
+    lr_mat = float(knob_diff["lr"]) if "lr" in knob_diff else DEFAULT_LR_MAT
     wd_candidates: list[tuple[str, float]] = []
     if "wd" in knob_diff:
         wd_candidates.append(("wd", float(knob_diff["wd"])))
@@ -555,7 +562,11 @@ def _parse_health_row(row: dict[str, Any], n_layers: int) -> dict[str, Any]:
             g_body_sq += fv * fv
             continue
 
-        if k.startswith("weight_norms/") and k.endswith("/norm/gain_rms"):
+        if k.startswith("weight_norms/") and (
+            k.endswith("/norm/gain_rms")
+            or k.endswith("/norm/rms")
+            or k in ("weight_norms/final_norm/gain_rms", "weight_norms/final_norm/rms")
+        ):
             norm_scales.append(fv)
             continue
 
@@ -610,65 +621,8 @@ def _parse_health_row(row: dict[str, Any], n_layers: int) -> dict[str, Any]:
     return out
 
 
-def _extract_dcp_weight_metrics(ckpt_dir: Path) -> tuple[dict[str, Any], Any]:
-    """Load sharded_model.tp00 on CPU via DCP and compute exact weight Frobenius norms + readout vector."""
-    metrics: dict[str, Any] = {}
-    readout_vec = None
-    try:
-        import torch
-        import torch.distributed.checkpoint as dcp
-        from torch.distributed.checkpoint.metadata import TensorStorageMetadata
-    except Exception:
-        return metrics, readout_vec
-
-    model_dir = ckpt_dir / "sharded_model.tp00"
-    if not model_dir.is_dir() or not (model_dir / ".metadata").is_file():
-        return metrics, readout_vec
-
-    try:
-        reader = dcp.FileSystemReader(str(model_dir))
-        meta = reader.read_metadata()
-        model_sd: dict[str, Any] = {}
-        for fqn, item in meta.state_dict_metadata.items():
-            if isinstance(item, TensorStorageMetadata):
-                model_sd[fqn] = torch.empty(item.size, dtype=item.properties.dtype, device="cpu")
-        if not model_sd:
-            return metrics, readout_vec
-        dcp.load(model_sd, storage_reader=reader, no_dist=True)
-    except Exception as exc:
-        sys.stderr.write(f"WARN: failed to load DCP checkpoint {model_dir}: {exc}\n")
-        return metrics, readout_vec
-
-    w_body_sq = 0.0
-    w_head_sq = 0.0
-    w_emb_sq = 0.0
-    for fqn, tensor in model_sd.items():
-        if not hasattr(tensor, "float"):
-            continue
-        t = tensor.float()
-        nsq = float((t * t).sum().item())
-        if not math.isfinite(nsq):
-            continue
-        if "layers." in fqn and t.ndim == 2 and "norm" not in fqn:
-            w_body_sq += nsq
-        elif fqn.endswith("output.weight") or fqn.endswith("output.output.weight"):
-            w_head_sq += nsq
-            readout_vec = t.reshape(-1).clone()
-        elif "tok_embeddings" in fqn or fqn.endswith("embed.weight"):
-            w_emb_sq += nsq
-
-    if w_body_sq > 0.0:
-        metrics["w_body_frob"] = math.sqrt(w_body_sq)
-    if w_head_sq > 0.0:
-        metrics["w_head_frob"] = math.sqrt(w_head_sq)
-    if w_emb_sq > 0.0:
-        metrics["w_emb_frob"] = math.sqrt(w_emb_sq)
-
-    return metrics, readout_vec
-
-
 def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict[str, Any]]:
-    """Collect exact FIELD_SCHEMA_V1 weight/grad/norm/drift metrics + sealed loss/eval records from dump_dir."""
+    """Collect exact FIELD_SCHEMA_V1 weight/grad/norm metrics + sealed loss/eval records (fail-closed if incomplete)."""
     train_rows = _read_jsonl(dump_dir / "metrics.train.jsonl")
     optim_rows = _read_jsonl(dump_dir / "metrics.optim.jsonl")
     health_rows = _read_jsonl(dump_dir / "metrics.health.jsonl")
@@ -682,7 +636,6 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
             rec = {
                 "step": int(step),
                 "tokens_seen": int(step) * int(meta["batch_size"]) * int(meta["seq_len"]),
-                "lr": float(meta["lr"]),
                 "wd": float(meta["wd"]),
                 "batch_size": int(meta["batch_size"]),
                 "seq_len": int(meta["seq_len"]),
@@ -751,40 +704,16 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
             rec["valid_loss"] = sum(log_ppls) / len(log_ppls)
             rec["valid_ppl_by_domain"] = ppls
 
-    # Extract exact weight Frobenius norms & inter-checkpoint readout angular drift from DCP checkpoints
-    ckpt_root = dump_dir / "checkpoints"
-    if ckpt_root.is_dir():
-        ckpt_dirs = sorted(
-            [p for p in ckpt_root.iterdir() if p.is_dir() and re.match(r"^checkpoint_\d+$", p.name)],
-            key=lambda p: int(p.name.split("_")[1]),
-        )
-        first_ro_vec = None
-        for ckpt_dir in ckpt_dirs:
-            step = int(ckpt_dir.name.split("_")[1])
-            ckpt_metrics, ro_vec = _extract_dcp_weight_metrics(ckpt_dir)
-            if ro_vec is not None:
-                if first_ro_vec is None:
-                    first_ro_vec = ro_vec
-                else:
-                    try:
-                        import torch
-
-                        cos_sim = float(
-                            torch.nn.functional.cosine_similarity(
-                                first_ro_vec.unsqueeze(0), ro_vec.unsqueeze(0)
-                            ).item()
-                        )
-                        drift = max(0.0, 1.0 - max(-1.0, min(1.0, cos_sim)))
-                        if math.isfinite(drift):
-                            ckpt_metrics["readout_angular_drift"] = drift
-                    except Exception as exc:
-                        sys.stderr.write(f"WARN: failed computing readout_angular_drift at step {step}: {exc}\n")
-            if ckpt_metrics:
-                rec = _ensure_step(step)
-                rec.update(ckpt_metrics)
-
-    if not by_step:
-        _ensure_step(int(meta["steps"]))
+    final_step = int(meta["steps"])
+    final_rec = by_step.get(final_step)
+    if final_rec is None:
+        raise RuntimeError(f"Training produced no metrics for final step {final_step} in {dump_dir}")
+    if _finite(final_rec.get("train_loss")) is None:
+        raise RuntimeError(f"Final step {final_step} missing finite train_loss in {dump_dir}")
+    if _finite(final_rec.get("valid_loss")) is None:
+        raise RuntimeError(f"Final step {final_step} missing finite valid_loss in {dump_dir}")
+    if not any(_finite(rec.get("w_body_frob")) is not None for rec in by_step.values()):
+        raise RuntimeError(f"Training produced no measured health weight norms (w_body_frob) in {dump_dir}")
 
     return [by_step[s] for s in sorted(by_step)]
 
@@ -890,10 +819,11 @@ def main(argv: list[str] | None = None) -> int:
     dump_dir = sealed_run_dir / "train_output"
     dump_dir.mkdir(parents=True, exist_ok=True)
 
+    knob_diff_sha256 = hashlib.sha256(knob_raw.encode("utf-8")).hexdigest()
     prereg_hash = (
         os.environ.get("V2_PREREG_HASH", "").strip()
         or os.environ.get("P3_PREREG_HASH", "").strip()
-        or hashlib.sha256(knob_raw.encode("utf-8")).hexdigest()
+        or knob_diff_sha256
     )
 
     meta, train_args = resolve_train_config(
@@ -907,6 +837,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     meta["run_id"] = run_id
     meta["wandb_project"] = args.wandb_project
+    meta["knob_diff_sha256"] = knob_diff_sha256
 
     repo_root = Path(__file__).resolve().parents[1]
     child_env = dict(os.environ)
