@@ -337,12 +337,12 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             prev_sk, prev_v, kv_count = cache_sca
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = cache_awk
         elif should_recv_from_prev():
-            prev_count = self._receive_prev_count(x, bos_mask)
-            prev_tensor = self._receive_prev_tensors(x)
+            prev_count = self._receive_prev_count(res, bos_mask)
+            prev_tensor = self._receive_prev_tensors(res)
             (
                 prev_mean, prev_var, hx, hkv, prev_sk, prev_aqk, prev_akk,
                 prev_v, memory, log_norm_term, prev_ag
-            ) = self._unpack_prev_tensors(x, prev_tensor)
+            ) = self._unpack_prev_tensors(res, prev_tensor)
             kv_count = None
             cache_sca, cache_awk, cache_norm, cache_cema = None, None, None, None
         else:
