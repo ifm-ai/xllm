@@ -1,4 +1,5 @@
 import math
+import os
 from logging import getLogger
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING
 
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
     from xllm.metrics import MetricLogger
 
 logger = getLogger()
+
+_DISABLE_CUSTOM_HOOKS = os.environ.get("BBQ2_DISABLE_CUSTOM_HOOKS", "0") == "1"
 
 _ACTIVE_COLLECTOR: Optional["HealthMetricCollector"] = None
 _LocalStats = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
@@ -157,6 +160,35 @@ def _dtensor_squared_l2_contributions(
     return values if replica_count == 1 else values / replica_count
 
 
+def _dtensor_param_sq_l2(param: torch.Tensor, offset: float = 0.0) -> Tuple[torch.Tensor, int]:
+    """Local squared-l2 contribution (normalized by replica_count) and global numel for a parameter/grad."""
+    if isinstance(param, DTensor):
+        replica_count = 1
+        for mesh_dim, placement in enumerate(param.placements):
+            if isinstance(placement, Replicate):
+                replica_count *= param.device_mesh.size(mesh_dim)
+            elif not isinstance(placement, Shard):
+                raise RuntimeError(f"Unsupported DTensor placement for norm telemetry: {placement}")
+        local = param.to_local().detach()
+        if offset != 0.0:
+            local = local.float() + offset
+            sq = local.square().sum(dtype=torch.float64)
+        else:
+            sq = torch.linalg.vector_norm(local.reshape(-1), dtype=torch.float32).double().square()
+        if replica_count > 1:
+            sq = sq / float(replica_count)
+        return sq, int(param.numel())
+    local = param.detach()
+    if offset != 0.0:
+        local = local.float() + offset
+        sq = local.square().sum(dtype=torch.float64)
+    else:
+        sq = torch.linalg.vector_norm(local.reshape(-1), dtype=torch.float32).double().square()
+    if dist.is_available() and dist.is_initialized():
+        sq = sq / float(dist.get_world_size())
+    return sq, int(param.numel())
+
+
 def _layer_matrix_selections(
     layer: Any, layer_idx: int, fqn: str, shape: Any, paths: _MatrixParameterPaths,
 ) -> list[MatrixSlice]:
@@ -238,6 +270,8 @@ class HealthMetricCollector:
             torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
         ]] = None
         self.router_stats_records: Dict[str, Dict[int, _RouterRecord]] = {}
+        self.mlp_h2_records: Dict[int, Tuple[torch.Tensor, float, float]] = {}
+        self.extra_norm_records: List[Tuple[str, str, torch.Tensor, int]] = []
 
     def begin_step(self, step: int) -> None:
         global _ACTIVE_COLLECTOR
@@ -249,6 +283,8 @@ class HealthMetricCollector:
         self.expected_matrix_norm_records = None
         self.logits_stats_record = None
         self.router_stats_records = {}
+        self.mlp_h2_records = {}
+        self.extra_norm_records = []
         self.recording = self.enabled and step % self.freq == 0
         _ACTIVE_COLLECTOR = self if self.recording else None
 
@@ -272,6 +308,20 @@ class HealthMetricCollector:
             raise RuntimeError(f"Empty activation tensor for layer {layer_idx}")
 
         self.decoder_layer_activation_records[layer_idx] = self._local_stats(x)
+
+    @torch.no_grad()
+    def record_mlp_h2(self, layer_idx: int, hidden: torch.Tensor) -> None:
+        if _DISABLE_CUSTOM_HOOKS or not self.recording:
+            return
+        if layer_idx in self.mlp_h2_records:
+            raise RuntimeError(f"Duplicate MLP h2 statistics for layer {layer_idx}")
+        if hidden.numel() == 0:
+            raise RuntimeError(f"Empty MLP hidden tensor for layer {layer_idx}")
+        h_det = hidden.detach()
+        h_sq = torch.linalg.vector_norm(h_det.reshape(-1), dtype=torch.float32).double().square()
+        numel = float(h_det.numel())
+        ntok = float(h_det.numel() // h_det.shape[-1])
+        self.mlp_h2_records[layer_idx] = (h_sq, numel, ntok)
 
     @torch.no_grad()
     def record_query_key_stats(
@@ -407,6 +457,63 @@ class HealthMetricCollector:
                 )
 
         self._check_matrix_norm_records(num_matrices)
+
+        if not _DISABLE_CUSTOM_HOOKS:
+            extra_items: List[Tuple[str, Any, bool]] = []
+            embed_mod = getattr(model, "embed", None)
+            if embed_mod is not None and getattr(embed_mod, "weight", None) is not None:
+                extra_items.append(("tok_embeddings", embed_mod.weight, False))
+            output_mod = getattr(model, "output", None)
+            if output_mod is not None:
+                out_lin = getattr(output_mod, "output", None)
+                if out_lin is not None and getattr(out_lin, "weight", None) is not None:
+                    extra_items.append(("output", out_lin.weight, False))
+                final_norm = getattr(output_mod, "final_norm", None)
+                if final_norm is not None and getattr(final_norm, "weight", None) is not None:
+                    extra_items.append((
+                        "final_norm",
+                        final_norm.weight,
+                        "GroupRMSNorm" in type(final_norm).__name__,
+                    ))
+            for layer_idx, layer in enumerate(layers):
+                attn = getattr(layer, "attention", None)
+                anorm = getattr(attn, "norm", None) if attn is not None else None
+                if anorm is not None and getattr(anorm, "weight", None) is not None:
+                    extra_items.append((
+                        f"layer_{layer_idx:03d}/attention/norm",
+                        anorm.weight,
+                        "GroupRMSNorm" in type(anorm).__name__,
+                    ))
+                nffn = getattr(layer, "nffn", None)
+                mnorm = getattr(nffn, "norm", None) if nffn is not None else None
+                if mnorm is not None and getattr(mnorm, "weight", None) is not None:
+                    extra_items.append((
+                        f"layer_{layer_idx:03d}/mlp/norm",
+                        mnorm.weight,
+                        "GroupRMSNorm" in type(mnorm).__name__,
+                    ))
+
+            for base_name, param, is_group_rmsnorm in extra_items:
+                if self.enable_weight_norms:
+                    offset = 1.0 if is_group_rmsnorm else 0.0
+                    sq, numel = _dtensor_param_sq_l2(param, offset=offset)
+                    rms_suffix = "gain_rms" if is_group_rmsnorm else "rms"
+                    self.extra_norm_records.append((
+                        f"weight_norms/{base_name}/l2",
+                        f"weight_norms/{base_name}/{rms_suffix}",
+                        sq,
+                        numel,
+                    ))
+                if self.enable_gradient_norms and param.grad is not None:
+                    sq, numel = _dtensor_param_sq_l2(param.grad, offset=0.0)
+                    if gradient_scale != 1:
+                        sq = sq / (gradient_scale ** 2)
+                    self.extra_norm_records.append((
+                        f"gradient_norms/{base_name}/l2",
+                        f"gradient_norms/{base_name}/rms",
+                        sq,
+                        numel,
+                    ))
 
     def _matrix_norm_layout(
         self, layer: Any, layer_idx: int, fqn: str, shape: Any, paths: _MatrixParameterPaths,
@@ -695,6 +802,8 @@ class HealthMetricCollector:
         self.expected_matrix_norm_records = None
         self.logits_stats_record = None
         self.router_stats_records = {}
+        self.mlp_h2_records = {}
+        self.extra_norm_records = []
 
     @staticmethod
     def _packed_norm_summaries(
@@ -853,6 +962,29 @@ class HealthMetricCollector:
         ]
         if router_records:
             sums = torch.cat((sums, *(record.packet.to(sums.device) for _, _, record in router_records)))
+        mlp_h2_start = sums.numel()
+        mlp_h2_layers = sorted(self.mlp_h2_records) if not _DISABLE_CUSTOM_HOOKS else []
+        if mlp_h2_layers:
+            h2_vals = []
+            for layer_idx in mlp_h2_layers:
+                h_sq, numel, ntok = self.mlp_h2_records[layer_idx]
+                h2_vals.append(torch.stack((
+                    h_sq.to(device=sums.device, dtype=torch.float64),
+                    sums.new_tensor(numel, dtype=torch.float64),
+                    sums.new_tensor(ntok, dtype=torch.float64),
+                )))
+            sums = torch.cat((sums, torch.cat(h2_vals)))
+        extra_norm_start = sums.numel()
+        extra_norm_meta = [
+            (l2_key, rms_key, numel)
+            for l2_key, rms_key, _, numel in self.extra_norm_records
+        ] if not _DISABLE_CUSTOM_HOOKS else []
+        if extra_norm_meta:
+            extra_sqs = torch.stack([
+                sq.to(device=sums.device, dtype=torch.float64)
+                for _, _, sq, _ in self.extra_norm_records
+            ])
+            sums = torch.cat((sums, extra_sqs))
         num_sum_values = sums.numel()
         sum_packet = torch.cat((sums, counts))
         mins = _pack_extrema([stats[1] for _, _, stats in entries])
@@ -949,6 +1081,29 @@ class HealthMetricCollector:
             metrics.update(zip(router_metrics, values))
             if dashboard_metrics is not None:
                 dashboard_metrics.update(zip(router_metrics, values))
+        if mlp_h2_layers:
+            h2_reduced = reduced_sums[mlp_h2_start:extra_norm_start].cpu().tolist()
+            h2_metrics = {}
+            for i, layer_idx in enumerate(mlp_h2_layers):
+                h_sq_g = max(0.0, h2_reduced[3 * i])
+                numel_g = h2_reduced[3 * i + 1]
+                ntok_g = h2_reduced[3 * i + 2]
+                layer = f"layer_{layer_idx:03d}"
+                h2_metrics[f"mlp_h2_per_neuron/{layer}"] = h_sq_g / numel_g if numel_g > 0 else float("nan")
+                h2_metrics[f"mlp_h2_l2sq/{layer}"] = h_sq_g / ntok_g if ntok_g > 0 else float("nan")
+            metrics.update(h2_metrics)
+            if dashboard_metrics is not None:
+                dashboard_metrics.update(h2_metrics)
+        if extra_norm_meta:
+            extra_reduced = reduced_sums[extra_norm_start:num_sum_values].cpu().tolist()
+            extra_metrics = {}
+            for (l2_key, rms_key, numel), sq_val in zip(extra_norm_meta, extra_reduced):
+                sq_g = max(0.0, sq_val)
+                extra_metrics[l2_key] = math.sqrt(sq_g)
+                extra_metrics[rms_key] = math.sqrt(sq_g / float(numel)) if numel > 0 else float("nan")
+            metrics.update(extra_metrics)
+            if dashboard_metrics is not None:
+                dashboard_metrics.update(extra_metrics)
         if dashboard_metrics is None:
             mlogger.log(metrics, step)
         else:
