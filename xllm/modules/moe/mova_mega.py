@@ -295,21 +295,26 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             register_muon(self.forget_gate, layout="m (h d)", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
         register_muon(self.wo, tp_dim=1)
 
-        # TODO: register role
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
-        register_role(self.timenorm, "weight", "hidden_vector")
-        register_role(self.timenorm, "bias", "hidden_vector")
-        # register qknorm weights as hidden vectors
-        register_role(self.query_norm, "weight", "hidden_vector")
-        register_role(self.key_norm, "weight", "hidden_vector")
+        register_role(self.timenorm, "weight", "affine_vector")
+        register_role(self.timenorm, "bias", "bias_vector")
+        register_role(self.query_norm, "weight", "affine_vector")
+        register_role(self.key_norm, "weight", "affine_vector")
         # bias in wr
-        register_role(self.wr, "bias", "hidden_vector")
+        register_role(self.wr, "bias", "bias_vector")
         # alphabet in AWM forget gate
         if self.forget_gate is not None:
             register_role(self.forget_gate, "alphabet", "hidden_vector")
         # register CEMA params
+        register_role(self.cema, 'alpha', "hidden_vector")
+        register_role(self.cema, 'delta', "hidden_vector")
         register_role(self.cema, 'theta', "hidden_vector")
+        register_role(self.cema, 'gamma', "affine_vector")
+
+        register_role(self.kv_cema, 'alpha', "hidden_vector")
+        register_role(self.kv_cema, 'delta', "hidden_vector")
         register_role(self.kv_cema, 'theta', "hidden_vector")
+        register_role(self.kv_cema, 'gamma', "affine_vector")
 
     def forward(
         self,

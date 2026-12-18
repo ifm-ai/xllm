@@ -23,6 +23,7 @@ from xllm.modules.residual import build_residual
 from xllm.health_metrics import get_active_health_collector
 from xllm.utils import get_init_fn
 from xllm.optim.muon_spec import register_muon
+from xllm.optim.roles import register_role
 from .router import TopKRouter
 from .expert import Expert
 from .permute import fused_permute_y
@@ -144,10 +145,20 @@ class NormalizedMoE(nn.Module):
             residual_func, model_dim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
         )
 
+        # Muon (xllm/optim/muon.py): one Newton-Schulz block per expert, named as forward rearranges them
+        # (experts are split over the tensor-parallel group along dim 0)
         for fc, tp_dim in ((self.fc1, 1), (self.fc2, 0), (self.fc3, 1)):  # row, column, row parallel
             if fc is not None:
                 register_muon(fc, tp_dim=tp_dim)  # Muon, shared experts as whole matrices (xllm/optim/muon.py)
-        # TODO: register role
+
+        register_muon(self.experts, "weight1", "(n s) d", fan_out="s", fan_in="d", s=self.inter_dim, tp_dim=0)
+        register_muon(self.experts, "weight3", "(n s) d", fan_out="s", fan_in="d", s=self.inter_dim, tp_dim=0)
+        register_muon(self.experts, "weight2", "(n s) d", fan_out="s", fan_in="d", s=self.model_dim, tp_dim=0)  # s = model dim here
+
+        # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
+        register_role(self.norm, "weight", "affine_vector")
+        register_role(self.norm, "bias", "bias_vector")
+        register_role(self.router, "weight", "affine_vector")
 
     def forward(
         self,
