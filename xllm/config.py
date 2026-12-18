@@ -303,7 +303,7 @@ class ModelConf(Config):
         assert self.attn_gate_func in ['silu', 'softplus']
         assert self.residual_func in ['base', 'ortho', 'ihc']
         if self.residual_func == 'ihc':
-            assert self.residual_stream_width > 1, 'ihc requires residual_stream_width > 1'
+            assert self.residual_stream_width == 4, 'ihc kernels are written for 4 streams: requires residual_stream_width=4'
             assert self.residual_heads == 1, 'ihc gates whole tokens: requires residual_heads=1'
             assert not self.fused_block, 'ihc does not support fused blocks yet'
         else:

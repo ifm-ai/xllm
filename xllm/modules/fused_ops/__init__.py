@@ -3,6 +3,10 @@ from .conv.causal_conv1d import (
     causal_conv1d_fwd,
     causal_conv1d_bwd
 )
+from .hc.ihc import (
+    ihc_read,
+    ihc_write,
+)
 from .cema.cema_scan import (
     cema_scan,
     cema_scan_fwd,
