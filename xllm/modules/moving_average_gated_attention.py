@@ -375,8 +375,8 @@ class MovingAverageGatedAttention(nn.Module):
                               Tuple[Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Optional[Any]]:
         # read from residual streams
-        x = self.res_read(streams)
-        bsz, seq_len, _ = x.size()
+        res = self.res_read(streams)
+        bsz, seq_len, _ = res.size()
 
         if cache is not None:
             cache_sca, cache_awk, cache_norm, cache_cema = cache
@@ -411,7 +411,7 @@ class MovingAverageGatedAttention(nn.Module):
             bos_mask_curr = None
 
         # B x L x D/TP
-        x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
+        x, prev_count, prev_mean, prev_var = self.timenorm(res, bos_mask_curr, prev_count, prev_mean, prev_var)
         cema, hx = self.cema(x, hx, bos_mask_curr)
 
         # calc K & V
