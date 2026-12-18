@@ -132,6 +132,17 @@ class MovingAverageGatedAttention(nn.Module):
             memory_efficient=memory_efficient_norm
         )
 
+        self.cema = MultiHeadComplexEMA(
+            mdim, ndim, cema_backend, cema_residual
+        )
+        self.cema_norm = GroupRMSNorm(
+            mdim,
+            num_groups=self.num_kv_heads,
+            elementwise_affine=False,
+            eps=rmsnorm_eps,
+            memory_efficient=True,
+        )
+
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
         # query
         self.wq = ColumnParallelLinear(
@@ -144,13 +155,12 @@ class MovingAverageGatedAttention(nn.Module):
             init_method=init_fn
         )
         # key & value
-        self.wk = ColumnParallelLinear(
+        self.wk = RowParallelLinear(
             mdim,
             kdim,
             bias=False,
-            input_is_parallel=False,
-            disable_input_reduce=True,
-            gather_output=False,
+            input_is_parallel=True,
+            parallel_output=True,
             init_method=init_fn
         )
         self.wv = RowParallelLinear(
@@ -160,10 +170,6 @@ class MovingAverageGatedAttention(nn.Module):
             input_is_parallel=True,
             parallel_output=True,
             init_method=init_fn
-        )
-
-        self.cema = MultiHeadComplexEMA(
-            mdim, ndim, cema_backend, cema_residual
         )
         self.kv_cema = MultiHeadComplexEMA(
             kdim + vdim, ndim, cema_backend, cema_residual
@@ -257,7 +263,7 @@ class MovingAverageGatedAttention(nn.Module):
 
         # register muon params
         register_muon(self.wq, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
-        register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
+        register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=1, fan_out_override="h d")
         register_muon(self.wv, layout="(h d) m", fan_out="d", fan_in="m", d=self.v_head_dim, tp_dim=1, fan_out_override="h d")
         register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=self.v_head_dim, tp_dim=0, fan_out_override="h d")
         if self.forget_gate is not None:
@@ -404,23 +410,13 @@ class MovingAverageGatedAttention(nn.Module):
         else:
             bos_mask_curr = None
 
-        # B x L x D
+        # B x L x D/TP
         x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
         cema, hx = self.cema(x, hx, bos_mask_curr)
 
-        # B x L x V/TP
+        # calc K & V
+        xk = self.wk(x)
         xv = self.wv(x)
-
-        # awm gate
-        prev_length = prev_akk.shape[2] if prev_akk is not None else 0
-        ag = self.forget_gate(x, prev_length) if self.awm_forget_gate else None
-
-        # B x L x D
-        mx = gather_copy_model_parallel_region(x)
-        # B x L x Q/TP
-        xq = self.wq(mx)
-        # B x L x K/TP
-        xk = self.wk(mx)
 
         # CEMA on KV
         xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
@@ -432,6 +428,19 @@ class MovingAverageGatedAttention(nn.Module):
         xk, xv = torch.split(kv, [self.head_dim, self.v_head_dim], dim=-1)
         xk = rearrange(xk, 'b l k s -> b l (k s)')
         xv = F.silu(rearrange(xv, 'b l k v -> b l (k v)'))
+
+        # B x L x D/TP
+        mx = self.cema_norm(cema)
+        mx = memory_efficient_dropout(mx, self.hidden_dropout, self.training)
+
+        # awm gate
+        prev_length = prev_akk.shape[2] if prev_akk is not None else 0
+        ag = self.forget_gate(mx, prev_length) if self.awm_forget_gate else None
+
+        # B x L x D
+        mx = gather_copy_model_parallel_region(mx)
+        # B x L x E/TP
+        xq = self.wq(mx)
 
         # qk-norm
         sq = self.query_norm(xq)
