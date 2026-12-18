@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v2 sealed runner trainer entrypoint for xllm (Dense-135M arm5 pinned base config).
+"""v2 sealed runner trainer entrypoint for xllm (Dense-135M / Dense-570M pinned base config).
 
 Invoked by v2/pinned_trainer.py with:
   --knob-diff-json <path>
@@ -8,10 +8,10 @@ Invoked by v2/pinned_trainer.py with:
   --wandb_entity mbzuai-llm
   --wandb_project <v2-sealed-target_id>
 
-Maps validated knob_diff.json onto the pinned Dense-135M arm5 base config, launches
-torchrun --nproc_per_node=<gpus> against this snapshot's train.py (injecting top-level
-prereg_hash and slurm_job_id into W&B config), and collects FIELD_SCHEMA_V1 + #178
-spectral/health/eval telemetry into --telemetry-out (JSONL).
+Maps validated knob_diff.json onto the pinned Dense-135M arm5 (or Dense-570M) base config,
+rejects any unhandled or conflicting knob, launches torchrun --nproc_per_node=<gpus> against
+this snapshot's train.py (injecting top-level W&B metadata), and collects exact FIELD_SCHEMA_V1
+weight/grad/norm/drift measurements plus sealed train/eval loss into --telemetry-out (JSONL).
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ DATA_MIX = (
 DEFAULT_VOCAB_SIZE = 32256
 DEFAULT_SEQ_LEN = 2048
 DEFAULT_HEAD_DIM = 128
-DEFAULT_PER_GPU_BATCH = 16
+DEFAULT_GLOBAL_BATCH = 128  # 16/GPU on 8 GPUs
 DEFAULT_VALID_N_BATCHES = 64
 DEFAULT_STEPS = 12000
 DEFAULT_COOLDOWN_FRAC = 0.20
@@ -105,18 +105,40 @@ DEFAULT_WD_MAT = 0.045241
 DEFAULT_RO_LR = 0.004000
 DEFAULT_RO_WD = 0.0
 
+# Strict allowlist of knob_diff keys honoured by this dense entrypoint (any other key fails closed)
+SUPPORTED_KNOB_KEYS: frozenset[str] = frozenset(
+    {
+        "lr",
+        "wd",
+        "tau_epoch",
+        "n_eq",
+        "batch_size",
+        "tpp",
+        "m_emb",
+        "d_model",
+        "vocab_size",
+        "seed",
+        "train_steps",
+        "cooldown_frac",
+        "optimizer",
+        "schedule",
+    }
+)
+
+PINNED_DENSE_ARCHS: dict[int, tuple[int, int, int, int, int]] = {
+    768: (768, 12, 2048, 6, 6),
+    1280: (1280, 24, 3584, 10, 10),
+}
+
 
 def _dense_arch_for_d_model(d_model: int) -> tuple[int, int, int, int, int]:
-    """Return (d, L, H_e, h, kv) for Dense-135M (768), Dense-570M (1280), or scaled width."""
-    if d_model == 768:
-        return 768, 12, 2048, 6, 6
-    if d_model == 1280:
-        return 1280, 24, 3584, 10, 10
-    h = max(1, d_model // DEFAULT_HEAD_DIM)
-    kv = h
-    h_e = max(256, int(round((8.0 * d_model / 3.0) / 128.0)) * 128)
-    n_layers = 12
-    return d_model, n_layers, h_e, h, kv
+    """Return (d, L, H_e, h, kv) for pinned dense architectures (fail-closed on unsupported widths)."""
+    if d_model not in PINNED_DENSE_ARCHS:
+        raise ValueError(
+            f"Unsupported d_model={d_model!r} for pinned dense entrypoint; "
+            f"supported: {sorted(PINNED_DENSE_ARCHS)}"
+        )
+    return PINNED_DENSE_ARCHS[d_model]
 
 
 def _dense_param_count(d: int, n_layers: int, h_e: int, h: int, kv: int, vocab_size: int) -> int:
@@ -156,7 +178,8 @@ def _resolve_master_addr_port() -> tuple[str, int]:
                 ).strip()
                 if out:
                     addr = out.splitlines()[0].strip()
-            except Exception:
+            except Exception as exc:
+                sys.stderr.write(f"WARN: scontrol hostname lookup failed ({exc}); falling back to local hostname\n")
                 addr = ""
         if not addr:
             addr = socket.gethostname() or "127.0.0.1"
@@ -181,45 +204,78 @@ def resolve_train_config(
     wandb_project: str,
     wandb_name: str,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Map validated knob_diff onto the pinned Dense-135M arm5 config and build train.py CLI argv."""
+    """Map validated knob_diff onto the pinned Dense-135M/570M config and build train.py CLI argv."""
+    if not isinstance(knob_diff, dict):
+        raise ValueError("knob_diff must be a dict")
+    unsupported = sorted(set(knob_diff.keys()) - SUPPORTED_KNOB_KEYS)
+    if unsupported:
+        raise ValueError(
+            f"Unsupported knob_diff key(s) for pinned dense entrypoint: {unsupported}; "
+            f"supported: {sorted(SUPPORTED_KNOB_KEYS)}"
+        )
+
     world_size = max(1, nproc * nnodes)
     d_model = int(knob_diff.get("d_model", 768))
     d, n_layers, h_e, h, kv = _dense_arch_for_d_model(d_model)
+
     vocab_size = int(knob_diff.get("vocab_size", DEFAULT_VOCAB_SIZE))
+    if vocab_size != DEFAULT_VOCAB_SIZE:
+        raise ValueError(
+            f"Unsupported vocab_size={vocab_size!r}; pinned tokenizer requires {DEFAULT_VOCAB_SIZE}"
+        )
+
     seq_len = DEFAULT_SEQ_LEN
     seed = int(knob_diff.get("seed", 1))
+    n_tot_raw = _dense_param_count(d, n_layers, h_e, h, kv, vocab_size)
 
-    # Steps (supports train_steps from ALLOWED_KNOB_SPECS, plus steps/smoke_steps aliases)
-    steps_raw = knob_diff.get("train_steps", knob_diff.get("steps", knob_diff.get("smoke_steps", DEFAULT_STEPS)))
-    steps = max(1, int(steps_raw))
+    # Global batch size (unambiguous: matches FIELD_SCHEMA_V1['batch_size']; must divide evenly across world_size)
+    global_batch = int(knob_diff.get("batch_size", DEFAULT_GLOBAL_BATCH))
+    if global_batch < world_size or global_batch % world_size != 0:
+        raise ValueError(
+            f"knob_diff['batch_size']={global_batch} (global batch size) must be >= world_size={world_size} "
+            f"and divisible by world_size"
+        )
+    per_gpu_batch = global_batch // world_size
 
-    # Batch size: default 16/GPU (global 128 on 8 GPUs). If knob_diff['batch_size'] is global (>=64 and divisible
-    # by world_size), convert to per-GPU microbatch; otherwise use directly as per-GPU microbatch.
-    if "batch_size" in knob_diff:
-        bs_knob = int(knob_diff["batch_size"])
-        if bs_knob >= 64 and bs_knob % world_size == 0:
-            per_gpu_batch = max(1, bs_knob // world_size)
-        else:
-            per_gpu_batch = max(1, bs_knob)
+    # Horizon resolution: train_steps and/or tpp (fail-closed on conflict)
+    has_train_steps = "train_steps" in knob_diff
+    has_tpp = "tpp" in knob_diff
+    if has_train_steps and has_tpp:
+        steps = max(1, int(knob_diff["train_steps"]))
+        tpp_req = float(knob_diff["tpp"])
+        tpp_actual = (global_batch * seq_len * steps) / float(n_tot_raw)
+        if abs(tpp_actual - tpp_req) / max(tpp_req, 1e-9) > 0.02:
+            raise ValueError(
+                f"Conflicting knob_diff['train_steps']={steps} (tpp={tpp_actual:.4f}) "
+                f"and knob_diff['tpp']={tpp_req:.4f}"
+            )
+    elif has_tpp:
+        tpp_req = float(knob_diff["tpp"])
+        steps = max(1, int(round((tpp_req * float(n_tot_raw)) / float(global_batch * seq_len))))
+    elif has_train_steps:
+        steps = max(1, int(knob_diff["train_steps"]))
     else:
-        per_gpu_batch = DEFAULT_PER_GPU_BATCH
-    global_batch = per_gpu_batch * world_size
+        steps = DEFAULT_STEPS
 
     optimizer_knob = str(knob_diff.get("optimizer", "muonw")).lower()
-    xllm_optimizer = "muon" if optimizer_knob in ("muonw", "muon") else "adamw"
+    if optimizer_knob not in ("muonw", "adamw"):
+        raise ValueError(f"Unsupported optimizer={optimizer_knob!r}; expected 'muonw' or 'adamw'")
+    xllm_optimizer = "muon" if optimizer_knob == "muonw" else "adamw"
 
     schedule_knob = str(knob_diff.get("schedule", "wsd")).lower()
     if schedule_knob not in ("wsd", "cosine", "constant"):
-        schedule_knob = "wsd"
+        raise ValueError(f"Unsupported schedule={schedule_knob!r}; expected 'wsd', 'cosine', or 'constant'")
 
     cooldown_frac = float(knob_diff.get("cooldown_frac", DEFAULT_COOLDOWN_FRAC))
     if schedule_knob == "constant":
+        if "cooldown_frac" in knob_diff and cooldown_frac != 0.0:
+            raise ValueError(f"Conflicting schedule='constant' and cooldown_frac={cooldown_frac}")
         cooldown_frac = 0.0
 
     # Warmup / cooldown / eval / dump / health frequencies (matching setup.py invariants)
     if steps == DEFAULT_STEPS:
-        warmup = int(knob_diff.get("warmup_steps", 240))
-        cool = int(knob_diff.get("cooldown_steps", int(round(steps * cooldown_frac))))
+        warmup = 240
+        cool = int(round(steps * cooldown_frac))
         eval_freq = 600
         log_freq = 25
         health_log_freq = 25
@@ -229,20 +285,16 @@ def resolve_train_config(
         valid_n_batches = DEFAULT_VALID_N_BATCHES
     elif steps <= 100:
         # Short / 20-step smoke cadence (matches setup.py smoke_specs)
-        warmup = int(knob_diff.get("warmup_steps", min(2, max(1, steps // 10))))
-        cool = int(knob_diff.get("cooldown_steps", min(max(0, steps - warmup), max(1, int(round(steps * cooldown_frac))))))
-        if schedule_knob == "constant":
-            cool = 0
+        warmup = min(2, max(1, steps // 10))
+        cool = min(max(0, steps - warmup), max(1, int(round(steps * cooldown_frac)))) if schedule_knob != "constant" else 0
         log_freq = 1
         health_log_freq = max(1, min(10, steps // 2))
         eval_freq = steps
         dump_freq = steps
         valid_n_batches = min(DEFAULT_VALID_N_BATCHES, 16)
     else:
-        warmup = int(knob_diff.get("warmup_steps", max(1, int(round(0.02 * steps)))))
-        cool = int(knob_diff.get("cooldown_steps", min(max(0, steps - warmup), int(round(steps * cooldown_frac)))))
-        if schedule_knob == "constant":
-            cool = 0
+        warmup = max(1, int(round(0.02 * steps)))
+        cool = min(max(0, steps - warmup), int(round(steps * cooldown_frac))) if schedule_knob != "constant" else 0
         log_freq = 25 if steps % 25 == 0 else (10 if steps % 10 == 0 else 1)
         health_log_freq = log_freq
         eval_freq = max(log_freq, (steps // 10 // log_freq) * log_freq) if steps >= 10 * log_freq else steps
@@ -255,20 +307,33 @@ def resolve_train_config(
     if warmup > steps - cool:
         warmup = max(0, steps - cool)
 
-    # LR & WD resolution
+    # LR & WD resolution (fail-closed on conflicting wd / tau_epoch / n_eq)
     lr_mat = float(knob_diff.get("lr", DEFAULT_LR_MAT))
+    wd_candidates: list[tuple[str, float]] = []
     if "wd" in knob_diff:
-        wd_mat = float(knob_diff["wd"])
-    elif "tau_epoch" in knob_diff and float(knob_diff["tau_epoch"]) > 0.0:
-        n_eq_target = 2.0 / float(knob_diff["tau_epoch"])
-        wd_mat = n_eq_target / max(1e-12, 2.0 * lr_mat * steps)
-    elif "n_eq" in knob_diff:
-        wd_mat = float(knob_diff["n_eq"]) / max(1e-12, 2.0 * lr_mat * steps)
-    else:
+        wd_candidates.append(("wd", float(knob_diff["wd"])))
+    if "tau_epoch" in knob_diff:
+        tau_req = float(knob_diff["tau_epoch"])
+        if tau_req <= 0.0:
+            raise ValueError(f"tau_epoch must be > 0, got {tau_req!r}")
+        wd_candidates.append(("tau_epoch", (2.0 / tau_req) / max(1e-12, 2.0 * lr_mat * steps)))
+    if "n_eq" in knob_diff:
+        neq_req = float(knob_diff["n_eq"])
+        wd_candidates.append(("n_eq", neq_req / max(1e-12, 2.0 * lr_mat * steps)))
+
+    if not wd_candidates:
         wd_mat = DEFAULT_WD_MAT
+    else:
+        wd_mat = wd_candidates[0][1]
+        for label, cand in wd_candidates[1:]:
+            denom = max(abs(wd_mat), abs(cand), 1e-9)
+            if abs(cand - wd_mat) / denom > 1e-3:
+                raise ValueError(
+                    f"Conflicting weight-decay knobs: {wd_candidates[0][0]} implies wd={wd_mat:.8g}, "
+                    f"but {label} implies wd={cand:.8g}"
+                )
 
     embed_mult = float(knob_diff.get("m_emb", math.sqrt(n_layers / 6.0)))
-    n_tot_raw = _dense_param_count(d, n_layers, h_e, h, kv, vocab_size)
     d_tokens_total = global_batch * seq_len * steps
     tpp_tot = d_tokens_total / float(n_tot_raw)
     n_eq_val = 2.0 * lr_mat * wd_mat * steps
@@ -450,7 +515,7 @@ def _finite(val: Any) -> float | None:
 
 
 def _parse_health_row(row: dict[str, Any], n_layers: int) -> dict[str, Any]:
-    """Map xllm metrics.health.jsonl keys onto FIELD_SCHEMA_V1 field names."""
+    """Map exact xllm metrics.health.jsonl norms onto FIELD_SCHEMA_V1 field names (zero proxy mislabelling)."""
     out: dict[str, Any] = {}
 
     w_attn_sq = 0.0
@@ -461,7 +526,6 @@ def _parse_health_row(row: dict[str, Any], n_layers: int) -> dict[str, Any]:
     layer_w_sq: dict[int, float] = {}
     dn_up_ratios: list[float] = []
     norm_scales: list[float] = []
-    act_vals: dict[int, float] = {}
 
     for k, v in row.items():
         fv = _finite(v)
@@ -495,11 +559,6 @@ def _parse_health_row(row: dict[str, Any], n_layers: int) -> dict[str, Any]:
             norm_scales.append(fv)
             continue
 
-        m_a = re.match(r"^activation_stats/layer_(\d+)/max$", k)
-        if m_a:
-            act_vals[int(m_a.group(1))] = abs(fv)
-            continue
-
     w_body_sq = w_attn_sq + w_mlp_sq
     if w_body_sq > 0.0:
         out["w_body_frob"] = math.sqrt(w_body_sq)
@@ -528,8 +587,6 @@ def _parse_health_row(row: dict[str, Any], n_layers: int) -> dict[str, Any]:
             out["param_norm"] = math.sqrt(tot_sq)
     if w_head is not None and w_body_sq > 0.0:
         out["norm_homeostasis_ratio"] = w_head / math.sqrt(w_body_sq)
-    if w_emb is not None and w_body_sq > 0.0:
-        out["emb_to_resid_norm_ratio"] = w_emb / math.sqrt(w_body_sq)
 
     g_head = _finite(row.get("gradient_norms/output/l2"))
     g_emb = _finite(row.get("gradient_norms/tok_embeddings/l2"))
@@ -550,36 +607,11 @@ def _parse_health_row(row: dict[str, Any], n_layers: int) -> dict[str, Any]:
         out["rms_norm_scale_mean"] = sum(norm_scales) / len(norm_scales)
         out["rms_norm_scale_max"] = max(norm_scales)
 
-    if act_vals:
-        ordered_acts = [act_vals[i] for i in sorted(act_vals)]
-        out["act_rms_by_layer"] = ordered_acts
-        out["act_rms_mean"] = sum(ordered_acts) / len(ordered_acts)
-        out["act_rms_max"] = max(ordered_acts)
-        if ordered_acts[0] > 0.0:
-            out["res_stream_norm_ratio"] = ordered_acts[-1] / ordered_acts[0]
-
     return out
 
 
-def _fit_power_law_slope(values: list[float]) -> float | None:
-    """Log-log OLS slope -d log(y) / d log(k) over positive sorted descending spectrum."""
-    pos = [v for v in values if math.isfinite(v) and v > 0.0]
-    if len(pos) < 4:
-        return None
-    pos.sort(reverse=True)
-    xs = [math.log(i + 1.0) for i in range(len(pos))]
-    ys = [math.log(v) for v in pos]
-    mx = sum(xs) / len(xs)
-    my = sum(ys) / len(ys)
-    denom = sum((x - mx) ** 2 for x in xs)
-    if denom <= 1e-12:
-        return None
-    slope = -sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / denom
-    return slope if math.isfinite(slope) else None
-
-
-def _extract_dcp_spectral_metrics(ckpt_dir: Path) -> tuple[dict[str, Any], Any]:
-    """Load sharded_model.tp00 + optimizer.tp00 on CPU via DCP and compute #178 spectral fields."""
+def _extract_dcp_weight_metrics(ckpt_dir: Path) -> tuple[dict[str, Any], Any]:
+    """Load sharded_model.tp00 on CPU via DCP and compute exact weight Frobenius norms + readout vector."""
     metrics: dict[str, Any] = {}
     readout_vec = None
     try:
@@ -589,27 +621,24 @@ def _extract_dcp_spectral_metrics(ckpt_dir: Path) -> tuple[dict[str, Any], Any]:
     except Exception:
         return metrics, readout_vec
 
-    def _load_dcp_dir(dpath: Path) -> dict[str, Any]:
-        if not dpath.is_dir() or not (dpath / ".metadata").is_file():
-            return {}
-        reader = dcp.FileSystemReader(str(dpath))
-        meta = reader.read_metadata()
-        state: dict[str, Any] = {}
-        for fqn, item in meta.state_dict_metadata.items():
-            if isinstance(item, TensorStorageMetadata):
-                state[fqn] = torch.empty(item.size, dtype=item.properties.dtype, device="cpu")
-        if not state:
-            return {}
-        dcp.load(state, storage_reader=reader, no_dist=True)
-        return state
-
-    model_sd = _load_dcp_dir(ckpt_dir / "sharded_model.tp00")
-    optim_sd = _load_dcp_dir(ckpt_dir / "optimizer.tp00")
-    if not model_sd:
+    model_dir = ckpt_dir / "sharded_model.tp00"
+    if not model_dir.is_dir() or not (model_dir / ".metadata").is_file():
         return metrics, readout_vec
 
-    # Compute exact weight Frobenius norms and readout vector
-    w_norms_sq: dict[str, float] = {}
+    try:
+        reader = dcp.FileSystemReader(str(model_dir))
+        meta = reader.read_metadata()
+        model_sd: dict[str, Any] = {}
+        for fqn, item in meta.state_dict_metadata.items():
+            if isinstance(item, TensorStorageMetadata):
+                model_sd[fqn] = torch.empty(item.size, dtype=item.properties.dtype, device="cpu")
+        if not model_sd:
+            return metrics, readout_vec
+        dcp.load(model_sd, storage_reader=reader, no_dist=True)
+    except Exception as exc:
+        sys.stderr.write(f"WARN: failed to load DCP checkpoint {model_dir}: {exc}\n")
+        return metrics, readout_vec
+
     w_body_sq = 0.0
     w_head_sq = 0.0
     w_emb_sq = 0.0
@@ -620,13 +649,12 @@ def _extract_dcp_spectral_metrics(ckpt_dir: Path) -> tuple[dict[str, Any], Any]:
         nsq = float((t * t).sum().item())
         if not math.isfinite(nsq):
             continue
-        w_norms_sq[fqn] = nsq
         if "layers." in fqn and t.ndim == 2 and "norm" not in fqn:
             w_body_sq += nsq
-        elif "output.weight" in fqn or fqn.endswith("output.output.weight"):
+        elif fqn.endswith("output.weight") or fqn.endswith("output.output.weight"):
             w_head_sq += nsq
             readout_vec = t.reshape(-1).clone()
-        elif "tok_embeddings" in fqn or "embed.weight" in fqn:
+        elif "tok_embeddings" in fqn or fqn.endswith("embed.weight"):
             w_emb_sq += nsq
 
     if w_body_sq > 0.0:
@@ -636,72 +664,11 @@ def _extract_dcp_spectral_metrics(ckpt_dir: Path) -> tuple[dict[str, Any], Any]:
     if w_emb_sq > 0.0:
         metrics["w_emb_frob"] = math.sqrt(w_emb_sq)
 
-    if optim_sd:
-        h_tr = 0.0
-        h_lmax = 0.0
-        fisher_tr = 0.0
-        mom_sq_svs: list[float] = []
-        head_diag_fisher: list[float] = []
-
-        for fqn, tensor in optim_sd.items():
-            if not hasattr(tensor, "float"):
-                continue
-            if fqn.endswith(".momentum"):
-                # Match corresponding parameter key
-                param_key = fqn[:-len(".momentum")]
-                if param_key.startswith("state."):
-                    param_key = param_key[len("state."):]
-                w_sq = w_norms_sq.get(param_key)
-                if w_sq is None:
-                    for k_cand, v_cand in w_norms_sq.items():
-                        if k_cand.endswith(param_key) or param_key.endswith(k_cand):
-                            w_sq = v_cand
-                            break
-                m_t = tensor.float()
-                m_sq = float((m_t * m_t).sum().item())
-                if w_sq is not None and math.isfinite(m_sq):
-                    h_tr += w_sq * m_sq
-                    mean_sq = m_sq / max(1, m_t.numel())
-                    if mean_sq > h_lmax:
-                        h_lmax = mean_sq
-                    if m_t.ndim == 2 and min(m_t.shape) <= 2048 and len(mom_sq_svs) < 256:
-                        try:
-                            svs = torch.linalg.svdvals(m_t)
-                            top = (svs[:32] ** 2).tolist()
-                            mom_sq_svs.extend(float(x) for x in top if math.isfinite(float(x)) and x > 0.0)
-                        except Exception:
-                            pass
-            elif fqn.endswith(".exp_avg_sq"):
-                f_t = tensor.float()
-                f_sum = float(f_t.clamp_min(0.0).sum().item())
-                if math.isfinite(f_sum):
-                    fisher_tr += f_sum
-                if ("output" in fqn) and not head_diag_fisher:
-                    flat = f_t.reshape(-1)
-                    k_top = min(256, flat.numel())
-                    if k_top > 0:
-                        vals = torch.topk(flat, k_top).values.tolist()
-                        head_diag_fisher = [float(x) for x in vals if math.isfinite(float(x)) and x > 0.0]
-
-        if h_tr > 0.0 and math.isfinite(h_tr):
-            metrics["hessian_trace"] = h_tr
-        if h_lmax > 0.0 and math.isfinite(h_lmax):
-            metrics["hessian_lambda_max"] = h_lmax
-        if fisher_tr >= 0.0 and math.isfinite(fisher_tr):
-            metrics["fisher_trace"] = fisher_tr
-        m_slope = _fit_power_law_slope(mom_sq_svs)
-        if m_slope is not None:
-            metrics["fisher_spectral_slope"] = m_slope
-        h_slope = _fit_power_law_slope(head_diag_fisher)
-        if h_slope is not None:
-            metrics["hessian_spectral_slope"] = h_slope
-        metrics.setdefault("grad_noise_scale", 0.0)
-
     return metrics, readout_vec
 
 
 def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict[str, Any]]:
-    """Collect FIELD_SCHEMA_V1 + #178 spectral/health + sealed loss/eval records from dump_dir."""
+    """Collect exact FIELD_SCHEMA_V1 weight/grad/norm/drift metrics + sealed loss/eval records from dump_dir."""
     train_rows = _read_jsonl(dump_dir / "metrics.train.jsonl")
     optim_rows = _read_jsonl(dump_dir / "metrics.optim.jsonl")
     health_rows = _read_jsonl(dump_dir / "metrics.health.jsonl")
@@ -784,7 +751,7 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
             rec["valid_loss"] = sum(log_ppls) / len(log_ppls)
             rec["valid_ppl_by_domain"] = ppls
 
-    # Extract #178 spectral/curvature metrics from saved DCP checkpoints
+    # Extract exact weight Frobenius norms & inter-checkpoint readout angular drift from DCP checkpoints
     ckpt_root = dump_dir / "checkpoints"
     if ckpt_root.is_dir():
         ckpt_dirs = sorted(
@@ -794,14 +761,14 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
         first_ro_vec = None
         for ckpt_dir in ckpt_dirs:
             step = int(ckpt_dir.name.split("_")[1])
-            spec_metrics, ro_vec = _extract_dcp_spectral_metrics(ckpt_dir)
+            ckpt_metrics, ro_vec = _extract_dcp_weight_metrics(ckpt_dir)
             if ro_vec is not None:
                 if first_ro_vec is None:
                     first_ro_vec = ro_vec
-                    spec_metrics.setdefault("readout_angular_drift", 0.0)
                 else:
                     try:
                         import torch
+
                         cos_sim = float(
                             torch.nn.functional.cosine_similarity(
                                 first_ro_vec.unsqueeze(0), ro_vec.unsqueeze(0)
@@ -809,12 +776,12 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
                         )
                         drift = max(0.0, 1.0 - max(-1.0, min(1.0, cos_sim)))
                         if math.isfinite(drift):
-                            spec_metrics["readout_angular_drift"] = drift
-                    except Exception:
-                        pass
-            if spec_metrics:
+                            ckpt_metrics["readout_angular_drift"] = drift
+                    except Exception as exc:
+                        sys.stderr.write(f"WARN: failed computing readout_angular_drift at step {step}: {exc}\n")
+            if ckpt_metrics:
                 rec = _ensure_step(step)
-                rec.update(spec_metrics)
+                rec.update(ckpt_metrics)
 
     if not by_step:
         _ensure_step(int(meta["steps"]))
@@ -842,7 +809,6 @@ def _run_worker(worker_args: list[str]) -> int:
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
-    # Never allow empty WANDB_CONFIG_PATHS to crash wandb pydantic Settings
     if not os.environ.get("WANDB_CONFIG_PATHS", "").strip():
         os.environ.pop("WANDB_CONFIG_PATHS", None)
 
@@ -865,9 +831,10 @@ def _run_worker(worker_args: list[str]) -> int:
                     if isinstance(meta_obj, dict):
                         for k, v in meta_obj.items():
                             if v is not None:
+                                cfg[f"v2_{k}"] = v
                                 cfg.setdefault(k, v)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    sys.stderr.write(f"WARN: failed parsing V2_RUN_META_JSON: {exc}\n")
             kwargs["config"] = cfg
             return orig_init(*args, **kwargs)
 
@@ -886,8 +853,8 @@ def _run_worker(worker_args: list[str]) -> int:
 
         if getattr(_wandb, "run", None) is not None:
             _wandb.finish()
-    except Exception:
-        pass
+    except Exception as exc:
+        sys.stderr.write(f"WARN: wandb.finish() failed: {exc}\n")
     return 0
 
 
@@ -944,8 +911,9 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parents[1]
     child_env = dict(os.environ)
     child_env.pop("WANDB_CONFIG_PATHS", None)
+    child_env.pop("BBQ2_DISABLE_CUSTOM_HOOKS", None)
     child_env["PYTHONPATH"] = str(repo_root)
-    child_env["TORCH_NCCL_HEARTBEAT_TIMEOUT_TIMEOUT"] = "600"
+    child_env["TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC"] = "1800"
     child_env["NCCL_IB_HCA"] = "mlx5"
     child_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     child_env["OMP_NUM_THREADS"] = "1"
