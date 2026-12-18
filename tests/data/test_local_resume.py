@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from xllm.config import DataLoaderConfig
+from xllm.config import ChatTemplateConf, DataLoaderConfig
 from xllm.data.build import build_data_loader
 from xllm.data.buffer_assembler.packer.packer import BestFitPacker, SimpleConcatPacker
 from xllm.data.dataloader import MultiSourceDataLoader
@@ -61,6 +61,7 @@ def test_build_data_loader_selects_packing_type(tmp_path, packing_type, packer_c
         data_parallel_rank=0,
         data_parallel_size=1,
         dataloader=DataLoaderConfig(buffer_size=2, packing_type=packing_type),
+        chat_template=ChatTemplateConf(),
     )
     loader = build_data_loader(_Tokenizer(), cfg)
     try:
@@ -89,6 +90,7 @@ def test_build_data_loader_preserves_config_values(monkeypatch, overrides):
     cfg = SimpleNamespace(
         data="/data/text:1:text:text", seq_len=8, batch_size=2,
         data_parallel_rank=1, data_parallel_size=4, dataloader=data_cfg,
+        chat_template=ChatTemplateConf(),
     )
     monkeypatch.setattr(build_module, "MultiSourceDataLoader", lambda **kwargs: kwargs)
     tokenizer = _Tokenizer()
@@ -99,6 +101,7 @@ def test_build_data_loader_preserves_config_values(monkeypatch, overrides):
         packing_type=data_cfg.packing_type, num_workers=data_cfg.num_workers,
         max_consecutive_skips=data_cfg.max_consecutive_skips,
         skip_long_docs=data_cfg.skip_long_docs, drop_datasets=data_cfg.drop_datasets,
+        chat_bricks_template=None,
     )
 
 

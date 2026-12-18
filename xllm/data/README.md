@@ -86,6 +86,27 @@ DATA_CFGS=(
 
 Set either `batch_size` or `global_batch_size`, not both.
 
+### Chat tokenization with chat-bricks (optional)
+
+By default chat sources are tokenized with the tokenizer's `apply_chat_template`.
+To tokenize some of them with [chat-bricks](https://github.com/Agent-One-Lab/chat-bricks)
+instead, install it and name the chat-bricks template:
+
+```bash
+pip install "chat-bricks>=0.2.0"
+```
+
+```bash
+  --chat_template.backend chat_bricks
+  --chat_template.template_name k2-horizon
+```
+
+Only the final tokenization step changes: record checks, the randomized system-prompt
+and tool-format choices, and tool-schema repair are the same for both backends. The template applies to every chat
+source (`chat_assistant` and `chat_assistant_tools`); `--tokenizer.template_dict_json`
+is not used by this backend. Records chat-bricks rejects are skipped and logged like
+records the chat template rejects.
+
 ## Bestfit Packing
 
 Our `bestfit` implementation is inspired by

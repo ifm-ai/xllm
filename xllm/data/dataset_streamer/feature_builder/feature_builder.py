@@ -63,11 +63,21 @@ class DefaultFeatureBuilder(FeatureBuilder):
 
 
 class ChatTemplateFeatureBuilder(FeatureBuilder):
-    """Use the tokenizer's HF chat template, matching the old dl1 SFT path."""
+    """Use the tokenizer's HF chat template, matching the old dl1 SFT path.
 
-    def __init__(self, text_format: str = "chat_assistant", conversation_key: str = "conversation"):
+    With ``chat_bricks_template`` set, the final tokenization step uses that chat-bricks
+    template instead; everything before it (record checks, randomized adjustments) is shared.
+    """
+
+    def __init__(
+        self,
+        text_format: str = "chat_assistant",
+        conversation_key: str = "conversation",
+        chat_bricks_template: Optional[str] = None,
+    ):
         self.text_format = text_format
         self.conversation_key = conversation_key
+        self.chat_bricks_template = chat_bricks_template
 
     def build(
         self,
@@ -81,6 +91,7 @@ class ChatTemplateFeatureBuilder(FeatureBuilder):
                 text_format=self.text_format,
                 conversation_key=self.conversation_key,
                 rng=self._rng_for_instance(instance),
+                chat_bricks_template=self.chat_bricks_template,
             )
         except ChatTemplateError as error:
             _log_skipped_sample(instance, error)
