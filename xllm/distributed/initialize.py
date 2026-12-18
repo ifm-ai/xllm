@@ -26,6 +26,8 @@ _PREV_CHUNK_RANK: Optional[int] = None
 # HSDP group for checkpoint saving and loading.
 _HYBRID_SHARD_DATA_PARALLEL_WORLD_SIZE: Optional[int] = None
 _HYBRID_SHARD_DATA_PARALLEL_GROUP: Optional[torch.distributed.ProcessGroup] = None
+# Whether process groups synchronize only their members when created (ft); also read by the groups built elsewhere.
+_LOCAL_SYNCHRONIZATION: bool = False
 
 
 def initialize_model_parallel(
@@ -34,7 +36,8 @@ def initialize_model_parallel(
     timeout: int,
     model_parallel_backend: Optional[str] = None,
     context_parallel_backend: Optional[str] = None,
-    ddp_backend: Optional[str] = None
+    ddp_backend: Optional[str] = None,
+    local_sync: bool = False,
 ) -> None:
     """
     Initialize GPU parallel groups.
@@ -46,6 +49,9 @@ def initialize_model_parallel(
         model_parallel_backend: model parallel backend,
         context_parallel_backend: context parallel backend,
         ddp_backend: data parallel backend
+        local_sync: only the members of each group synchronize when it is created (used by ft, where
+            groups are rebuilt on every restart and a global barrier per group grows with the world size);
+            the groups created later (Muon's) follow it through get_local_synchronization()
 
     """
     # Get world size and rank. Ensure some consistencies.
@@ -54,6 +60,9 @@ def initialize_model_parallel(
     ensure_divisibility(world_size, model_parallel_size)
     ensure_divisibility(world_size, model_parallel_size * context_parallel_size)
     rank = torch.distributed.get_rank()
+
+    global _LOCAL_SYNCHRONIZATION
+    _LOCAL_SYNCHRONIZATION = local_sync
 
     data_parallel_size = int(world_size / (model_parallel_size * context_parallel_size))
     device = torch.device(torch.cuda.current_device())
@@ -76,7 +85,9 @@ def initialize_model_parallel(
     for j in range(context_parallel_size):
         for k in range(model_parallel_size):
             ranks = groups[:, j, k].tolist()
-            group = torch.distributed.new_group(ranks, timeout=timeout, backend=ddp_backend, device_id=device)
+            group = torch.distributed.new_group(
+                ranks, timeout=timeout, backend=ddp_backend, device_id=device, use_local_synchronization=local_sync
+            )
             if j == found[1] and k == found[2]:
                 _DATA_PARALLEL_GROUP = group
 
@@ -87,7 +98,8 @@ def initialize_model_parallel(
         for j in range(context_parallel_size):
             ranks = groups[i, j, :].tolist()
             group = torch.distributed.new_group(
-                ranks, timeout=timeout, backend=model_parallel_backend, device_id=device
+                ranks, timeout=timeout, backend=model_parallel_backend, device_id=device,
+                use_local_synchronization=local_sync,
             ) if model_parallel_size > 1 else None
 
             if i == found[0] and j == found[1]:
@@ -101,7 +113,8 @@ def initialize_model_parallel(
         for k in range(model_parallel_size):
             ranks = groups[i, :, k].tolist()
             group = torch.distributed.new_group(
-                ranks, timeout=timeout, backend=context_parallel_backend, device_id=device
+                ranks, timeout=timeout, backend=context_parallel_backend, device_id=device,
+                use_local_synchronization=local_sync,
             ) if context_parallel_size > 1 else None
 
             if i == found[0] and k == found[2]:
@@ -116,9 +129,16 @@ def initialize_model_parallel(
     groups = torch.LongTensor(range(world_size)).reshape(-1, model_parallel_size)
     for k in range(model_parallel_size):
         ranks = groups[:, k].tolist()
-        group = torch.distributed.new_group(ranks, timeout=timeout, backend=ddp_backend, device_id=device)
+        group = torch.distributed.new_group(
+            ranks, timeout=timeout, backend=ddp_backend, device_id=device, use_local_synchronization=local_sync
+        )
         if k == found[2]:
             _HYBRID_SHARD_DATA_PARALLEL_GROUP = group
+
+
+def get_local_synchronization() -> bool:
+    """Whether new process groups must be created with use_local_synchronization (set by initialize_model_parallel)."""
+    return _LOCAL_SYNCHRONIZATION
 
 
 def model_parallel_is_initialized() -> bool:
@@ -272,3 +292,6 @@ def destroy_model_parallel() -> None:
 
     global _HYBRID_SHARD_DATA_PARALLEL_GROUP
     _HYBRID_SHARD_DATA_PARALLEL_GROUP = None
+
+    global _LOCAL_SYNCHRONIZATION
+    _LOCAL_SYNCHRONIZATION = False
