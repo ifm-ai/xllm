@@ -60,6 +60,7 @@ class HareBlock(nn.Module):
             residual_func=cfg.residual_func,
             residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
+            hc_backend=cfg.hc_backend,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
         )
@@ -81,6 +82,7 @@ class HareBlock(nn.Module):
             residual_func=cfg.residual_func,
             residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
+            hc_backend=cfg.hc_backend,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
         )

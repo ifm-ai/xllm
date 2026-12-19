@@ -121,7 +121,7 @@ class Transformer(XLLModel):
 
         # embeddings
         emb = self.embed(tokens)
-        streams = self.embed_stream_write(emb, streams=None)
+        streams = self.embed_stream_write(emb)
         # rope frequencies
         freq_cis = None if self.rope is None else self.rope.get_freqs_cis(cache_len, cache_len + seq_len, streams.device)
 
@@ -148,7 +148,7 @@ class Transformer(XLLModel):
             if cache is not None:
                 cache[i] = layer_cache
 
-        x = self.out_stream_read(streams)
+        x, _ = self.out_stream_read(streams)
         logits_or_loss = self.output(x, targets, token_mask)
         if targets is not None and self.context_parallel_size > 1:
             logits_or_loss = gather_from_context_parallel_region(logits_or_loss)
