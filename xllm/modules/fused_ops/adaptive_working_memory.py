@@ -6,7 +6,7 @@ from torch import Tensor
 from torch.autograd.function import FunctionCtx
 import torch.nn.functional as F
 from einops import rearrange, repeat
-from xllm.health_metrics import get_active_health_collector
+from xllm.metrics import health
 
 from xllm_extension.ops import (
     group_rms_norm_fwd,
@@ -123,7 +123,6 @@ def _adaptive_working_memory_fwd(
     eps: float,
     health_layer_id: Optional[int],
 ):
-    health_collector = get_active_health_collector() if health_layer_id is not None else None
     bsz, n_heads, seq_len, qk_head_dim = query.shape
     _, n_kv_heads, _, v_head_dim = value.shape
     assert seq_len % chunk_size == 0
@@ -231,8 +230,7 @@ def _adaptive_working_memory_fwd(
             log_norm_term = torch.logaddexp(log_norm_term_curr, log_norm_term)
             # B x K x S x 1
             ratio = torch.exp(log_norm_term_curr - log_norm_term)[..., None]  # fp32
-            if health_collector is not None:
-                health_collector.record_gekko_update_ratio(health_layer_id, ratio)
+            health.record_gekko_update_ratio(health_layer_id, ratio)
             # (B*K) x C x V
             prev_v = rearrange(prev_v, 'b k c v -> (b k) c v')
             prev_qk = rearrange(prev_qk, 'b k c s -> (b k) c s')
