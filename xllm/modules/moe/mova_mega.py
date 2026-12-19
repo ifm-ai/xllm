@@ -196,7 +196,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             init_method=init_fn
         )
         self.v_cema = MultiHeadComplexEMA(
-            vdim, ndim, cema_backend, cema_residual
+            vdim, ndim, cema_backend, True
         )
 
         # qk-norm
