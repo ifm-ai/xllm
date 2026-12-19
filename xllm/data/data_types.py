@@ -52,6 +52,10 @@ class Batch:
     src_infos: Optional[List[List[SourceInfo]]] = None  # [batch_idx][source_idx]
     padding_ratio: float = -1.0
     truncation_ratio: float = -1.0
+    # causal attention work summed over the batch, relative to one document filling a sequence (metrics.attention_work)
+    attn_work: float = -1.0
+    cp_imbalance: float = -1.0  # busiest context-parallel slice over the mean slice, worst sequence of the batch
+    segments: int = -1  # documents the varlen attention sees in the batch (a new one starts after each EOS)
 
     def __post_init__(self):
         assert self.x.ndim == 2

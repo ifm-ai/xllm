@@ -12,6 +12,7 @@ from logging import getLogger
 
 from xllm.data.dataset_streamer.dataset_streamer import DatasetStreamer
 from xllm.data.buffer_assembler.packer.packer import Packer, untrained_chunks, untrained_spans
+from xllm.metrics.data import refill_stats
 from xllm.data.data_types import Instance, PackedSeq
 
 logger = getLogger()
@@ -87,6 +88,7 @@ class BufferAssembler:
                 thread_name_prefix="xllm-tokenizer",
             )
         self.refill_token_budget = seq_len * num_buffered_seq
+        self.num_buffered_seq = int(num_buffered_seq)
         self.ds_budgets: Dict[str, float] = {
             ds: w * self.refill_token_budget
             for ds, w in dataset_weights.items()
@@ -103,6 +105,11 @@ class BufferAssembler:
         self._buffers: List[List[PackedSeq]] = [[], []]
         self._idxs: List[int] = [0, 0]
         self._active: int = 0
+        # refill_stats() of each slot, computed when it was packed
+        self._stats: List[Dict[str, float]] = [{}, {}]
+        # records dropped while reading, by reason, since the last refill started; tokenizer threads add to it
+        self._skipped: Dict[str, int] = {"invalid": 0}
+        self._skipped_lock = threading.Lock()
 
         self._prefetch_thread: Optional[threading.Thread] = None
         self._prefetch_pending = False
@@ -172,6 +179,8 @@ class BufferAssembler:
                 raise RuntimeError("Dataloader is closing")
             ex = streamer.build_features(raw)
             if ex is None:
+                with self._skipped_lock:
+                    self._skipped["invalid"] += 1
                 consecutive_skips += 1
                 if consecutive_skips >= self.max_consecutive_skips:
                     raise RuntimeError(
@@ -233,6 +242,9 @@ class BufferAssembler:
         """
         measure_first_refill = self._timing_fh is not None and not self._first_refill_timed
         refill_start = time.perf_counter() if measure_first_refill else None
+        stats_start = time.perf_counter()
+        with self._skipped_lock:
+            self._skipped = {reason: 0 for reason in self._skipped}
         if self._close_event.is_set():
             raise RuntimeError("Dataloader is closing")
         if rng_state is not None:
@@ -264,16 +276,26 @@ class BufferAssembler:
             prefill_items.extend(self._tokenize_sources_to_budget_parallel(source_targets))
 
         self._rng.shuffle(prefill_items)
+        doc_lengths = [len(instance.tokens) for _, instance in prefill_items]
         for ds, instance in prefill_items:
             self.packer.prefill(ds, instance)
 
         inactive = 1 - self._active
+        long_before = self.packer.skipped_long_docs
         seqs = self.packer.pack()
+        with self._skipped_lock:
+            skipped = dict(self._skipped)
+        skipped["long"] = self.packer.skipped_long_docs - long_before
+        stats = refill_stats(
+            doc_lengths, skipped, seqs, self.packer.pending_lengths(), self.ds_budgets,
+            self.seq_len, self.num_buffered_seq, time.perf_counter() - stats_start,
+        )
 
         self._rng.shuffle(seqs)
 
         self._buffers[inactive] = seqs
         self._idxs[inactive] = 0
+        self._stats[inactive] = stats
 
         if measure_first_refill:
             assert refill_start is not None
@@ -316,6 +338,11 @@ class BufferAssembler:
     # ------------------------------------------------------------------
     # Public interface
     # ------------------------------------------------------------------
+
+    def buffer_stats(self) -> Dict[str, float]:
+        """refill_stats() of the buffer sequences are popped from; empty before the first refill."""
+        with self._state_lock:
+            return dict(self._stats[self._active])
 
     def pop_packed(self) -> PackedSeq:
         with self._state_lock:
