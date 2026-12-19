@@ -172,7 +172,7 @@ class MovingAverageGatedAttention(nn.Module):
             init_method=init_fn
         )
         self.kv_cema = MultiHeadComplexEMA(
-            kdim + vdim, ndim, cema_backend, cema_residual
+            kdim + vdim, ndim, cema_backend, True
         )
 
         # qk-norm
@@ -422,7 +422,7 @@ class MovingAverageGatedAttention(nn.Module):
 
         # calc K & V
         xk = self.wk(x)
-        xv = self.wv(x)
+        xv = F.silu(self.wv(x))
 
         # CEMA on KV
         xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
@@ -433,7 +433,7 @@ class MovingAverageGatedAttention(nn.Module):
         kv = rearrange(kv, 'b l (k d) -> b l k d', k=self.local_kv_heads)
         xk, xv = torch.split(kv, [self.head_dim, self.v_head_dim], dim=-1)
         xk = rearrange(xk, 'b l k s -> b l (k s)')
-        xv = F.silu(rearrange(xv, 'b l k v -> b l (k v)'))
+        xv = rearrange(xv, 'b l k v -> b l (k v)')
 
         # B x L x D/TP
         mx = self.cema_norm(cema + res)
