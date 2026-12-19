@@ -271,6 +271,12 @@ def _resolve_resume_checkpoint_dir(
     if not isinstance(parent_cfg, dict):
         raise ValueError(f"Resume checkpoint config.json must be a JSON object: {cfg_real}")
 
+    if parent_cfg.get("base_model_dir") is not None:
+        raise ValueError(
+            f"Chained forks are forbidden: resume parent checkpoint already has "
+            f"base_model_dir={parent_cfg.get('base_model_dir')!r} ({cfg_real})"
+        )
+
     if expected_arch is not None:
         p_model = parent_cfg.get("model")
         if not isinstance(p_model, dict):
@@ -294,11 +300,12 @@ def _resolve_resume_checkpoint_dir(
 
     p_slurm = parent_cfg.get("slurm")
     p_world_size = p_slurm.get("world_size") if isinstance(p_slurm, dict) else None
-    if expected_world_size is not None and p_world_size is not None and int(p_world_size) != int(expected_world_size):
-        raise ValueError(
-            f"Resume checkpoint world_size={p_world_size!r} does not match fork "
-            f"world_size={expected_world_size!r} ({cfg_real})"
-        )
+    if expected_world_size is not None:
+        if p_world_size is None or type(p_world_size) is not int or p_world_size != int(expected_world_size):
+            raise ValueError(
+                f"Resume checkpoint slurm.world_size={p_world_size!r} must exist and match fork "
+                f"world_size={expected_world_size!r} ({cfg_real})"
+            )
 
     p_gb = parent_cfg.get("global_batch_size")
     if p_gb is None and parent_cfg.get("batch_size") is not None:
@@ -1142,9 +1149,13 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
             or fork_verif.get("data_state_restored") is not True
             or type(fork_verif.get("n_loaded_optim_state_params")) is not int
             or fork_verif["n_loaded_optim_state_params"] <= 0
+            or type(fork_verif.get("parent_step")) is not int
+            or fork_verif["parent_step"] != int(meta["parent_step"])
+            or type(fork_verif.get("parent_tokens")) is not int
+            or fork_verif["parent_tokens"] != int(meta["parent_tokens"])
         ):
             raise RuntimeError(
-                f"resume_from_run_id={meta['resume_from_run_id']!r} did not reload base optimizer/data state: {fork_verif}"
+                f"resume_from_run_id={meta['resume_from_run_id']!r} fork verification mismatch: {fork_verif}"
             )
 
     return [by_step[s] for s in sorted(by_step)]

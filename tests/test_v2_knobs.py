@@ -698,8 +698,9 @@ def test_freeze_readout_tied_fail_closed_optimizers_and_fsdp2() -> None:
 
                 osd = get_sharded_optimizer_state(fork_m, fork_opt, True)
                 expected_groups = [list(g["params"]) for g in osd["param_groups"]]
+                expected_ids = [(g.get("algorithm"), g.get("role")) for g in osd["param_groups"]]
                 dcp.load(osd, checkpoint_id=ckpt_dir / "optim")
-                filter_optimizer_state_for_model(osd, expected_groups)
+                filter_optimizer_state_for_model(osd, expected_groups, expected_group_identities=expected_ids)
                 set_sharded_optimizer_state(fork_m, fork_opt, osd, True)
                 restore_fork_optimizer_config(fork_opt, fork_sched, fork_cfg)
 
@@ -877,6 +878,96 @@ def test_save_checkpoint_every_and_resume_validation_and_fork_schedules() -> Non
             raised = "num_layers" in str(exc)
         assert raised, "train._validate_base_checkpoint_config must reject n_layers mismatch"
 
+        # Chained fork (parent checkpoint already has non-null base_model_dir) must fail closed in both entrypoint and train.py.
+        ckpt_chained = _make_fake_ckpt(root, "chained_parent", 10)
+        chained_cfg = json.loads((ckpt_chained / "config.json").read_text(encoding="utf-8"))
+        chained_cfg["base_model_dir"] = "/some/earlier/checkpoint_00000010"
+        (ckpt_chained / "config.json").write_text(json.dumps(chained_cfg) + "\n", encoding="utf-8")
+        raised = False
+        try:
+            ep.resolve_train_config(
+                {"d_model": 384, "n_layers": 8, "train_steps": 10, "resume_from_run_id": "chained_parent", "resume_from_step": 10},
+                nproc=8,
+                nnodes=1,
+                dump_dir=root / "fork_chained" / "train_output",
+                wandb_entity="mbzuai-llm",
+                wandb_project="test",
+                wandb_name="test",
+                sealed_runs_root=root,
+                current_run_id="fork_chained",
+            )
+        except ValueError as exc:
+            raised = "Chained forks are forbidden" in str(exc)
+        assert raised, "Entrypoint must reject chained fork"
+
+        good_fork_cfg = TrainerConf(
+            slurm=SlurmConf(world_size=8),
+            model=ModelConf(
+                arch="transformer",
+                model_dim=384,
+                num_layers=8,
+                ffn_hidden_dim=1024,
+                num_heads=3,
+                num_kv_heads=3,
+                head_dim=128,
+                vocab_size=32256,
+            ),
+            optim=OptimConf(optimizer="muon"),
+            valid=ValidConf(),
+            tokenizer=TokenizerConf(),
+            dataloader=DataLoaderConfig(),
+            dcp_for_optimizer=True,
+            reload_base_optim_state=True,
+            reload_base_data_state=True,
+        )
+        raised = False
+        try:
+            train_mod._validate_base_checkpoint_config(str(ckpt_chained), good_fork_cfg)
+        except RuntimeError as exc:
+            raised = "Chained forks are forbidden" in str(exc)
+        assert raised, "train._validate_base_checkpoint_config must reject chained fork"
+
+        # Missing world_size in parent config.json must fail closed in both entrypoint and train.py.
+        ckpt_no_ws = _make_fake_ckpt(root, "no_ws_parent", 10)
+        no_ws_cfg = json.loads((ckpt_no_ws / "config.json").read_text(encoding="utf-8"))
+        no_ws_cfg["slurm"] = {}
+        (ckpt_no_ws / "config.json").write_text(json.dumps(no_ws_cfg) + "\n", encoding="utf-8")
+        raised = False
+        try:
+            ep.resolve_train_config(
+                {"d_model": 384, "n_layers": 8, "train_steps": 10, "resume_from_run_id": "no_ws_parent", "resume_from_step": 10},
+                nproc=8,
+                nnodes=1,
+                dump_dir=root / "fork_no_ws" / "train_output",
+                wandb_entity="mbzuai-llm",
+                wandb_project="test",
+                wandb_name="test",
+                sealed_runs_root=root,
+                current_run_id="fork_no_ws",
+            )
+        except ValueError as exc:
+            raised = "world_size" in str(exc)
+        assert raised, "Entrypoint must reject missing slurm.world_size"
+
+        raised = False
+        try:
+            train_mod._validate_base_checkpoint_config(str(ckpt_no_ws), good_fork_cfg)
+        except RuntimeError as exc:
+            raised = "world_size" in str(exc)
+        assert raised, "train._validate_base_checkpoint_config must reject missing slurm.world_size"
+
+        # filter_optimizer_state_for_model must reject shifted role/algorithm identities.
+        raised = False
+        try:
+            filter_optimizer_state_for_model(
+                {"param_groups": [{"algorithm": "muon", "params": ["w"]}, {"algorithm": "adamw", "role": "final_norm", "params": ["n"]}], "state": {}},
+                [["w"], ["n"]],
+                expected_group_identities=[("muon", None), ("adamw", "embed")],
+            )
+        except RuntimeError as exc:
+            raised = "identity mismatch" in str(exc)
+        assert raised, "filter_optimizer_state_for_model must reject role identity shift"
+
         # Verify actual lr_wsd schedule decays linearly from 1.0*lr to 0.0 over 10 steps.
         wsd_fn = build_lr_fn(
             OptimConf(
@@ -999,6 +1090,7 @@ def test_collect_telemetry_freeze_readout_and_fork_invariants() -> None:
             "n_eq": 0.1,
             "freeze_readout": True,
             "resume_from_run_id": "parent_a",
+            "parent_step": 10,
             "parent_tokens": 10 * 128 * 2048,
         }
         sha = "a" * 64
@@ -1041,8 +1133,31 @@ def test_collect_telemetry_freeze_readout_and_fork_invariants() -> None:
             raised = True
         assert raised
 
+        # Mismatched parent_step / parent_tokens -> fail closed.
         (dump / "fork_resume_verification.json").write_text(
-            json.dumps({"reload_base_optim_state": True, "data_state_restored": True, "n_loaded_optim_state_params": 10})
+            json.dumps({
+                "reload_base_optim_state": True,
+                "data_state_restored": True,
+                "n_loaded_optim_state_params": 10,
+                "parent_step": 99,
+                "parent_tokens": 10 * 128 * 2048,
+            })
+        )
+        raised = False
+        try:
+            ep.collect_telemetry_records(dump, base_meta)
+        except RuntimeError:
+            raised = True
+        assert raised
+
+        (dump / "fork_resume_verification.json").write_text(
+            json.dumps({
+                "reload_base_optim_state": True,
+                "data_state_restored": True,
+                "n_loaded_optim_state_params": 10,
+                "parent_step": 10,
+                "parent_tokens": 10 * 128 * 2048,
+            })
         )
         recs = ep.collect_telemetry_records(dump, base_meta)
         assert len(recs) == 2

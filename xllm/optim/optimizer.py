@@ -74,12 +74,14 @@ def restore_optimizer_config(optimizer, cfg: OptimConf):
 def filter_optimizer_state_for_model(
     reloaded_optim_state_dict: dict,
     expected_group_params: list[list],
+    expected_group_identities: list[tuple] | None = None,
 ) -> dict:
     """Align a reloaded DCP optimizer state dict to the current model's trainable param groups.
 
     When forking from a checkpoint with a different freeze mask (e.g., freeze_readout=False -> True),
     newly frozen parameters are absent from the fork's optimizer; restoring each group's expected
-    parameter list and filtering state keys keeps all trainable momentum/moment buffers intact.
+    parameter list, verifying (algorithm, role) identity per group, and filtering state keys keeps
+    all trainable momentum/moment buffers intact without silently shifting role hyperparameters.
     """
     groups = reloaded_optim_state_dict.get("param_groups")
     if not isinstance(groups, list) or len(groups) != len(expected_group_params):
@@ -88,6 +90,16 @@ def filter_optimizer_state_for_model(
             f"got {len(groups) if isinstance(groups, list) else type(groups).__name__}, "
             f"expected {len(expected_group_params)}"
         )
+    if expected_group_identities is not None:
+        if len(expected_group_identities) != len(groups):
+            raise RuntimeError("expected_group_identities length mismatch")
+        for idx, (group, exp_id) in enumerate(zip(groups, expected_group_identities)):
+            act_id = (group.get("algorithm"), group.get("role"))
+            if act_id != exp_id:
+                raise RuntimeError(
+                    f"Reloaded optimizer param_groups[{idx}] identity mismatch: "
+                    f"checkpoint has {act_id!r}, fork expects {exp_id!r}"
+                )
     for group, expected_params in zip(groups, expected_group_params):
         group["params"] = list(expected_params)
     expected_param_set = {p for params in expected_group_params for p in params}

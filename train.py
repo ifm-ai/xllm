@@ -134,6 +134,12 @@ def _validate_base_checkpoint_config(base_model_dir: str, cfg: TrainerConf) -> D
     if not isinstance(parent_cfg, dict):
         raise RuntimeError(f"Base model checkpoint config.json must be a JSON object: {cfg_path}")
 
+    if parent_cfg.get("base_model_dir") is not None:
+        raise RuntimeError(
+            f"Chained forks are forbidden: base checkpoint already has base_model_dir="
+            f"{parent_cfg.get('base_model_dir')!r} ({cfg_path})"
+        )
+
     p_model = parent_cfg.get("model")
     if not isinstance(p_model, dict):
         raise RuntimeError(f"Base model checkpoint config.json missing 'model' object: {cfg_path}")
@@ -167,10 +173,10 @@ def _validate_base_checkpoint_config(base_model_dir: str, cfg: TrainerConf) -> D
     if cfg.reload_base_data_state:
         p_slurm = parent_cfg.get("slurm")
         p_ws = p_slurm.get("world_size") if isinstance(p_slurm, dict) else None
-        if p_ws is not None and int(p_ws) != int(cfg.slurm.world_size):
+        if p_ws is None or type(p_ws) is not int or p_ws != int(cfg.slurm.world_size):
             raise RuntimeError(
-                f"Base checkpoint world_size={p_ws!r} does not match fork world_size={cfg.slurm.world_size!r} "
-                f"(required for reload_base_data_state=True)"
+                f"Base checkpoint slurm.world_size={p_ws!r} must exist and match fork "
+                f"world_size={cfg.slurm.world_size!r} (required for reload_base_data_state=True)"
             )
     return parent_cfg
 
@@ -563,9 +569,15 @@ def main(cfg: TrainerConf):
                 raise RuntimeError(
                     f"reload_base_data_state=True base training_state missing 'data_state': {base_training_state_path}"
                 )
+            raw_base_step = reloaded_base_ts.get("step")
+            if type(raw_base_step) is not int or raw_base_step <= 0:
+                raise RuntimeError(
+                    f"reload_base_data_state=True base training_state missing positive int 'step': "
+                    f"got {raw_base_step!r} in {base_training_state_path}"
+                )
             data_iterator.set_state(reloaded_base_ts["data_state"])
             data_state_restored = True
-            restored_data_step = int(reloaded_base_ts.get("step", 0))
+            restored_data_step = raw_base_step
             del reloaded_base_ts
             logger.info(
                 f"Reloaded base data_iterator state from {base_training_state_path} "
@@ -578,8 +590,15 @@ def main(cfg: TrainerConf):
             if cfg.dcp_for_optimizer:
                 reloaded_optim_state_dict = get_sharded_optimizer_state(model, optimizer, cfg.dcp_for_optimizer)
                 expected_group_params = [list(g["params"]) for g in reloaded_optim_state_dict["param_groups"]]
+                expected_group_identities = [
+                    (g.get("algorithm"), g.get("role")) for g in reloaded_optim_state_dict["param_groups"]
+                ]
                 dist_ckpt.load(reloaded_optim_state_dict, checkpoint_id=base_optim_path, process_group=hsdp_group)
-                filter_optimizer_state_for_model(reloaded_optim_state_dict, expected_group_params)
+                filter_optimizer_state_for_model(
+                    reloaded_optim_state_dict,
+                    expected_group_params,
+                    expected_group_identities=expected_group_identities,
+                )
             else:
                 reloaded_optim_state_dict = torch.load(base_optim_path, map_location="cpu", weights_only=True)
             set_sharded_optimizer_state(model, optimizer, reloaded_optim_state_dict, cfg.dcp_for_optimizer)
