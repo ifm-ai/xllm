@@ -1,6 +1,7 @@
 """model.embed_multiplier automatically scales residual-stream norm eps by embed_multiplier^2.
 
-A model whose branch outputs are scaled by c (each block's wo, fc2 and routed experts' weight2 × c), and the same
+A model whose branch outputs are scaled by c (each block's wo, fc2 and routed experts' weight2 × c, and MEGA's
+output, wo's plus the CEMA's), and the same
 model with embed_multiplier m = 1/c: the second model's residual stream is the first's × m, every read of the stream
 is a norm, and with each stream norm's eps automatically scaled by m² every norm computes the same output while
 in-branch norms keep rmsnorm_eps. With c a power of 2 the loss, every gradient and the inference logits match bit for
@@ -20,6 +21,7 @@ import pytest
 import torch
 
 from xllm.config import ModelConf
+from xllm.modules.fused_ops.attention.softmax.sca import XATTN_SCA_ENABLED
 
 C = 0.5  # the depth factor; m = 1/C
 M = 1 / C
@@ -31,7 +33,8 @@ SEQ = 2 * CHUNK * CP  # two Gekko chunks per context-parallel rank
 GEKKO = ModelConf(  # the 30M recipe's Gekko at d768, 2 layers
     arch="gekko", model_dim=768, num_layers=2, num_heads=4, num_kv_heads=2, head_dim=256, v_head_dim=256,
     rope_head_dim=128, rope_base=500000, ffn_hidden_dim=2048, swiglu=True, qknorm=True, attn_gate_func="softplus",
-    causal_conv_width=4, causal_conv_weight_normalization=True, causal_conv_backend="triton", sca_backend="xattn",
+    causal_conv_width=4, causal_conv_weight_normalization=True, causal_conv_backend="triton",
+    sca_backend="xattn" if XATTN_SCA_ENABLED else "swift",  # xattn when installed
     apply_rmsnorm=True, layernorm_num_groups=2, timenorm_num_groups=16, timenorm_beta1=0.999, timenorm_beta2=0.9999,
     init_mode="he", vocab_size=1024, chunk_size=CHUNK, ddp_backend="fsdp2",
 )
@@ -51,26 +54,35 @@ TRANSFORMER_MOVA = replace(
     TRANSFORMER_MOE, num_values=4, num_activated_values=2, mova_backend="torch",
 )
 BRANCH_OUT = (
-    "gda.wo.weight",
     "attention.wo.weight",
     "mova.wo.weight",
     "nffn.fc2.weight",
     "moe.fc2.weight",
     "moe.experts.weight2",
 )
+# Gekko's MEGA adds its CEMA output after wo (h = wo(attn) + cema), so its branch is scaled at the residual's input h
+BRANCH_IN = ("mega.residual",)
+# the norms that read the residual stream: their eps carries cfg.stream_eps_scale
+STREAM_NORMS = ("attention.norm", "mova.norm", "nffn.norm", "moe.norm", "timenorm", "final_norm", "residual.norm")
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels need a GPU")
 
 
 @pytest.fixture(scope="module", autouse=True)
 def tensor_parallel():
     """Under torchrun, every test runs with tensor (default) or context parallel (STREAM_EPS_PARALLEL=cp) = the
-    number of processes."""
+    number of processes. On one process, a one-process group."""
     if WORLD > 1:
         from xllm.distributed import initialize_model_parallel
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         torch.distributed.init_process_group("nccl")
         initialize_model_parallel(WORLD // CP, CP, timeout=600)
-    yield
+        yield
+    elif torch.distributed.is_initialized():
+        yield
+    else:  # one process: Gekko's CEMA init broadcasts, so it needs a process group
+        torch.distributed.init_process_group("gloo", store=torch.distributed.HashStore(), rank=0, world_size=1)
+        yield
+        torch.distributed.destroy_process_group()
 
 
 def build(cfg, branch_scale=1.0, unscale_stream_eps=False):
@@ -84,21 +96,13 @@ def build(cfg, branch_scale=1.0, unscale_stream_eps=False):
             for n, p in model.named_parameters():
                 if n.endswith(BRANCH_OUT):
                     p.mul_(branch_scale)
+        for n, m in model.named_modules():
+            if n.endswith(BRANCH_IN):
+                m.register_forward_pre_hook(lambda m, args: (args[0] * branch_scale,) + args[1:])
     if unscale_stream_eps:
-        scale = cfg.stream_eps_scale
-        for mod in model.modules():
-            if hasattr(mod, "norm_eps"):
-                mod.norm_eps /= scale
-                if hasattr(mod, "norm"):
-                    mod.norm.eps /= scale
-                if hasattr(mod, "final_norm"):
-                    mod.final_norm.eps /= scale
-            if hasattr(mod, "timenorm"):
-                mod.timenorm.eps /= scale
-            if hasattr(mod, "final_norm") and not hasattr(mod, "norm_eps"):
-                mod.final_norm.eps /= scale
-            if hasattr(mod, "residual") and hasattr(mod.residual, "norm"):
-                mod.residual.norm.eps /= scale
+        for n, mod in model.named_modules():
+            if n.endswith(STREAM_NORMS):
+                mod.eps /= cfg.stream_eps_scale
     return model.cuda().to(torch.bfloat16)
 
 
@@ -148,31 +152,35 @@ def test_stream_vs_inbranch_norm_eps(base, norm):
     model = build(cfg)
 
     for layer in model.layers:
-        if hasattr(layer, "gda"):
-            assert math.isclose(layer.gca.timenorm.eps, want_time, rel_tol=1e-12)
-            assert math.isclose(layer.gca.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
-            assert math.isclose(layer.gca.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
-            assert math.isclose(layer.gca.attn_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
-            assert math.isclose(layer.gca.adaptive_working_memory.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+        if hasattr(layer, "mega"):
+            assert math.isclose(layer.mega.timenorm.eps, want_time, rel_tol=1e-12)
+            assert math.isclose(layer.mega.cema_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+            assert math.isclose(layer.mega.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+            assert math.isclose(layer.mega.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+            assert math.isclose(layer.mega.attn_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+            assert math.isclose(layer.mega.adaptive_working_memory.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
         if hasattr(layer, "attention"):
             assert math.isclose(layer.attention.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.attention.norm_eps, want_norm, rel_tol=1e-12)
             assert math.isclose(layer.attention.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
             assert math.isclose(layer.attention.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
         if hasattr(layer, "mova"):
             assert math.isclose(layer.mova.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.mova.norm_eps, want_norm, rel_tol=1e-12)
             assert math.isclose(layer.mova.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
             assert math.isclose(layer.mova.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
         if hasattr(layer, "nffn"):
             assert math.isclose(layer.nffn.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.nffn.norm_eps, want_norm, rel_tol=1e-12)
         if hasattr(layer, "moe"):
             assert math.isclose(layer.moe.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.moe.norm_eps, want_norm, rel_tol=1e-12)
 
     want_final = want_time if cfg.arch in ("gekko", "hybrid") else want_norm
     assert math.isclose(model.output.final_norm.eps, want_final, rel_tol=1e-12)
+
+    # STREAM_NORMS, which unscale_stream_eps undoes, are exactly the norms embed_multiplier changes
+    def eps(m):
+        return {n: mod.eps for n, mod in m.named_modules() if isinstance(getattr(mod, "eps", None), float)}
+    plain = eps(build(replace(cfg, embed_multiplier=1.0)))
+    changed = {n for n, e in eps(model).items() if e != plain[n]}
+    assert changed == {n for n, _ in model.named_modules() if n.endswith(STREAM_NORMS)}, changed
 
 
 @gpu
@@ -180,6 +188,8 @@ def test_stream_vs_inbranch_norm_eps(base, norm):
 @pytest.mark.parametrize("norm", NORMS, ids=["rmsnorm", "layernorm"])
 @pytest.mark.parametrize("base", ARCHS, ids=ARCH_IDS)
 def test_training_matches_branch_scale(base, norm, fused):
+    if fused and base.arch in ("gekko", "hybrid"):
+        pytest.skip("Gekko's MEGA block has no fused training path (NotImplementedError)")
     base = replace(base, fused_block=fused, **norm)
     want_loss, want = loss_and_grads(base, branch_scale=C)
     got_loss, got = loss_and_grads(replace(base, embed_multiplier=M))
