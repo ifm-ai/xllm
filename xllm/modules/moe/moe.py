@@ -57,6 +57,7 @@ class NormalizedMoE(nn.Module):
         residual_heads: Optional[int] = None,
         init_mode: str = 'gaussian',
         init_std: Optional[float] = None,
+        hc_backend: str = 'triton',
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -141,7 +142,8 @@ class NormalizedMoE(nn.Module):
         ) if ffn_hidden_dim > 0 else None
 
         self.res_read, self.res_write = build_residual(
-            residual_func, model_dim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
+            residual_func, model_dim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale,
+            backend=hc_backend,
         )
 
         for fc, tp_dim in ((self.fc1, 1), (self.fc2, 0), (self.fc3, 1)):  # row, column, row parallel

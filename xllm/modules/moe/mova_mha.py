@@ -85,6 +85,7 @@ class MoVAttention(MultiheadAttention):
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
+        hc_backend: str = 'triton',
     ):
         super(MultiheadAttention, self).__init__()
         self.layer_id = layer_id
@@ -260,7 +261,8 @@ class MoVAttention(MultiheadAttention):
         )
 
         self.res_read, self.res_write = build_residual(
-            residual_func, mdim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
+            residual_func, mdim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale,
+            backend=hc_backend,
         )
 
         # register muon params

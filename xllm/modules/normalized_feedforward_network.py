@@ -37,7 +37,8 @@ class NormalizedFeedForwardNetwork(nn.Module):
         residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
         init_mode: str = 'gaussian',
-        init_std: Optional[float] = None
+        init_std: Optional[float] = None,
+        hc_backend: str = 'triton',
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -89,7 +90,8 @@ class NormalizedFeedForwardNetwork(nn.Module):
         ) if self.swiglu else None
 
         self.res_read, self.res_write = build_residual(
-            residual_func, model_dim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
+            residual_func, model_dim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale,
+            backend=hc_backend,
         )
 
         for fc, tp_dim in ((self.fc1, 0), (self.fc2, 1), (self.fc3, 0)):  # column, row, column parallel
