@@ -9,6 +9,7 @@ from xllm.modules import (
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
 from xllm.models.fused_blocks import TransformerMoEBlockFunction
+from xllm.models.fused_blocks.residual import build_fused_residual
 from xllm.models.blocks.mha_ffn import (
     mha_num_params,
     mha_non_matmul_flops_per_token
@@ -171,8 +172,6 @@ class TransformerMoEBlock(nn.Module):
                 self.rmsnorm_eps,
                 self.apply_rmsnorm,
                 self.attention.norm.gather_input,
-                self.residual_func,
-                self.residual_heads,
                 attn_stability_control,
                 deterministic,
                 self.recompute_q,
@@ -181,6 +180,7 @@ class TransformerMoEBlock(nn.Module):
                 self.recompute_fc1_out,
                 self.recompute_fc3_out,
                 self.recompute_router,
+                *build_fused_residual(self.residual_func),
             )
 
         streams, cache = self.attention(

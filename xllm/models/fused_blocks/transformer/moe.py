@@ -9,6 +9,7 @@ from xllm.modules.fused_ops import (
     memory_efficient_dropout_fwd,
     memory_efficient_dropout_bwd,
 )
+from xllm.models.fused_blocks.residual import FusedResidual
 from xllm.models.fused_blocks.utils import (
     layer_or_rmsnorm_fwd,
     layer_or_rmsnorm_bwd,
@@ -34,7 +35,7 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
     def forward(
         ctx: Any,
         layer_id: int,
-        x: torch.Tensor,  # (bsz, slen, d/MP)
+        streams: torch.Tensor,
         freqs_cis: Optional[torch.Tensor],  # (slen, d)
         bos_mask: Optional[torch.Tensor],
         segments: Optional[Any],
@@ -85,8 +86,6 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
         rmsnorm_eps: float,
         apply_rmsnorm: bool,
         gather_before_norm: bool,
-        residual_func: str,
-        residual_heads: Optional[int],
         attn_stability_control: int,
         deterministic: bool,
         recompute_q: bool,
@@ -95,10 +94,12 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
         recompute_fc1_out: bool,
         recompute_fc3_out: bool,
         recompute_router: bool,
+        residual: FusedResidual,
+        *residual_params: torch.Tensor,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], None]:
 
+        x = residual.read_fwd(streams, *residual_params)
         bsz, seq_len, _ = x.size()
-        residual = x
 
         x_ = x
         handle_moe_norm_w = None
@@ -145,8 +146,8 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
             seg1, seg2, max_seqlen_q, max_seqlen_k, total_seqlen_k = None, None, None, None, None
 
         # residual
-        xo = torch.add(xh, residual, out=xh)
-        residual = xo
+        streams = residual.write_fwd(xh)
+        xo = residual.read_fwd(streams, *residual_params)
 
         xo_ = xo
         if gather_before_norm:
@@ -179,10 +180,9 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
 
         out, out_rng_state = memory_efficient_dropout_fwd(out, dropout, True)
         # residual
-        out = torch.add(out, residual, out=out)
+        out = residual.write_fwd(out)
 
         ctx.save_for_backward(
-            x,  # (bsz, slen, d/MP)
             freqs_cis,  # (slen, s)
             bos_mask,  # (bsz, slen)
             seg1,
@@ -213,13 +213,13 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
             attn_readers if not recompute_attention else None,  # (bsz, slen, n_kv_heads, head_dim)
             attn_lse if not recompute_attention else None,  # (bsz, h/MP, slen, slen)
             flash_rng_state,
-            xo,  # (bsz, slen, d/MP)
             original_scores if not recompute_router else None,  # (bsz, slen, n_experts)
             routing_indices,  # (bsz, slen, topk)
             org_topk_scores,  # (bsz, slen, topk)
             tokens_per_expert,  # (n_experts)
             h1 if not recompute_fc1_out else None,  # (bsz, slen, v/MP)
             h3 if not recompute_fc3_out else None,  # (bsz, slen, v/MP)
+            *residual.saved_tensors(),
         )
         ctx.local_heads = local_heads
         ctx.local_kv_heads = local_kv_heads
@@ -253,8 +253,7 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
         ctx.apply_rmsnorm = apply_rmsnorm
         ctx.gather_before_norm = gather_before_norm
         ctx.causal_attn_backend = causal_attn_backend
-        ctx.residual_func = residual_func
-        ctx.residual_heads = residual_heads
+        ctx.residual = residual
         ctx.attn_stability_control = attn_stability_control
         ctx.deterministic = deterministic
         ctx.max_seqlen_q = max_seqlen_q
@@ -276,7 +275,6 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
         assert cache is None
 
         (
-            x,  # (bsz, slen, d/MP)
             freqs_cis,  # (slen, s)
             bos_mask,  # (bsz, slen)
             seg1,
@@ -307,13 +305,13 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
             attn_readers,  # (bsz, slen, n_kv_heads, head_dim)
             attn_lse,  # (bsz, h/MP, slen, slen)
             flash_rng_state,
-            xo,  # (bsz, slen, d/MP)
             original_scores,  # (bsz, slen, n_experts)
             routing_indices,  # (bsz, slen, topk)
             org_topk_scores,  # (bsz, slen, topk)
             tokens_per_expert,  # (n_experts)
             h1,  # (bsz, slen, v/MP)
             h3,  # (bsz, slen, v/MP)
+            *residual_saved,
         ) = ctx.saved_tensors
 
         local_heads = ctx.local_heads
@@ -350,8 +348,7 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
         attn_act_func = ctx.attn_act_func
         apply_attn_gate = ctx.apply_attn_gate
         attn_gate_func = ctx.attn_gate_func
-        residual_func = ctx.residual_func
-        residual_heads = ctx.residual_heads
+        residual = ctx.residual
         attn_stability_control = ctx.attn_stability_control
         deterministic = ctx.deterministic
         max_seqlen_q = ctx.max_seqlen_q
@@ -367,8 +364,10 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
         out_rng_state = ctx.out_rng_state
 
         attn_scale = 1.0 / math.sqrt(head_dim)
+        residual.load(residual_saved)
+        xo, out_grad = residual.write_bwd(out_grad)
+        x = residual.early_input()
         bsz, seq_len, _ = xo.size()
-        residual_grad = out_grad
 
         # recompute xf
         xo_ = xo
@@ -376,7 +375,8 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
         handle_x = None
         if gather_before_norm:
             xo_, _ = all_gather(xo, parallel_region='model', async_op=False)
-            x_, handle_x = all_gather(x, parallel_region='model', async_op=True)
+            if x is not None:
+                x_, handle_x = all_gather(x, parallel_region='model', async_op=True)
 
         xf, xo_mean, xo_invvar = layer_or_rmsnorm_fwd(
             xo_, moe_norm_w, moe_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
@@ -393,10 +393,11 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
             x_ = reshape_gathered_tensor_along_specific_dim(x_, gather_dim=2)
 
         # recompute mx
-        mx, x_mean, x_invvar = layer_or_rmsnorm_fwd(
-            x_, attn_norm_w, attn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
-        )
-        if not gather_before_norm:
+        if x is not None:
+            mx, x_mean, x_invvar = layer_or_rmsnorm_fwd(
+                x_, attn_norm_w, attn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
+            )
+        if x is not None and not gather_before_norm:
             mx, handle_mx = all_gather(mx, parallel_region='model', async_op=True)
         else:
             handle_mx = None
@@ -421,8 +422,14 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
             if moe_norm_b_grad is not None:
                 moe_norm_b_grad = scatter(moe_norm_b_grad, parallel_region='model')
 
-        residual_grad = torch.add(xo_grad, residual_grad, out=xo_grad)
-        xh_grad = residual_grad
+        del xo, xo_, xf, xf_flat, xf_grad, out_grad
+        x_late, xh_grad = residual.write_bwd(residual.read_bwd(xo_grad))
+        del xo_grad
+        if x is None:
+            x_ = x_late
+            mx, x_mean, x_invvar = layer_or_rmsnorm_fwd(
+                x_, attn_norm_w, attn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
+            )
         xh_grad = memory_efficient_dropout_bwd(xh_grad, dropout, xh_rng_state)
         xh_grad, handle_xh = all_gather(xh_grad, parallel_region='model', async_op=True)
 
@@ -493,7 +500,7 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
         )
 
         # residual connection
-        x_grad = torch.add(x_grad, residual_grad, out=x_grad)
+        x_grad = residual.read_bwd(x_grad)
 
         return (
             None,  # layer_id
@@ -548,8 +555,6 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
             None,  # rmsnorm_eps
             None,  # apply_rmsnorm
             None,  # gather_before_norm
-            None,  # residual_func
-            None,  # residual_heads
             None,  # attn_stability_control
             None,  # deterministic
             None,  # recompute_q
@@ -558,4 +563,6 @@ class TransformerMoEBlockFunction(torch.autograd.Function):
             None,  # recompute_fc1_out
             None,  # recompute_fc3_out
             None,  # recompute_router
+            None,  # residual
+            *residual.param_grads(),
         )

@@ -10,6 +10,7 @@ from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
 
 from xllm.models.fused_blocks import TransformerBlockFunction
+from xllm.models.fused_blocks.residual import build_fused_residual
 
 
 class TransformerBlock(nn.Module):
@@ -144,8 +145,6 @@ class TransformerBlock(nn.Module):
                 self.rmsnorm_eps,
                 self.apply_rmsnorm,
                 self.attention.norm.gather_input,
-                self.residual_func,
-                self.residual_heads,
                 attn_stability_control,
                 deterministic,
                 self.recompute_q,
@@ -153,6 +152,7 @@ class TransformerBlock(nn.Module):
                 self.recompute_attention,
                 self.recompute_fc1_out,
                 self.recompute_fc3_out,
+                *build_fused_residual(self.residual_func),
             )
 
         streams, cache = self.attention(
