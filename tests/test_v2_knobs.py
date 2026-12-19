@@ -1229,6 +1229,162 @@ def test_fused_output_layer_backward_respects_needs_input_grad() -> None:
     assert grads_trainable[6] is not None
 
 
+def test_wsd_one_minus_sqrt_schedule_curve_and_p3_integral_parity() -> None:
+    """Verify wsd_one_minus_sqrt exact 1 - sqrt(u) LR curve, entrypoint wiring, and #215 P3 dI parity."""
+    from xllm.optim.lr_scheduler import lr_wsd
+
+    # 1. Exact 1 - sqrt(u) LR curve with lr_end_ratio floor convention (matching #215 P3).
+    lr_end_ratio = 0.01
+    total_steps = 12000
+    warmup = 240
+    cool = 2400
+    t_cd = total_steps - cool  # 9600
+    fn_p3 = build_lr_fn(
+        OptimConf(
+            optimizer="muon",
+            warmup=warmup,
+            scheduler="wsd",
+            wsd_decay_duration_steps=cool,
+            wsd_decay_style="one_minus_sqrt",
+            lr_end_ratio=lr_end_ratio,
+        ),
+        total_steps=total_steps,
+    )
+    # Warmup & plateau
+    assert math.isclose(fn_p3(0), 1e-4, rel_tol=1e-12)
+    assert math.isclose(fn_p3(warmup), 1.0, rel_tol=1e-12)
+    assert math.isclose(fn_p3(t_cd), 1.0, rel_tol=1e-12)
+    # Exact cooldown curve alpha(u) = lr_end_ratio + (1 - lr_end_ratio) * (1 - sqrt(u))
+    for step in (9600, 9601, 9840, 10200, 10800, 11400, 11999, 12000):
+        u = (step - t_cd) / float(cool)
+        expected = lr_end_ratio + (1.0 - lr_end_ratio) * (1.0 - math.sqrt(u))
+        assert math.isclose(fn_p3(step), expected, rel_tol=1e-12, abs_tol=1e-12), (step, fn_p3(step), expected)
+    # Past total_steps stays floored at lr_end_ratio
+    assert math.isclose(fn_p3(total_steps + 50), lr_end_ratio, rel_tol=1e-12)
+
+    # 2. Exact dI integral parity with #215 P3 (d=768, L=12, T=12000, 20% 1 - sqrt(u) cooldown):
+    # Analytic integral of alpha(u) on [0, 1] is lr_end_ratio + (1 - lr_end_ratio) * (1/3) = 0.34.
+    lr_peak = 0.005526
+    wd = 0.045241
+    di_analytic = lr_peak * wd * cool * (lr_end_ratio + (1.0 - lr_end_ratio) / 3.0)
+    # Discrete trapezoidal rule over steps 9600..12000 using lr_wsd directly:
+    di_trapz = lr_peak * wd * sum(
+        0.5 * (fn_p3(s) + fn_p3(s + 1)) for s in range(t_cd, total_steps)
+    )
+    assert math.isclose(di_analytic, 0.2040, abs_tol=5e-5), di_analytic
+    assert abs(di_trapz - di_analytic) < 1e-4, (di_trapz, di_analytic)
+
+    # 3. 10-step smoke schedule (cooldown_frac=0.5 -> warmup=1, cool=5, t_cd=5): steps 6..10 exact.
+    meta_smoke, args_smoke = ep.resolve_train_config(
+        {
+            "d_model": 384,
+            "n_layers": 6,
+            "schedule": "wsd_one_minus_sqrt",
+            "cooldown_frac": 0.5,
+            "save_checkpoint_every": 5,
+            "lr": 0.01,
+            "wd": 0.045241,
+            "train_steps": 10,
+        },
+        nproc=8,
+        nnodes=1,
+        dump_dir=Path("/tmp/d_smoke_sqrt"),
+        wandb_entity="mbzuai-llm",
+        wandb_project="test",
+        wandb_name="test",
+    )
+    assert meta_smoke["schedule"] == "wsd_one_minus_sqrt"
+    assert meta_smoke["wsd_decay_style"] == "one_minus_sqrt"
+    assert meta_smoke["warmup"] == 1
+    assert meta_smoke["cool"] == 5
+    assert meta_smoke["lr_end_ratio"] == 0.01
+    assert args_smoke[args_smoke.index("--optim.scheduler") + 1] == "wsd"
+    assert args_smoke[args_smoke.index("--optim.wsd_decay_style") + 1] == "one_minus_sqrt"
+    assert args_smoke[args_smoke.index("--optim.wsd_decay_duration_steps") + 1] == "5"
+
+    fn_smoke = build_lr_fn(
+        OptimConf(
+            optimizer="muon",
+            warmup=meta_smoke["warmup"],
+            scheduler="wsd",
+            wsd_decay_duration_steps=meta_smoke["cool"],
+            wsd_decay_style="one_minus_sqrt",
+            lr_end_ratio=meta_smoke["lr_end_ratio"],
+        ),
+        total_steps=10,
+    )
+    for step in range(6, 11):
+        u = (step - 5) / 5.0
+        exp_alpha = 0.01 + 0.99 * (1.0 - math.sqrt(u))
+        assert math.isclose(fn_smoke(step), exp_alpha, rel_tol=1e-12, abs_tol=1e-12)
+
+    # 4. P3 12k-step entrypoint config + default cooldown_frac=0.20 + zero-decay edge case.
+    meta_p3, args_p3 = ep.resolve_train_config(
+        {"d_model": 768, "n_layers": 12, "schedule": "wsd_one_minus_sqrt"},
+        nproc=8,
+        nnodes=1,
+        dump_dir=Path("/tmp/d_p3"),
+        wandb_entity="mbzuai-llm",
+        wandb_project="test",
+        wandb_name="test",
+    )
+    assert meta_p3["cool"] == 2400
+    assert meta_p3["warmup"] == 240
+    assert args_p3[args_p3.index("--optim.scheduler") + 1] == "wsd"
+    assert args_p3[args_p3.index("--optim.wsd_decay_style") + 1] == "one_minus_sqrt"
+
+    # Zero decay duration (cooldown_frac=0.0) must not divide by zero.
+    fn_zero = build_lr_fn(
+        OptimConf(
+            optimizer="muon",
+            warmup=2,
+            scheduler="wsd",
+            wsd_decay_duration_steps=0,
+            wsd_decay_style="one_minus_sqrt",
+            lr_end_ratio=0.01,
+        ),
+        total_steps=10,
+    )
+    assert all(fn_zero(s) == 1.0 for s in range(2, 11))
+
+    # Reject cooldown_frac on cosine/constant, invalid cooldown_frac, and invalid wsd_decay_style.
+    for bad_knobs in (
+        {"schedule": "cosine", "cooldown_frac": 0.2},
+        {"schedule": "constant", "cooldown_frac": 0.2},
+        {"schedule": "wsd_one_minus_sqrt", "cooldown_frac": -0.1},
+        {"schedule": "wsd_one_minus_sqrt", "cooldown_frac": 1.1},
+        {"schedule": "wsd_one_minus_sqrt", "cooldown_frac": True},
+    ):
+        raised = False
+        try:
+            ep.resolve_train_config(
+                bad_knobs,
+                nproc=8,
+                nnodes=1,
+                dump_dir=Path("/tmp/d_bad"),
+                wandb_entity="mbzuai-llm",
+                wandb_project="test",
+                wandb_name="test",
+            )
+        except ValueError:
+            raised = True
+        assert raised, f"Should have rejected {bad_knobs!r}"
+
+    raised_style = False
+    try:
+        lr_wsd(10, 2, 10, 5, "bogus_style", 1.0, 1e-4, 0.01)
+    except ValueError:
+        raised_style = True
+    assert raised_style
+
+    raised_cfg = False
+    try:
+        OptimConf(scheduler="wsd", wsd_decay_style="bogus_style")
+    except AssertionError:
+        raised_cfg = True
+    assert raised_cfg
+
+
 if __name__ == "__main__":
     for fn in (
         test_init_std_scales_body_weights_and_preserves_embed_logits,
@@ -1241,6 +1397,7 @@ if __name__ == "__main__":
         test_save_checkpoint_every_and_resume_validation_and_fork_schedules,
         test_collect_telemetry_freeze_readout_and_fork_invariants,
         test_fused_output_layer_backward_respects_needs_input_grad,
+        test_wsd_one_minus_sqrt_schedule_curve_and_p3_integral_parity,
     ):
         fn()
         print(f"PASS: {fn.__name__}")

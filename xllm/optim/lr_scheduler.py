@@ -65,6 +65,9 @@ def lr_wsd(
         elif wsd_decay_style == "linear":
             s = float(step - step_to_decay) / wsd_decay_duration_steps
             lr = s * end_ratio + (1 - s)
+        elif wsd_decay_style == "one_minus_sqrt":
+            s = float(step - step_to_decay) / wsd_decay_duration_steps
+            lr = end_ratio + (1.0 - end_ratio) * (1.0 - math.sqrt(s))
         else:
             raise ValueError(f"Unknown WSD decay style: {wsd_decay_style}.")
     else:

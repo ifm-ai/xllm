@@ -472,14 +472,28 @@ def resolve_train_config(
     xllm_optimizer = "muon" if optimizer_knob == "muonw" else "adamw"
 
     schedule_knob = str(knob_diff.get("schedule", "wsd")).lower()
-    if schedule_knob not in ("wsd", "cosine", "constant"):
-        raise ValueError(f"Unsupported schedule={schedule_knob!r}; expected 'wsd', 'cosine', or 'constant'")
-
-    if schedule_knob != "wsd" and "cooldown_frac" in knob_diff:
+    if schedule_knob not in ("wsd", "wsd_one_minus_sqrt", "cosine", "constant"):
         raise ValueError(
-            f"knob_diff['cooldown_frac'] is only supported for schedule='wsd', got schedule={schedule_knob!r}"
+            f"Unsupported schedule={schedule_knob!r}; expected 'wsd', 'wsd_one_minus_sqrt', 'cosine', or 'constant'"
         )
-    cooldown_frac = float(knob_diff.get("cooldown_frac", DEFAULT_COOLDOWN_FRAC)) if schedule_knob == "wsd" else 0.0
+    is_wsd_schedule = schedule_knob in ("wsd", "wsd_one_minus_sqrt")
+    xllm_scheduler = "wsd" if is_wsd_schedule else schedule_knob
+    wsd_decay_style = "one_minus_sqrt" if schedule_knob == "wsd_one_minus_sqrt" else "linear"
+
+    if not is_wsd_schedule and "cooldown_frac" in knob_diff:
+        raise ValueError(
+            f"knob_diff['cooldown_frac'] is only supported for schedule='wsd' or 'wsd_one_minus_sqrt', "
+            f"got schedule={schedule_knob!r}"
+        )
+    if "cooldown_frac" in knob_diff:
+        raw_cf = knob_diff["cooldown_frac"]
+        if type(raw_cf) not in (int, float) or not math.isfinite(float(raw_cf)) or float(raw_cf) < 0.0 or float(raw_cf) > 1.0:
+            raise ValueError(
+                f"knob_diff['cooldown_frac'] must be finite numeric in [0.0, 1.0], got {raw_cf!r}"
+            )
+        cooldown_frac = float(raw_cf)
+    else:
+        cooldown_frac = DEFAULT_COOLDOWN_FRAC if is_wsd_schedule else 0.0
 
     if "resume_from_step" in knob_diff and "resume_from_run_id" not in knob_diff:
         raise ValueError("knob_diff['resume_from_step'] requires knob_diff['resume_from_run_id']")
@@ -541,7 +555,7 @@ def resolve_train_config(
     # Warmup / cooldown / eval / dump / health frequencies (matching setup.py invariants)
     if steps == DEFAULT_STEPS:
         warmup = 0 if is_fork else 240
-        cool = int(round(steps * cooldown_frac)) if schedule_knob == "wsd" else 0
+        cool = int(round(steps * cooldown_frac)) if is_wsd_schedule else 0
         eval_freq = 600
         log_freq = 25
         health_log_freq = 25
@@ -556,7 +570,7 @@ def resolve_train_config(
     elif steps <= 100:
         # Short / 20-step smoke cadence (matches setup.py smoke_specs)
         warmup = 0 if is_fork else min(2, max(1, steps // 10))
-        if schedule_knob != "wsd" or cooldown_frac == 0.0:
+        if not is_wsd_schedule or cooldown_frac == 0.0:
             cool = 0
         else:
             cool = min(max(0, steps - warmup), max(1, int(round(steps * cooldown_frac))))
@@ -567,7 +581,7 @@ def resolve_train_config(
         valid_n_batches = min(DEFAULT_VALID_N_BATCHES, 16)
     else:
         warmup = 0 if is_fork else max(1, int(round(0.02 * steps)))
-        cool = min(max(0, steps - warmup), int(round(steps * cooldown_frac))) if schedule_knob == "wsd" else 0
+        cool = min(max(0, steps - warmup), int(round(steps * cooldown_frac))) if is_wsd_schedule else 0
         log_freq = 25 if steps % 25 == 0 else (10 if steps % 10 == 0 else 1)
         health_log_freq = log_freq
         eval_freq = max(log_freq, (steps // 10 // log_freq) * log_freq) if steps >= 10 * log_freq else steps
@@ -586,7 +600,7 @@ def resolve_train_config(
         if eval_freq > 0:
             log_freq = math.gcd(log_freq, eval_freq)
 
-    lr_end_ratio = 0.0 if (is_fork and schedule_knob == "wsd") else DEFAULT_ALPHA_MIN
+    lr_end_ratio = 0.0 if (is_fork and is_wsd_schedule) else DEFAULT_ALPHA_MIN
 
     # LR & WD resolution (require explicit lr for adamw; fail-closed on conflicting wd / tau_epoch / n_eq)
     if xllm_optimizer == "adamw" and "lr" not in knob_diff:
@@ -720,7 +734,7 @@ def resolve_train_config(
         "--optim.clip", "1.0",
         "--optim.lr_end_ratio", f"{lr_end_ratio:.6g}",
         "--optim.optimizer", xllm_optimizer,
-        "--optim.scheduler", schedule_knob,
+        "--optim.scheduler", xllm_scheduler,
         "--optim.warmup", str(warmup),
         "--seed", str(seed),
         "--seq_len", str(seq_len),
@@ -747,10 +761,10 @@ def resolve_train_config(
             "--reload_base_data_state", "true",
         ])
 
-    if schedule_knob == "wsd":
+    if is_wsd_schedule:
         train_args.extend([
             "--optim.wsd_decay_duration_steps", str(cool),
-            "--optim.wsd_decay_style", "linear",
+            "--optim.wsd_decay_style", wsd_decay_style,
         ])
 
     if xllm_optimizer == "muon":
@@ -806,6 +820,7 @@ def resolve_train_config(
         "seed": seed,
         "optimizer": optimizer_knob,
         "schedule": schedule_knob,
+        "wsd_decay_style": wsd_decay_style if is_wsd_schedule else None,
         "init_std": init_std,
         "freeze_preln_gains": freeze_preln_gains,
         "freeze_readout": freeze_readout,
