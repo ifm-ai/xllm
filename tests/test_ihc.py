@@ -339,19 +339,31 @@ def test_config_refuses_fused_ihc(kwargs):
         conf(fused_block=True, **kwargs)
 
 
-def test_config_refuses_model_parallel():
+def test_tensor_parallel_heads():
     args = {f.name: f.type() for f in fields(TrainerConf) if is_dataclass(f.type)}
-    args.update(slurm=SlurmConf(), model=conf())
-    TrainerConf(**args)
-    with pytest.raises(AssertionError, match='ihc does not support model parallel'):
-        TrainerConf(**args, model_parallel_size=2)
+    args.update(slurm=SlurmConf(), model_parallel_size=4)
+    for heads in (1, 2):
+        with pytest.raises(AssertionError, match='residual_heads'):
+            TrainerConf(**{**args, 'model': conf(residual_heads=heads)})
+    for heads in (4, 8):
+        TrainerConf(**{**args, 'model': conf(residual_heads=heads, num_kv_heads=4)})
 
 
-def loss_and_grads(cfg, noise=0.0, shape=(2, 64), noise_seed=0):
+def test_config_refuses_fused_gekko_model_parallel():
+    args = {f.name: f.type() for f in fields(TrainerConf) if is_dataclass(f.type)}
+    args.update(slurm=SlurmConf(), model_parallel_size=2)
+    groups = dict(layernorm_num_groups=4, residual_heads=4)
+    for kwargs in (GEKKO, dict(fused_block=True), dict(GEKKO, fused_block=True, full_attn_layer_list='0,1')):
+        TrainerConf(**{**args, 'model': conf(**groups, **kwargs)})
+    with pytest.raises(AssertionError, match='Gekko'):
+        TrainerConf(**{**args, 'model': conf(**groups, **GEKKO, fused_block=True)})
+
+
+def loss_and_grads(cfg, noise=0.0, shape=(2, 64), dtype=torch.bfloat16, noise_seed=0):
     torch.manual_seed(0)
     with create_on_gpu():
         model = get_model_cls(cfg.arch)(cfg, TOK)
-    model = model.cuda().bfloat16().train()
+    model = model.to('cuda', dtype).train()
     for m in model.modules():
         if isinstance(m, IdentityHyperConnectionRead):
             assert m.backend == cfg.hc_backend
@@ -383,14 +395,14 @@ def test_same_seed_gives_the_weights_of_a_base_model(kwargs):
     assert not any(torch.equal(a, b) for a, b in itertools.combinations(gates, 2))
 
 
-def assert_same_up_to_rounding(grads, ref_grads, *noisy_grads):
-    """Allow 5%, or three times as far as a BF16 rounding of the embedding moves the gradient, at most over several
+def assert_same_up_to_rounding(grads, ref_grads, *noisy_grads, limit=0.05):
+    """Allow the limit, or three times as far as a rounding of the embedding moves the gradient, at most over several
     draws. Gradients that cancel over the tokens need the second limit."""
     assert grads.keys() == ref_grads.keys()
     for name, ref in ref_grads.items():
         err, *floors = (rel_err(g[name], ref) for g in (grads, *noisy_grads))
         floor = max(floors)
-        assert err < max(0.05, 3 * floor), f"{name}: err={err:.4f} floor={floor:.4f}"
+        assert err < max(limit, 3 * floor), f"{name}: err={err:.4f} floor={floor:.4f}"
 
 
 @requires_cuda
