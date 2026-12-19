@@ -122,10 +122,12 @@ class Transformer(XLLModel):
         # embeddings
         emb = self.embed(tokens)
         streams = self.embed_stream_write(emb, streams=None)
+        del emb
         # rope frequencies
         freq_cis = None if self.rope is None else self.rope.get_freqs_cis(cache_len, cache_len + seq_len, streams.device)
 
         aux_loss_sum = None
+        residual_kwargs = self.build_residual_kwargs(streams)
         for i, layer in enumerate(self.layers):
             layer_cache = cache[i] if cache is not None else None
             if self.layerwise_ckpt:
@@ -137,7 +139,7 @@ class Transformer(XLLModel):
             else:
                 streams, aux_loss, layer_cache = layer(
                     streams, freq_cis, bos_mask, segments, moe_router_load_balancing_type,
-                    attn_stability_control, deterministic, layer_cache
+                    attn_stability_control, deterministic, layer_cache, **residual_kwargs
                 )
 
             health.record_activation(i, streams)
@@ -149,6 +151,7 @@ class Transformer(XLLModel):
                 cache[i] = layer_cache
 
         x = self.out_stream_read(streams)
+        del streams  # not needed in the loss
         logits_or_loss = self.output(x, targets, token_mask)
         if targets is not None and self.context_parallel_size > 1:
             logits_or_loss = gather_from_context_parallel_region(logits_or_loss)

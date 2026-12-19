@@ -321,7 +321,7 @@ def test_hc_backend():
 
 @pytest.mark.parametrize('kwargs', [
     dict(residual_stream_width=1), dict(residual_stream_width=2), dict(residual_heads=None), dict(residual_heads=4),
-    dict(residual_func='base'), dict(ddp_backend='fsdp1')])
+    dict(residual_func='base'), dict(ddp_backend='fsdp1'), dict(recompute_stream=0), dict(recompute_stream=-2)])
 def test_config_refuses(kwargs):
     conf()
     with pytest.raises(AssertionError):
