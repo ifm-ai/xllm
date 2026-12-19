@@ -258,7 +258,8 @@ class BestFitPacker(Packer):
 
     def _reset_tree(self) -> None:
         self.next_bin_id = 0
-        self.tree: List[int] = [0] * (self.bin_capacity * 2)
+        # leaves 1..bin_capacity in order: the leaf count is a power of two so all leaves are on one level
+        self.tree: List[int] = [0] * (2 << (self.bin_capacity - 1).bit_length())
         self.space2bin: Dict[int, deque] = defaultdict(deque)
 
     def _tree_update(self, k: int, target: int) -> None:
