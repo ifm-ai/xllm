@@ -3,6 +3,20 @@ from .conv.causal_conv1d import (
     causal_conv1d_fwd,
     causal_conv1d_bwd
 )
+from .hc.ihc import (
+    ihc_read,
+    ihc_write,
+)
+from .hc.triton.triton_ihc_common import IHCCache
+from .hc.triton.triton_ihc_fwd import (
+    ihc_read_fwd,
+    ihc_write_fwd,
+)
+from .hc.triton.triton_ihc_bwd import (
+    ihc_read_bwd,
+    ihc_write_bwd,
+    ihc_sublayer_bwd,
+)
 from .cema.cema_scan import (
     cema_scan,
     cema_scan_fwd,
