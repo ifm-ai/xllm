@@ -245,6 +245,9 @@ def main():
                          f"  trunc={np.mean(truncation_ratios)*100:.2f}%")
             log(rank, f"step={step:6d}  tokens={n_gb:.3f}B  "
                       f"wps={wps:,.0f}  load={data_load_time*1e3:.1f}ms{pinfo}")
+            stats = data_loader.buffer_stats()
+            if stats:
+                log(rank, "buffer: " + "  ".join(f"{k}={v:.4g}" for k, v in sorted(stats.items())))
             last_tokens = 0
             padding_ratios.clear()
             truncation_ratios.clear()

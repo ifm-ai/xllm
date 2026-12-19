@@ -138,6 +138,8 @@ def _src_infos_for_window(
 
 
 class Packer:
+    skipped_long_docs: int = 0  # documents dropped by skip_long_docs, counted from construction
+
     @abstractmethod
     def prefill(self, ds: str, ex: Instance) -> None:
         raise NotImplementedError
@@ -155,6 +157,10 @@ class Packer:
     @abstractmethod
     def set_state(self, state: Dict[str, Any]) -> None:
         pass
+
+    def pending_lengths(self) -> List[int]:
+        """Tokens of each chunk read but not packed yet, carried into the next pack."""
+        return []
 
 
 class SimpleConcatPacker(Packer):
@@ -215,6 +221,9 @@ class SimpleConcatPacker(Packer):
 
         self.prefill_buffer = []
         return seqs
+
+    def pending_lengths(self) -> List[int]:
+        return [len(chunk[0]) for chunk in self._leftover_chunks]
 
     def get_state(self) -> Dict[str, Any]:
         return {
@@ -305,6 +314,7 @@ class BestFitPacker(Packer):
             if n > self.bin_capacity:
                 source_format = self.source_formats.get(ds, "text")
                 if self.skip_long_docs and source_format not in {"text", "content"}:
+                    self.skipped_long_docs += 1
                     continue
                 for start in range(0, n - 1, self.seq_len):
                     end = min(start + self.bin_capacity, n)
@@ -382,6 +392,9 @@ class BestFitPacker(Packer):
         self.pending_chunks.extend(recycled)
 
         return seqs
+
+    def pending_lengths(self) -> List[int]:
+        return [len(chunk[0]) for chunk in self.pending_chunks]
 
     def get_state(self) -> Dict[str, Any]:
         return {
