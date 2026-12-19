@@ -436,6 +436,7 @@ class TrainerConf(Config):
     # Base model dir
     base_model_dir: Optional[str] = None  # Initializes training when dump_dir has no checkpoints to resume. Useful for a new training stage.
     reload_base_optim_state: bool = False  # Whether to also load optimizer state from the base model checkpoint.
+    reload_base_data_state: bool = False  # Whether to also restore data_iterator state from the base model checkpoint (keeping fresh fork LR schedule).
 
     # Parallelism
     model_parallel_size: int = 1  # Num of model/tensor parallel.

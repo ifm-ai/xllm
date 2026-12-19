@@ -406,13 +406,52 @@ def test_v2_train_entrypoint_knobs_health_regex_and_freeze_invariant() -> None:
             assert "freeze_preln_gains=True invariant violated" in str(exc)
 
 
-def _make_fake_ckpt(runs_root: Path, run_id: str, step: int, *, include_optim: bool = True, include_cfg: bool = True) -> Path:
+def _make_fake_ckpt(
+    runs_root: Path,
+    run_id: str,
+    step: int,
+    *,
+    include_optim: bool = True,
+    include_cfg: bool = True,
+    include_training_state: bool = True,
+    d_model: int = 384,
+    n_layers: int = 8,
+    ffn_hidden_dim: int = 1024,
+    num_heads: int = 3,
+    num_kv_heads: int = 3,
+    head_dim: int = 128,
+    vocab_size: int = 32256,
+    optimizer: str = "muon",
+    global_batch_size: int = 128,
+    seq_len: int = 2048,
+    world_size: int = 8,
+) -> Path:
     ckpt = runs_root / run_id / "train_output" / "checkpoints" / f"checkpoint_{step:08d}"
     (ckpt / "sharded_model.tp00").mkdir(parents=True, exist_ok=True)
     if include_optim:
         (ckpt / "optimizer.tp00").mkdir(parents=True, exist_ok=True)
+    if include_training_state:
+        (ckpt / "training_state").mkdir(parents=True, exist_ok=True)
     if include_cfg:
-        (ckpt / "config.json").write_text('{"steps": 10}\n', encoding="utf-8")
+        cfg_obj = {
+            "steps": step,
+            "batch_size": global_batch_size // world_size,
+            "global_batch_size": global_batch_size,
+            "seq_len": seq_len,
+            "slurm": {"world_size": world_size},
+            "optim": {"optimizer": optimizer},
+            "model": {
+                "arch": "transformer",
+                "model_dim": d_model,
+                "num_layers": n_layers,
+                "ffn_hidden_dim": ffn_hidden_dim,
+                "num_heads": num_heads,
+                "num_kv_heads": num_kv_heads,
+                "head_dim": head_dim,
+                "vocab_size": vocab_size,
+            },
+        }
+        (ckpt / "config.json").write_text(json.dumps(cfg_obj) + "\n", encoding="utf-8")
     return ckpt
 
 
@@ -775,12 +814,68 @@ def test_save_checkpoint_every_and_resume_validation_and_fork_schedules() -> Non
         assert meta_fork["freeze_readout"] is True
         assert meta_fork["resume_from_run_id"] == "parent_run_a"
         assert meta_fork["resume_from_step"] == 10
+        assert meta_fork["parent_step"] == 10
+        assert meta_fork["parent_tokens"] == 10 * 128 * 2048
         assert args_fork[args_fork.index("--base_model_dir") + 1] == str(ckpt10.resolve())
         assert args_fork[args_fork.index("--reload_base_optim_state") + 1] == "true"
+        assert args_fork[args_fork.index("--reload_base_data_state") + 1] == "true"
         assert args_fork[args_fork.index("--optim.warmup") + 1] == "0"
         assert args_fork[args_fork.index("--optim.lr_end_ratio") + 1] == "0"
         assert args_fork[args_fork.index("--optim.wsd_decay_duration_steps") + 1] == "10"
         assert args_fork[args_fork.index("--model.freeze_readout") + 1] == "true"
+
+        # Mismatched parent architecture (e.g. parent n_layers=8 vs fork n_layers=6) or optimizer must fail closed!
+        for mismatch_knobs in (
+            {"d_model": 384, "n_layers": 6, "train_steps": 10, "resume_from_run_id": "parent_run_a", "resume_from_step": 10},
+            {"d_model": 768, "n_layers": 8, "train_steps": 10, "resume_from_run_id": "parent_run_a", "resume_from_step": 10},
+            {"d_model": 384, "n_layers": 8, "optimizer": "adamw", "lr": 1e-3, "train_steps": 10, "resume_from_run_id": "parent_run_a", "resume_from_step": 10},
+        ):
+            raised = False
+            try:
+                ep.resolve_train_config(
+                    mismatch_knobs,
+                    nproc=8,
+                    nnodes=1,
+                    dump_dir=root / "fork_mismatch" / "train_output",
+                    wandb_entity="mbzuai-llm",
+                    wandb_project="test",
+                    wandb_name="test",
+                    sealed_runs_root=root,
+                    current_run_id="fork_mismatch",
+                )
+            except ValueError as exc:
+                raised = "does not match fork" in str(exc)
+            assert raised, f"Should have rejected mismatched parent checkpoint for {mismatch_knobs!r}"
+
+        # train.py _validate_base_checkpoint_config also fails closed on n_layers mismatch.
+        import train as train_mod
+        from xllm.config import DataLoaderConfig, SlurmConf, TokenizerConf, TrainerConf, ValidConf
+        bad_fork_cfg = TrainerConf(
+            slurm=SlurmConf(world_size=8),
+            model=ModelConf(
+                arch="transformer",
+                model_dim=384,
+                num_layers=6,
+                ffn_hidden_dim=1024,
+                num_heads=3,
+                num_kv_heads=3,
+                head_dim=128,
+                vocab_size=32256,
+            ),
+            optim=OptimConf(optimizer="muon"),
+            valid=ValidConf(),
+            tokenizer=TokenizerConf(),
+            dataloader=DataLoaderConfig(),
+            dcp_for_optimizer=True,
+            reload_base_optim_state=True,
+            reload_base_data_state=True,
+        )
+        raised = False
+        try:
+            train_mod._validate_base_checkpoint_config(str(ckpt10), bad_fork_cfg)
+        except RuntimeError as exc:
+            raised = "num_layers" in str(exc)
+        assert raised, "train._validate_base_checkpoint_config must reject n_layers mismatch"
 
         # Verify actual lr_wsd schedule decays linearly from 1.0*lr to 0.0 over 10 steps.
         wsd_fn = build_lr_fn(
@@ -800,6 +895,8 @@ def test_save_checkpoint_every_and_resume_validation_and_fork_schedules() -> Non
         # Omitting resume_from_step resolves latest completed checkpoint (step 20); constant schedule holds lr.
         meta_const, args_const = ep.resolve_train_config(
             {
+                "d_model": 384,
+                "n_layers": 8,
                 "train_steps": 10,
                 "resume_from_run_id": "parent_run_a",
                 "schedule": "constant",
@@ -856,24 +953,26 @@ def test_save_checkpoint_every_and_resume_validation_and_fork_schedules() -> Non
                 raised = True
             assert raised, f"Should have rejected {bad_knobs!r}"
 
-        # Missing optimizer.tp00 in checkpoint must fail closed.
+        # Missing optimizer.tp00 or training_state in checkpoint must fail closed.
         _make_fake_ckpt(root, "no_optim_run", 10, include_optim=False)
-        raised = False
-        try:
-            ep.resolve_train_config(
-                {"resume_from_run_id": "no_optim_run", "resume_from_step": 10},
-                nproc=8,
-                nnodes=1,
-                dump_dir=root / "fork_run_b" / "train_output",
-                wandb_entity="mbzuai-llm",
-                wandb_project="test",
-                wandb_name="test",
-                sealed_runs_root=root,
-                current_run_id="fork_run_b",
-            )
-        except ValueError:
-            raised = True
-        assert raised, "Should have rejected checkpoint missing optimizer.tp00"
+        _make_fake_ckpt(root, "no_ts_run", 10, include_training_state=False)
+        for bad_run in ("no_optim_run", "no_ts_run"):
+            raised = False
+            try:
+                ep.resolve_train_config(
+                    {"d_model": 384, "n_layers": 8, "resume_from_run_id": bad_run, "resume_from_step": 10},
+                    nproc=8,
+                    nnodes=1,
+                    dump_dir=root / "fork_run_b" / "train_output",
+                    wandb_entity="mbzuai-llm",
+                    wandb_project="test",
+                    wandb_name="test",
+                    sealed_runs_root=root,
+                    current_run_id="fork_run_b",
+                )
+            except ValueError:
+                raised = True
+            assert raised, f"Should have rejected incomplete checkpoint {bad_run}"
 
 
 def test_collect_telemetry_freeze_readout_and_fork_invariants() -> None:
@@ -900,6 +999,7 @@ def test_collect_telemetry_freeze_readout_and_fork_invariants() -> None:
             "n_eq": 0.1,
             "freeze_readout": True,
             "resume_from_run_id": "parent_a",
+            "parent_tokens": 10 * 128 * 2048,
         }
         sha = "a" * 64
         # Missing readout_invariance.json -> fail closed.
@@ -930,11 +1030,23 @@ def test_collect_telemetry_freeze_readout_and_fork_invariants() -> None:
             raised = True
         assert raised
 
+        # Missing data_state_restored=True -> fail closed.
         (dump / "fork_resume_verification.json").write_text(
-            json.dumps({"reload_base_optim_state": True, "n_loaded_optim_state_params": 10})
+            json.dumps({"reload_base_optim_state": True, "data_state_restored": False, "n_loaded_optim_state_params": 10})
+        )
+        raised = False
+        try:
+            ep.collect_telemetry_records(dump, base_meta)
+        except RuntimeError:
+            raised = True
+        assert raised
+
+        (dump / "fork_resume_verification.json").write_text(
+            json.dumps({"reload_base_optim_state": True, "data_state_restored": True, "n_loaded_optim_state_params": 10})
         )
         recs = ep.collect_telemetry_records(dump, base_meta)
         assert len(recs) == 2
+        assert recs[-1]["tokens_seen"] == (10 + 2) * 128 * 2048
 
         # Perturb l2_delta -> fail closed.
         (dump / "readout_invariance.json").write_text(
@@ -957,6 +1069,51 @@ def test_collect_telemetry_freeze_readout_and_fork_invariants() -> None:
         assert raised
 
 
+def test_fused_output_layer_backward_respects_needs_input_grad() -> None:
+    """TransformerOutputLayerFunction.backward returns None for wo_grad when wo.requires_grad=False."""
+    import xllm.models.fused_blocks.transformer.transformer as tf_fused
+
+    fake_ctx = SimpleNamespace(
+        saved_tensors=(
+            torch.zeros(1, 2, 4),
+            None,
+            None,
+            torch.zeros(4),
+            None,
+            torch.zeros(8, 4),
+            torch.zeros(1, 2, 4),
+            torch.ones(8, 4),
+        ),
+        norm_local_groups=1,
+        stream_norm_eps=1e-6,
+        apply_rmsnorm=True,
+        gather_before_norm=False,
+        needs_input_grad=(True, False, False, True, False, False, False, False, False, False, False),
+    )
+    with mock.patch.object(
+        tf_fused, "layer_or_rmsnorm_fwd", return_value=(torch.zeros(1, 2, 4), None, torch.ones(1, 2))
+    ), mock.patch.object(
+        tf_fused, "fused_linear_cross_entropy_bwd", return_value=(torch.ones(1, 2, 4), torch.ones(8, 4))
+    ), mock.patch.object(
+        tf_fused, "layer_or_rmsnorm_bwd", return_value=(torch.ones(1, 2, 4), torch.ones(4), None)
+    ):
+        grads = tf_fused.TransformerOutputLayerFunction.backward(fake_ctx, torch.ones(1, 2))
+    assert grads[0] is not None  # x_grad
+    assert grads[3] is not None  # final_norm_w_grad
+    assert grads[6] is None      # wo_grad suppressed when needs_input_grad[6] is False
+
+    fake_ctx.needs_input_grad = (True, False, False, True, False, False, True, False, False, False, False)
+    with mock.patch.object(
+        tf_fused, "layer_or_rmsnorm_fwd", return_value=(torch.zeros(1, 2, 4), None, torch.ones(1, 2))
+    ), mock.patch.object(
+        tf_fused, "fused_linear_cross_entropy_bwd", return_value=(torch.ones(1, 2, 4), torch.ones(8, 4))
+    ), mock.patch.object(
+        tf_fused, "layer_or_rmsnorm_bwd", return_value=(torch.ones(1, 2, 4), torch.ones(4), None)
+    ):
+        grads_trainable = tf_fused.TransformerOutputLayerFunction.backward(fake_ctx, torch.ones(1, 2))
+    assert grads_trainable[6] is not None
+
+
 if __name__ == "__main__":
     for fn in (
         test_init_std_scales_body_weights_and_preserves_embed_logits,
@@ -968,6 +1125,7 @@ if __name__ == "__main__":
         test_freeze_readout_tied_fail_closed_optimizers_and_fsdp2,
         test_save_checkpoint_every_and_resume_validation_and_fork_schedules,
         test_collect_telemetry_freeze_readout_and_fork_invariants,
+        test_fused_output_layer_backward_respects_needs_input_grad,
     ):
         fn()
         print(f"PASS: {fn.__name__}")

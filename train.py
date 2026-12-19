@@ -1,5 +1,5 @@
 import math
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Optional, Tuple
 from timeit import default_timer as timer
 from dataclasses import dataclass
 from logging import getLogger
@@ -28,6 +28,8 @@ from xllm.checkpointing import (
     get_base_model_checkpoint_path,
     get_last_restart_step,
     make_checkpointer,
+    training_state_dir,
+    training_state_name,
 )
 from xllm.data.build import build_data_loader
 from xllm.data.dataloader import MultiSourceDataLoader
@@ -104,6 +106,73 @@ def _dtensor_or_local_sq_l2(tensor: torch.Tensor) -> torch.Tensor:
     if dist.is_available() and dist.is_initialized():
         sq = sq / float(dist.get_world_size())
     return sq
+
+
+@torch.no_grad()
+def _compute_readout_l2(model) -> Optional[float]:
+    """Compute global float64 L2 norm of model.output.output.weight (works whether frozen or trainable)."""
+    out_mod = getattr(model, "output", None)
+    out_proj = getattr(out_mod, "output", None) if out_mod is not None else None
+    out_weight = getattr(out_proj, "weight", None) if out_proj is not None else None
+    if out_weight is None:
+        return None
+    sq_tensor = _dtensor_or_local_sq_l2(out_weight)
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(sq_tensor, op=dist.ReduceOp.SUM)
+    return math.sqrt(max(0.0, float(sq_tensor.item())))
+
+
+def _validate_base_checkpoint_config(base_model_dir: str, cfg: TrainerConf) -> Dict[str, Any]:
+    """Fail closed if base checkpoint config.json disagrees with fork model architecture or optimizer."""
+    cfg_path = Path(base_model_dir) / "config.json"
+    if not cfg_path.is_file():
+        raise RuntimeError(f"Base model checkpoint missing config.json: {cfg_path}")
+    try:
+        parent_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Base model checkpoint unreadable config.json {cfg_path}: {exc}") from exc
+    if not isinstance(parent_cfg, dict):
+        raise RuntimeError(f"Base model checkpoint config.json must be a JSON object: {cfg_path}")
+
+    p_model = parent_cfg.get("model")
+    if not isinstance(p_model, dict):
+        raise RuntimeError(f"Base model checkpoint config.json missing 'model' object: {cfg_path}")
+
+    model_checks = (
+        ("arch", cfg.model.arch),
+        ("model_dim", cfg.model.model_dim),
+        ("num_layers", cfg.model.num_layers),
+        ("ffn_hidden_dim", cfg.model.ffn_hidden_dim),
+        ("num_heads", cfg.model.num_heads),
+        ("num_kv_heads", cfg.model.num_kv_heads),
+        ("head_dim", cfg.model.head_dim),
+        ("vocab_size", cfg.model.vocab_size),
+    )
+    for field_name, expected in model_checks:
+        actual = p_model.get(field_name)
+        if actual != expected:
+            raise RuntimeError(
+                f"Base checkpoint model.{field_name}={actual!r} does not match fork "
+                f"model.{field_name}={expected!r} ({cfg_path})"
+            )
+
+    if cfg.reload_base_optim_state:
+        p_optim = parent_cfg.get("optim")
+        if not isinstance(p_optim, dict) or p_optim.get("optimizer") != cfg.optim.optimizer:
+            raise RuntimeError(
+                f"Base checkpoint optim.optimizer={p_optim.get('optimizer') if isinstance(p_optim, dict) else None!r} "
+                f"does not match fork optim.optimizer={cfg.optim.optimizer!r} ({cfg_path})"
+            )
+
+    if cfg.reload_base_data_state:
+        p_slurm = parent_cfg.get("slurm")
+        p_ws = p_slurm.get("world_size") if isinstance(p_slurm, dict) else None
+        if p_ws is not None and int(p_ws) != int(cfg.slurm.world_size):
+            raise RuntimeError(
+                f"Base checkpoint world_size={p_ws!r} does not match fork world_size={cfg.slurm.world_size!r} "
+                f"(required for reload_base_data_state=True)"
+            )
+    return parent_cfg
 
 
 @torch.no_grad()
@@ -458,6 +527,7 @@ def main(cfg: TrainerConf):
         reloaded_training_state_dict = torch.load(training_state_path, map_location="cpu", weights_only=False)
         set_optim_state(scheduler, reloaded_training_state_dict, state, data_iterator, timings, cfg.optim)
     elif cfg.base_model_dir is not None:
+        parent_cfg = _validate_base_checkpoint_config(cfg.base_model_dir, cfg)
         base_model_path, base_optim_path = get_base_model_checkpoint_path(
             cfg.base_model_dir, cfg.slurm.global_rank, cfg.fully_sharded_size, cfg.dcp_for_optimizer
         )
@@ -473,6 +543,33 @@ def main(cfg: TrainerConf):
         if cfg.model.freeze_readout:
             assert not model.output.output.weight.requires_grad, (
                 "freeze_readout=True lost requires_grad=False after reloading base model"
+            )
+        restored_readout_l2 = _compute_readout_l2(model)
+
+        data_state_restored = False
+        restored_data_step = None
+        if cfg.reload_base_data_state:
+            base_training_state_path = (
+                Path(cfg.base_model_dir)
+                / training_state_dir()
+                / training_state_name(cfg.slurm.global_rank)
+            )
+            if not base_training_state_path.is_file():
+                raise RuntimeError(
+                    f"reload_base_data_state=True missing base training_state file: {base_training_state_path}"
+                )
+            reloaded_base_ts = torch.load(base_training_state_path, map_location="cpu", weights_only=False)
+            if "data_state" not in reloaded_base_ts:
+                raise RuntimeError(
+                    f"reload_base_data_state=True base training_state missing 'data_state': {base_training_state_path}"
+                )
+            data_iterator.set_state(reloaded_base_ts["data_state"])
+            data_state_restored = True
+            restored_data_step = int(reloaded_base_ts.get("step", 0))
+            del reloaded_base_ts
+            logger.info(
+                f"Reloaded base data_iterator state from {base_training_state_path} "
+                f"(parent_step={restored_data_step}; keeping fresh fork LR schedule at step 0)."
             )
 
         if cfg.reload_base_optim_state:
@@ -495,10 +592,22 @@ def main(cfg: TrainerConf):
                     f"reload_base_optim_state=True loaded 0 optimizer state tensors from {base_optim_path}"
                 )
             if cfg.slurm.is_master:
+                p_gb = parent_cfg.get("global_batch_size")
+                if p_gb is None and parent_cfg.get("batch_size") is not None:
+                    p_ws = (parent_cfg.get("slurm") or {}).get("world_size", cfg.slurm.world_size)
+                    p_gb = int(parent_cfg["batch_size"]) * int(p_ws)
+                p_seq = int(parent_cfg.get("seq_len", cfg.seq_len))
+                p_step = restored_data_step
+                p_tokens = (int(p_step) * int(p_gb) * p_seq) if (p_step is not None and p_gb is not None) else None
                 fork_verif_path = Path(cfg.dump_dir) / "fork_resume_verification.json"
                 fork_verif_payload = {
                     "base_model_dir": str(cfg.base_model_dir),
                     "reload_base_optim_state": True,
+                    "reload_base_data_state": bool(cfg.reload_base_data_state),
+                    "data_state_restored": data_state_restored,
+                    "parent_step": p_step,
+                    "parent_tokens": p_tokens,
+                    "restored_readout_l2": restored_readout_l2,
                     **fork_optim_summary,
                 }
                 fork_verif_path.write_text(json.dumps(fork_verif_payload, sort_keys=True, indent=2) + "\n")

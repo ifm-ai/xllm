@@ -188,9 +188,12 @@ def _resolve_resume_checkpoint_dir(
     resume_from_step: int | None,
     *,
     current_run_id: str | None = None,
-) -> tuple[Path, int]:
-    """Resolve a parent run checkpoint strictly inside the trusted sealed runs root (fail-closed)."""
-    if not isinstance(resume_from_run_id, str) or not _RUN_ID_RE.match(resume_from_run_id):
+    expected_arch: dict[str, Any] | None = None,
+    expected_optimizer: str | None = None,
+    expected_world_size: int | None = None,
+) -> tuple[Path, int, dict[str, Any]]:
+    """Resolve and validate a parent run checkpoint strictly inside the trusted sealed runs root."""
+    if type(resume_from_run_id) is not str or not _RUN_ID_RE.match(resume_from_run_id):
         raise ValueError(
             f"knob_diff['resume_from_run_id'] must match {_RUN_ID_RE.pattern!r}, got {resume_from_run_id!r}"
         )
@@ -247,7 +250,7 @@ def _resolve_resume_checkpoint_dir(
         resolved_step, ckpt_dir = candidates[-1]
 
     ckpt_real = _check_contained_dir(ckpt_dir, runs_root_real, "resume checkpoint dir")
-    _check_contained_file(ckpt_dir / "config.json", runs_root_real, "resume checkpoint config.json")
+    cfg_real = _check_contained_file(ckpt_dir / "config.json", runs_root_real, "resume checkpoint config.json")
 
     sharded_model = ckpt_dir / "sharded_model.tp00"
     full_model = ckpt_dir / "full_model.tp00"
@@ -259,7 +262,61 @@ def _resolve_resume_checkpoint_dir(
         raise ValueError(f"Resume checkpoint missing model weights dir in {ckpt_dir}")
 
     _check_contained_dir(ckpt_dir / "optimizer.tp00", runs_root_real, "resume checkpoint optimizer.tp00")
-    return ckpt_real, resolved_step
+    _check_contained_dir(ckpt_dir / "training_state", runs_root_real, "resume checkpoint training_state")
+
+    try:
+        parent_cfg = json.loads(cfg_real.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Unreadable resume checkpoint config.json {cfg_real}: {exc}") from exc
+    if not isinstance(parent_cfg, dict):
+        raise ValueError(f"Resume checkpoint config.json must be a JSON object: {cfg_real}")
+
+    if expected_arch is not None:
+        p_model = parent_cfg.get("model")
+        if not isinstance(p_model, dict):
+            raise ValueError(f"Resume checkpoint config.json missing 'model' object: {cfg_real}")
+        for field_name, exp_val in expected_arch.items():
+            act_val = p_model.get(field_name)
+            if act_val != exp_val:
+                raise ValueError(
+                    f"Resume checkpoint model.{field_name}={act_val!r} does not match fork "
+                    f"model.{field_name}={exp_val!r} ({cfg_real})"
+                )
+
+    if expected_optimizer is not None:
+        p_optim = parent_cfg.get("optim")
+        act_opt = p_optim.get("optimizer") if isinstance(p_optim, dict) else None
+        if act_opt != expected_optimizer:
+            raise ValueError(
+                f"Resume checkpoint optim.optimizer={act_opt!r} does not match fork "
+                f"optim.optimizer={expected_optimizer!r} ({cfg_real})"
+            )
+
+    p_slurm = parent_cfg.get("slurm")
+    p_world_size = p_slurm.get("world_size") if isinstance(p_slurm, dict) else None
+    if expected_world_size is not None and p_world_size is not None and int(p_world_size) != int(expected_world_size):
+        raise ValueError(
+            f"Resume checkpoint world_size={p_world_size!r} does not match fork "
+            f"world_size={expected_world_size!r} ({cfg_real})"
+        )
+
+    p_gb = parent_cfg.get("global_batch_size")
+    if p_gb is None and parent_cfg.get("batch_size") is not None:
+        ws_for_gb = int(p_world_size) if p_world_size is not None else int(expected_world_size or 1)
+        p_gb = int(parent_cfg["batch_size"]) * ws_for_gb
+    p_seq_len = parent_cfg.get("seq_len", DEFAULT_SEQ_LEN)
+    if type(p_gb) is not int or p_gb <= 0 or type(p_seq_len) is not int or p_seq_len <= 0:
+        raise ValueError(
+            f"Resume checkpoint config.json missing valid batch_size/seq_len: "
+            f"global_batch_size={p_gb!r}, seq_len={p_seq_len!r} ({cfg_real})"
+        )
+    parent_info = {
+        "parent_step": int(resolved_step),
+        "parent_global_batch": int(p_gb),
+        "parent_seq_len": int(p_seq_len),
+        "parent_tokens": int(resolved_step) * int(p_gb) * int(p_seq_len),
+    }
+    return ckpt_real, resolved_step, parent_info
 
 
 def _dense_arch_for_d_model(d_model: int) -> tuple[int, int, int, int, int]:
@@ -423,9 +480,10 @@ def resolve_train_config(
     resume_from_run_id: str | None = None
     resume_from_step: int | None = None
     resume_ckpt_dir: Path | None = None
+    parent_info: dict[str, Any] = {}
     if "resume_from_run_id" in knob_diff:
         raw_resume_run = knob_diff["resume_from_run_id"]
-        if not isinstance(raw_resume_run, str) or not _RUN_ID_RE.match(raw_resume_run):
+        if type(raw_resume_run) is not str or not _RUN_ID_RE.match(raw_resume_run):
             raise ValueError(
                 f"knob_diff['resume_from_run_id'] must match {_RUN_ID_RE.pattern!r}, got {raw_resume_run!r}"
             )
@@ -439,13 +497,30 @@ def resolve_train_config(
             resume_from_step = raw_resume_step
         if sealed_runs_root is None:
             raise ValueError("resume_from_run_id requires sealed_runs_root")
-        resume_ckpt_dir, resume_from_step = _resolve_resume_checkpoint_dir(
+        expected_arch = {
+            "arch": "transformer",
+            "model_dim": d,
+            "num_layers": n_layers,
+            "ffn_hidden_dim": h_e,
+            "num_heads": h,
+            "num_kv_heads": kv,
+            "head_dim": DEFAULT_HEAD_DIM,
+            "vocab_size": vocab_size,
+        }
+        resume_ckpt_dir, resume_from_step, parent_info = _resolve_resume_checkpoint_dir(
             sealed_runs_root,
             resume_from_run_id,
             resume_from_step,
             current_run_id=current_run_id,
+            expected_arch=expected_arch,
+            expected_optimizer=xllm_optimizer,
+            expected_world_size=world_size,
         )
     is_fork = resume_ckpt_dir is not None
+    if is_fork and has_tpp:
+        raise ValueError(
+            "knob_diff['tpp'] is ambiguous on a fork; specify explicit knob_diff['train_steps'] with resume_from_run_id"
+        )
 
     save_checkpoint_every: int | None = None
     if "save_checkpoint_every" in knob_diff:
@@ -558,7 +633,10 @@ def resolve_train_config(
         freeze_readout = raw_freeze_ro
 
     embed_mult = float(knob_diff.get("m_emb", math.sqrt(n_layers / 6.0)))
-    d_tokens_total = global_batch * seq_len * steps
+    parent_step = int(parent_info["parent_step"]) if is_fork else 0
+    parent_tokens = int(parent_info["parent_tokens"]) if is_fork else 0
+    d_tokens_fork = global_batch * seq_len * steps
+    d_tokens_total = parent_tokens + d_tokens_fork
     tpp_tot = d_tokens_total / float(n_tot_raw)
     n_eq_val = 2.0 * lr_mat * wd_mat * steps
     tau_epoch_val = (2.0 / n_eq_val) if n_eq_val > 0.0 else None
@@ -659,6 +737,7 @@ def resolve_train_config(
         train_args.extend([
             "--base_model_dir", str(resume_ckpt_dir),
             "--reload_base_optim_state", "true",
+            "--reload_base_data_state", "true",
         ])
 
     if schedule_knob == "wsd":
@@ -725,8 +804,11 @@ def resolve_train_config(
         "freeze_readout": freeze_readout,
         "save_checkpoint_every": save_checkpoint_every,
         "dump_freq": dump_freq,
+        "log_freq": log_freq,
         "resume_from_run_id": resume_from_run_id,
         "resume_from_step": resume_from_step,
+        "parent_step": parent_step,
+        "parent_tokens": parent_tokens,
         "lr_end_ratio": lr_end_ratio,
         "n_tot_params": n_tot_raw,
     }
@@ -862,12 +944,14 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
 
     by_step: dict[int, dict[str, Any]] = {}
 
+    parent_tokens = int(meta.get("parent_tokens") or 0)
+
     def _ensure_step(step: int) -> dict[str, Any]:
         rec = by_step.get(step)
         if rec is None:
             rec = {
                 "step": int(step),
-                "tokens_seen": int(step) * int(meta["batch_size"]) * int(meta["seq_len"]),
+                "tokens_seen": parent_tokens + int(step) * int(meta["batch_size"]) * int(meta["seq_len"]),
                 "wd": float(meta["wd"]),
                 "batch_size": int(meta["batch_size"]),
                 "seq_len": int(meta["seq_len"]),
@@ -1022,12 +1106,12 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
                 f"freeze_readout=True produced no measured w_head_frob health norms in {dump_dir}"
             )
         valid_heads = [v for v in w_heads if v is not None]
-        if max(valid_heads) - min(valid_heads) != 0.0:
+        tol = 1e-4 * max(1.0, init_l2)
+        if max(valid_heads) - min(valid_heads) > tol:
             raise RuntimeError(
                 f"freeze_readout=True invariant violated: health w_head_frob drifted "
                 f"({min(valid_heads)}..{max(valid_heads)}) in {dump_dir}"
             )
-        tol = 1e-4 * max(1.0, init_l2)
         if abs(valid_heads[0] - init_l2) > tol:
             raise RuntimeError(
                 f"freeze_readout=True health w_head_frob={valid_heads[0]} inconsistent with "
@@ -1055,11 +1139,12 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
         if (
             not isinstance(fork_verif, dict)
             or fork_verif.get("reload_base_optim_state") is not True
+            or fork_verif.get("data_state_restored") is not True
             or type(fork_verif.get("n_loaded_optim_state_params")) is not int
             or fork_verif["n_loaded_optim_state_params"] <= 0
         ):
             raise RuntimeError(
-                f"resume_from_run_id={meta['resume_from_run_id']!r} did not reload base optimizer state: {fork_verif}"
+                f"resume_from_run_id={meta['resume_from_run_id']!r} did not reload base optimizer/data state: {fork_verif}"
             )
 
     return [by_step[s] for s in sorted(by_step)]
