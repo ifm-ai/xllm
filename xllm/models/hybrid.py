@@ -226,7 +226,7 @@ class HybridModel(XLLModel):
                 cache_segment = (prev_bos_mask, prev_segment_idx, prev_segment_count)
             cache = (cache_layers, cache_output, cache_segment)
 
-        return logits_or_loss, aux_loss_sum, cache
+        return materialize_non_view((logits_or_loss, aux_loss_sum, cache))
 
     def support_multi_segments_with_cache(self) -> bool:
         return self.causal_attn_backend != 'flash'
