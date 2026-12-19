@@ -20,6 +20,7 @@ from xllm.distributed import (
     get_context_parallel_rank,
 )
 from xllm.distributed.utils import divide_and_check_no_remainder
+from xllm.metrics import health
 from .model_parallel import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -434,6 +435,19 @@ class MovingAverageGatedAttention(nn.Module):
         else:
             raise ValueError(f"Unknown attention gate function {self.attn_gate_fn}")
 
+        sca_key_l2 = None
+        if health.gekko_stats_enabled():
+            sca_key_l2 = torch.linalg.vector_norm(
+                sk.detach().unflatten(-1, (self.local_kv_heads, self.head_dim)),
+                dim=-1, dtype=torch.float32,
+            )
+        health.record_gekko_query_key_stats(
+            self.layer_id, xq.unflatten(-1, (self.local_heads, self.head_dim)),
+            xk.unflatten(-1, (self.local_kv_heads, self.head_dim)),
+            sq.unflatten(-1, (self.local_heads, self.head_dim)),
+            sca_key_l2=sca_key_l2,
+        )
+
         prev_sv = prev_v
         prev_av = prev_v.transpose(1, 2) if prev_v is not None else None
         # SCA
@@ -445,6 +459,8 @@ class MovingAverageGatedAttention(nn.Module):
         awk, memory, log_norm_term, prev_aqk, prev_akk, _, prev_ag = self.adaptive_working_memory(
             xq, xk, xv, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
         )
+
+        health.record_gekko_branches(self.layer_id, sca=sca, awk=awk, output_gate=r)
 
         # B x L x E/TP
         attn = self.attn_norm(sca + awk) * r

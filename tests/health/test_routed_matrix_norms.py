@@ -14,7 +14,7 @@ import torch.distributed as dist
 import tests.health.helpers  # noqa: F401  (installs the CPU stubs before any xllm import)
 import xllm.distributed.initialize as parallel_state
 from tests.health.helpers import TOKENS, logged_metrics, shard, tiny_transformer
-from xllm.metrics.health import _MATRIX_PARAMETER_PATHS, HealthMetricCollector, _matrix_metric_path
+from xllm.metrics.health import HealthMetricCollector, _matrix_metric_path, _matrix_parameter_paths
 from xllm.metrics.matrix_norms import MatrixSlice, flat_slice_squared_l2, matrix_slices, partitioned_squared_l2
 
 
@@ -86,7 +86,7 @@ def routed_layer(tp_rank, mova):
     moe = SimpleNamespace(n_experts=4, n_local_experts=2, expert_start_idx=2 * tp_rank, n_shared_experts=2)
     layer = SimpleNamespace(layer_id=0, moe=moe)
     attention_name = "mova" if mova else "attention"
-    setattr(layer, attention_name, SimpleNamespace(wr=object(), n_values=3))
+    setattr(layer, attention_name, SimpleNamespace(wr=object(), **({"n_values": 3} if mova else {})))
     shapes = {f"{attention_name}.w{letter}.weight": (4, 4) for letter in "qko"}
     shapes.update({
         f"{attention_name}.wv.weight": (6, 4) if mova else (4, 4),
@@ -132,8 +132,9 @@ def test_expert_ids_and_norms_survive_fsdp_tp_cp_and_replication(mova):
     actual, expected = {}, {}
     for tp_rank in range(2):
         layer, weights = routed_layer(tp_rank, mova)
+        paths = _matrix_parameter_paths(layer, list(weights))
         for name, weight in weights.items():
-            dense_path = _matrix_metric_path(0, name, _MATRIX_PARAMETER_PATHS)
+            dense_path = _matrix_metric_path(0, name, paths)
             for selection in matrix_slices(layer, 0, name, weight.shape, dense_path):
                 selected = weight if selection.dim is None else weight.narrow(
                     selection.dim, selection.start, selection.stop - selection.start)

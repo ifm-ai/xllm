@@ -14,6 +14,7 @@ from xllm.metrics.matrix_norms import (
     flat_slice_squared_l2,
     matrix_counts,
     matrix_slices,
+    mixer_of,
     squared_l2,
 )
 
@@ -25,41 +26,54 @@ logger = getLogger()
 _ACTIVE_COLLECTOR: Optional["HealthMetricCollector"] = None
 _LocalStats = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
 
-_MATRIX_PARAMETER_PATHS = (
-    ("attention.wq.weight", "attention/q_proj"),
-    ("attention.wk.weight", "attention/k_proj"),
-    ("attention.wv.weight", "attention/v_proj"),
-    ("attention.wo.weight", "attention/o_proj"),
+# What each mixer logs, by parameter name inside it. Every mixer logs its projections; the Gekko (gca)
+# and Hare (mega) mixers log every other parameter they hold as well.
+_PROJECTION_PATHS = (
+    ("wq.weight", "attention/q_proj"),
+    ("wk.weight", "attention/k_proj"),
+    ("wv.weight", "attention/v_proj"),
+    ("wo.weight", "attention/o_proj"),
+)
+_GATED_PATHS = _PROJECTION_PATHS + (
+    ("wr.weight", "attention/output_gate"),
+    ("query_norm.weight", "attention/query_norm"),
+    ("key_norm.weight", "attention/key_norm"),
+    ("timenorm.weight", "attention/time_norm/weight"),
+    ("timenorm.bias", "attention/time_norm/bias"),
+)
+_MIXER_PATHS = {  # keyed by matrix_norms.MIXERS
+    "attention": _PROJECTION_PATHS,
+    "mova": _PROJECTION_PATHS,
+    "gca": _GATED_PATHS + (
+        ("q_conv.weight", "attention/q_conv"),
+        ("k_conv.weight", "attention/k_conv"),
+        ("v_conv.weight", "attention/v_conv"),
+    ),
+    "mega": _GATED_PATHS + (
+        ("cema.alpha", "attention/cema/alpha"),
+        ("cema.delta", "attention/cema/delta"),
+        ("cema.theta", "attention/cema/theta"),
+        ("cema.gamma", "attention/cema/gamma"),
+    ),
+}
+_FFN_PATHS = (
     ("nffn.fc1.weight", "mlp/gate_proj"),
     ("nffn.fc3.weight", "mlp/up_proj"),
     ("nffn.fc2.weight", "mlp/down_proj"),
 )
 
-_GEKKO_MATRIX_PARAMETER_PATHS = (
-    ("gda.wq.weight", "attention/q_proj"),
-    ("gda.wk.weight", "attention/k_proj"),
-    ("gda.wv.weight", "attention/v_proj"),
-    ("gda.wo.weight", "attention/o_proj"),
-    ("gda.wr.weight", "attention/output_gate"),
-    ("gda.q_conv.weight", "attention/q_conv"),
-    ("gda.k_conv.weight", "attention/k_conv"),
-    ("gda.v_conv.weight", "attention/v_conv"),
-    ("gda.query_norm.weight", "attention/query_norm"),
-    ("gda.timenorm.weight", "attention/time_norm/weight"),
-    ("gda.timenorm.bias", "attention/time_norm/bias"),
-    ("nffn.fc1.weight", "mlp/gate_proj"),
-    ("nffn.fc3.weight", "mlp/up_proj"),
-    ("nffn.fc2.weight", "mlp/down_proj"),
-)
-
-# Logged only when the layer has them (bias terms and an affine MLP norm).
-_GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS = (
-    ("gda.wv.bias", "attention/v_proj/bias"),
-    ("gda.wr.bias", "attention/output_gate/bias"),
-    ("nffn.norm.weight", "mlp/norm/weight"),
-    ("nffn.norm.bias", "mlp/norm/bias"),
-)
-
+# Residual-stream points each decoder layer records, in packing order, and the metric name each
+# gets. A point is the stream after that sublayer has been added back into it, x + attn(x), not
+# the sublayer's own output. Only "post_ffn", the layer output, is required; any other point is
+# presence-driven, like kq: every layer records it or no layer does. On MoE and MoVA layers
+# "post_ffn" is after the MoE.
+#
+# Every decoder block has to record every point, in its unfused forward and in its fused
+# autograd.Function alike. A model built only from blocks that do not record a point logs no keys
+# for it, silently; a model mixing blocks that do and do not records it for some layers only,
+# which skips all health metrics on every sampled step, with a warning.
+_ACTIVATION_POINTS = ("post_attention", "post_ffn")
+_REQUIRED_ACTIVATION_POINT = "post_ffn"
 _MatrixParameterPaths = Tuple[Tuple[str, str], ...]
 _MatrixNormBlock = Tuple[Tuple[str, ...], torch.Tensor, Optional[str]]
 
@@ -107,14 +121,24 @@ class LogitsStats(NamedTuple):
 
 
 def _matrix_parameter_paths(layer: Any, fqns: list[str]) -> _MatrixParameterPaths:
-    """Resolve the norm parameter set of one decoder layer from its parameter names."""
-    if not hasattr(layer, "gda"):
-        return _MATRIX_PARAMETER_PATHS
-    return _GEKKO_MATRIX_PARAMETER_PATHS + tuple(
-        (suffix, matrix_path)
-        for suffix, matrix_path in _GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS
-        if any(fqn.endswith(suffix) for fqn in fqns)
-    )
+    """Every one-matrix parameter a decoder layer logs, resolved from the mixer and channel it is built of."""
+    name, mixer = mixer_of(layer)
+    paths = [(f"{name}.{suffix}", matrix_path) for suffix, matrix_path in _MIXER_PATHS[name]]
+    if hasattr(mixer, "n_values"):  # MoVA packs its values into wv; matrix_slices splits them
+        paths.remove((f"{name}.wv.weight", "attention/v_proj"))
+        paths.append((f"{name}.router.weight", "mova/router"))
+    channel, channel_path = ("moe", "moe") if hasattr(layer, "moe") else ("nffn", "mlp")
+    paths.extend([("moe.router.weight", "moe/router")] if channel == "moe" else _FFN_PATHS)  # experts: matrix_slices
+    # Logged only when the layer has them: a Transformer's output gate; a Gekko or Hare layer's gate bias,
+    # forget gate and affine channel norm.
+    optional = [
+        (f"{name}.wr.bias", "attention/output_gate/bias"),
+        (f"{name}.forget_gate.weight", "attention/forget_gate"),
+        (f"{name}.forget_gate.alphabet", "attention/forget_gate/alphabet"),
+        (f"{channel}.norm.weight", f"{channel_path}/norm/weight"),
+        (f"{channel}.norm.bias", f"{channel_path}/norm/bias"),
+    ] if name in ("gca", "mega") else [(f"{name}.wr.weight", "attention/output_gate")]
+    return (*paths, *(path for path in optional if any(fqn.endswith(path[0]) for fqn in fqns)))
 
 
 def _matrix_metric_path(
@@ -165,27 +189,9 @@ def _dtensor_squared_l2_contributions(
     return values if replica_count == 1 else values / replica_count
 
 
-def _layer_matrix_selections(
-    layer: Any, layer_idx: int, fqn: str, shape: Any, paths: _MatrixParameterPaths,
-) -> list[MatrixSlice]:
-    """Logical matrices stored in one parameter: one for a dense matrix, one per expert/value for packed ones."""
-    dense_path = _matrix_metric_path(layer_idx, fqn, paths)
-    if hasattr(layer, "gda"):
-        # Gekko layers are dense (enforced in config); their paths already include the output gate.
-        return [] if dense_path is None else [MatrixSlice(dense_path)]
-    return matrix_slices(layer, layer_idx, fqn, shape, dense_path)
-
-
-def _layer_matrix_counts(layer: Any, paths: _MatrixParameterPaths) -> Tuple[int, int]:
-    """(parameters that hold logged matrices, logical matrices logged) for one decoder layer."""
-    if hasattr(layer, "gda"):
-        return len(paths), len(paths)
-    return matrix_counts(layer, len(_MATRIX_PARAMETER_PATHS))
-
-
-def record_activation(layer_idx: int, x: torch.Tensor) -> None:
+def record_activation(layer_idx: int, x: torch.Tensor, point: str = "post_ffn") -> None:
     if _ACTIVE_COLLECTOR is not None:
-        _ACTIVE_COLLECTOR.record_activation(layer_idx, x)
+        _ACTIVE_COLLECTOR.record_activation(layer_idx, x, point)
 
 
 def record_query_key_stats(
@@ -251,6 +257,51 @@ def record_logits_stats(stats: LogitsStats) -> None:
         _ACTIVE_COLLECTOR.record_logits_stats(stats.sum, stats.count, stats.minimum, stats.maximum)
 
 
+def gekko_stats_layer_ids(model: Any) -> list[int]:
+    """Decoder layers that record Gekko statistics: Gekko and Hare layers, whose mixer has a working memory.
+
+    Resolved once, when the collector is built, so a model with nothing to log fails at launch.
+    """
+    # Imported here: xllm.modules imports this module, so a module-level import would be circular.
+    from xllm.modules.adaptive_working_memory import AdaptiveWorkingMemory
+
+    layers = sorted(module.layer_id for module in model.modules() if isinstance(module, AdaptiveWorkingMemory))
+    if not layers:
+        raise ValueError("health.gekko_stats is on but the model has no Gekko or Hare layer")
+    return layers
+
+
+def _norm_gain_path(module_name: str) -> str:
+    """The metric path of one norm module: layers.7.attention.norm -> layer_007/attention/norm."""
+    parts = module_name.split(".")
+    if parts[0] == "layers":
+        return "/".join((f"layer_{int(parts[1]):03d}", *parts[2:]))
+    return "/".join(parts[1:] if parts[0] == "output" else parts)
+
+
+def norm_gain_modules(model: Any) -> Dict[str, Any]:
+    """Metric path -> module for every norm in the model that has a gain.
+
+    Resolved once, when the collector is built, so a model with nothing to log fails at launch.
+    """
+    # Imported here: xllm.modules imports this module, so a module-level import would be circular.
+    from xllm.modules.layer_norm import GroupLayerNorm
+    from xllm.modules.rms_norm import GroupRMSNorm
+    from xllm.modules.timestep_decay_norm import TimestepDecayNorm
+
+    norms: Dict[str, Any] = {}
+    for name, module in model.named_modules():
+        # Every norm class stores its gain as an offset from 1 and applies weight + 1.0.
+        if isinstance(module, (GroupRMSNorm, GroupLayerNorm, TimestepDecayNorm)) and module.weight is not None:
+            path = _norm_gain_path(name)
+            if path in norms:
+                raise ValueError(f"Two norms would log their gain as {path}")
+            norms[path] = module
+    if not norms:
+        raise ValueError("health.norm_gains is on but the model has no norm with a gain")
+    return norms
+
+
 def _pack_extrema(values: list[torch.Tensor]) -> torch.Tensor:
     by_dtype = {}
     for index, value in enumerate(values):
@@ -279,17 +330,20 @@ class HealthMetricCollector:
         enable_weight_norms: bool = False,
         enable_gradient_norms: bool = False,
         enable_logits_stats: bool = False,
-        enable_gekko_stats: bool = False,
+        gekko_stats_layers: Optional[list[int]] = None,
+        norm_gains: Optional[Dict[str, Any]] = None,
         router_stats_layers: Optional[Dict[str, list[int]]] = None,
     ):
         self.enabled = enabled
         self.freq = freq
         self.num_layers = num_layers
-        self.enable_query_key_stats = enable_query_key_stats or enable_gekko_stats
+        self.gekko_stats_layers = sorted(gekko_stats_layers or [])  # from gekko_stats_layer_ids(model)
+        self.enable_gekko_stats = bool(self.gekko_stats_layers)
+        self.enable_query_key_stats = enable_query_key_stats or self.enable_gekko_stats
         self.enable_weight_norms = enable_weight_norms
         self.enable_gradient_norms = enable_gradient_norms
         self.enable_logits_stats = enable_logits_stats
-        self.enable_gekko_stats = enable_gekko_stats
+        self.norm_gains = norm_gains or {}  # from norm_gain_modules(model); empty when the family is off
         self.router_stats_layers = {
             family: sorted(layers) for family, layers in (router_stats_layers or {}).items()
         }
@@ -298,7 +352,7 @@ class HealthMetricCollector:
             raise ValueError(f"Unknown router statistics families: {sorted(unknown)}")
         self.step: Optional[int] = None
         self.recording = False
-        self.decoder_layer_activation_records: Dict[int, _LocalStats] = {}
+        self.decoder_layer_activation_records: Dict[str, Dict[int, _LocalStats]] = {}
         self.query_key_stats_records: Dict[int, Dict[str, _LocalStats]] = {}
         self.gekko_stats_records: Dict[int, Dict[str, _LocalStats]] = {}
         # One block per parameter: (metric names, squared l2 of each logical matrix in it, dashboard prefix).
@@ -310,6 +364,7 @@ class HealthMetricCollector:
             torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
         ]] = None
         self.router_stats_records: Dict[str, Dict[int, _RouterRecord]] = {}
+        self.norm_gain_records: Dict[str, _LocalStats] = {}
 
     def begin_step(self, step: int) -> None:
         global _ACTIVE_COLLECTOR
@@ -321,6 +376,7 @@ class HealthMetricCollector:
         self.expected_matrix_norm_records = None
         self.logits_stats_record = None
         self.router_stats_records = {}
+        self.norm_gain_records = {}
         self.recording = self.enabled and step % self.freq == 0
         _ACTIVE_COLLECTOR = self if self.recording else None
 
@@ -335,15 +391,19 @@ class HealthMetricCollector:
         return x.sum(dtype=torch.float32), min_, max_, x.numel()
 
     @torch.no_grad()
-    def record_activation(self, layer_idx: int, x: torch.Tensor) -> None:
+    def record_activation(self, layer_idx: int, x: torch.Tensor, point: str = "post_ffn") -> None:
+        """Record the residual stream after one sublayer: "post_attention", or "post_ffn" for the layer."""
         if not self.recording:
             return
-        if layer_idx in self.decoder_layer_activation_records:
-            raise RuntimeError(f"Duplicate activation statistics for layer {layer_idx}")
+        if point not in _ACTIVATION_POINTS:
+            raise RuntimeError(f"Unknown activation point {point!r} for layer {layer_idx}")
+        records = self.decoder_layer_activation_records.setdefault(point, {})
+        if layer_idx in records:
+            raise RuntimeError(f"Duplicate activation statistics for layer {layer_idx} ({point})")
         if x.numel() == 0:
             raise RuntimeError(f"Empty activation tensor for layer {layer_idx}")
 
-        self.decoder_layer_activation_records[layer_idx] = self._local_stats(x)
+        records[layer_idx] = self._local_stats(x)
 
     @torch.no_grad()
     def record_query_key_stats(
@@ -438,7 +498,7 @@ class HealthMetricCollector:
         for layer_idx, layer in enumerate(layers):
             named_parameters = list(layer.named_parameters())
             paths = _matrix_parameter_paths(layer, [fqn for fqn, _ in named_parameters])
-            num_parameters, num_logical_matrices = _layer_matrix_counts(layer, paths)
+            num_parameters, num_logical_matrices = matrix_counts(layer, len(paths))
             num_matrices += num_logical_matrices
             num_layer_matrices = 0
             for fqn, weight in named_parameters:
@@ -485,7 +545,7 @@ class HealthMetricCollector:
     ) -> _MatrixNormLayout:
         key = (layer_idx, fqn)
         if key not in self.matrix_norm_layouts:
-            selections = _layer_matrix_selections(layer, layer_idx, fqn, shape, paths)
+            selections = matrix_slices(layer, layer_idx, fqn, shape, _matrix_metric_path(layer_idx, fqn, paths))
             parts = selections[0].path.split("/") if selections else []
             # Dashboards get statistics over the routed experts or MoVA values, not one curve each.
             routed = len(selections) > 1 and parts[-3] in ("experts", "values")
@@ -672,7 +732,7 @@ class HealthMetricCollector:
                     f"FSDP1 parameter shard metadata is unavailable for layer {layer_idx}"
                 )
             paths = _matrix_parameter_paths(module, list(fqns))
-            num_parameters, num_logical_matrices = _layer_matrix_counts(module, paths)
+            num_parameters, num_logical_matrices = matrix_counts(module, len(paths))
             num_matrices += num_logical_matrices
             shapes = getattr(flat_param, "_shapes", None)
             if shapes is None or len(shapes) != len(fqns):
@@ -759,6 +819,22 @@ class HealthMetricCollector:
             )
         self._check_matrix_norm_records(num_matrices)
 
+    @torch.no_grad()
+    def record_norm_gains(self) -> None:
+        """Record every norm gain: one value per channel, so summarise each as RMS and extrema."""
+        if not self.recording or not self.norm_gains:
+            return
+        if self.norm_gain_records:
+            raise RuntimeError("Duplicate norm gain records")
+        for path, module in self.norm_gains.items():
+            weight = module.weight
+            # Each rank holds a shard; its sum of squares and count inflate together under
+            # replication, so their ratio, and the extrema, survive the packed reductions exactly.
+            gains = (weight.to_local() if isinstance(weight, DTensor) else weight).detach().float() + 1.0
+            empty = gains.new_tensor(float("inf"))  # a rank with no elements of this gain
+            minimum, maximum = torch.aminmax(gains) if gains.numel() else (empty, -empty)
+            self.norm_gain_records[path] = (gains.square().sum(), minimum, maximum, gains.numel())
+
     def _clear_records(self) -> None:
         self.decoder_layer_activation_records = {}
         self.query_key_stats_records = {}
@@ -767,6 +843,7 @@ class HealthMetricCollector:
         self.expected_matrix_norm_records = None
         self.logits_stats_record = None
         self.router_stats_records = {}
+        self.norm_gain_records = {}
 
     @staticmethod
     def _packed_norm_summaries(
@@ -796,11 +873,18 @@ class HealthMetricCollector:
         self.recording = False
         layers = list(range(self.num_layers))
         problems = []
-        if step != self.step or sorted(self.decoder_layer_activation_records) != layers:
-            problems.append(
-                f"Expected {self.num_layers} activation records at step {self.step}, "
-                f"got layers {sorted(self.decoder_layer_activation_records)} at step {step}"
-            )
+        if step != self.step:
+            problems.append(f"Recorded step {self.step} but flushed at step {step}")
+        activation_points = []
+        for point in _ACTIVATION_POINTS:
+            recorded = sorted(self.decoder_layer_activation_records.get(point, {}))
+            if recorded == layers:
+                activation_points.append(point)
+            elif recorded or point == _REQUIRED_ACTIVATION_POINT:
+                problems.append(
+                    f"Expected {self.num_layers} activation records ({point}) at step {self.step}, "
+                    f"got layers {recorded} at step {step}"
+                )
         if self.enable_query_key_stats and sorted(self.query_key_stats_records) != layers:
             problems.append(
                 f"Expected {self.num_layers} query/key records at step {self.step}, "
@@ -815,6 +899,8 @@ class HealthMetricCollector:
                 )
         if self.enable_logits_stats and self.logits_stats_record is None:
             problems.append(f"Missing logit statistics at step {step}")
+        if self.norm_gains and not self.norm_gain_records:
+            problems.append(f"Missing norm gain records at step {step}")
         if (self.enable_weight_norms or self.enable_gradient_norms) and (
             self.expected_matrix_norm_records is None
             or self._num_matrix_norm_records() != self.expected_matrix_norm_records
@@ -825,12 +911,12 @@ class HealthMetricCollector:
                 f"got {self._num_matrix_norm_records()} records at step {step}"
             )
         if self.enable_gekko_stats:
-            if sorted(self.gekko_stats_records) != layers:
+            if sorted(self.gekko_stats_records) != self.gekko_stats_layers:
                 problems.append(f"Missing Gekko statistics at step {step}")
             else:
                 problems.extend(
                     f"Missing Gekko branch statistics for layer {layer_idx}"
-                    for layer_idx in layers
+                    for layer_idx in self.gekko_stats_layers
                     if "output_gate" not in self.gekko_stats_records[layer_idx]
                 )
 
@@ -868,11 +954,12 @@ class HealthMetricCollector:
         entries = []
         for layer_idx in layers:
             layer = f"layer_{layer_idx:03d}"
-            entries.append((
-                f"activation_stats/{layer}",
-                ("mean", "min", "max"),
-                self.decoder_layer_activation_records[layer_idx],
-            ))
+            for point in activation_points:
+                entries.append((
+                    f"activation_stats/{layer}/{point}",
+                    ("mean", "min", "max"),
+                    self.decoder_layer_activation_records[point][layer_idx],
+                ))
             if self.enable_query_key_stats:
                 qk_stats = self.query_key_stats_records[layer_idx]
                 for name in ("q", "k", *(("kq",) if "kq" in qk_stats else ())):
@@ -885,7 +972,7 @@ class HealthMetricCollector:
                     ))
 
         if self.enable_gekko_stats:
-            for layer_idx in layers:
+            for layer_idx in self.gekko_stats_layers:
                 layer_stats = self.gekko_stats_records[layer_idx]
                 for name, stats in layer_stats.items():
                     entries.append((
@@ -893,6 +980,8 @@ class HealthMetricCollector:
                         ("mean", "min", "max"), stats,
                     ))
 
+        norm_gains = [(f"norm_gains/{path}", stats) for path, stats in self.norm_gain_records.items()]
+        entries.extend((prefix, ("rms", "min", "max"), stats) for prefix, stats in norm_gains)
         sums = torch.stack([stats[0] for _, _, stats in entries]).double()
         counts = torch.tensor(
             [stats[3] for _, _, stats in entries],
@@ -959,7 +1048,7 @@ class HealthMetricCollector:
                 (prefix for prefix, _, _ in entries),
                 reduced_counts[:num_stat_entries].cpu().tolist(),
             ))
-            for layer_idx in layers:
+            for layer_idx in self.gekko_stats_layers:
                 prefix = f"gekko_stats/layer_{layer_idx:03d}"
                 sca_squared = metrics[f"{prefix}/sca_squared/mean"]
                 awk_squared = metrics[f"{prefix}/awk_squared/mean"]
@@ -969,20 +1058,19 @@ class HealthMetricCollector:
                 metrics[f"{prefix}/awk_energy_fraction"] = (
                     awk_squared / total_energy if total_energy > 0 else float("nan")
                 )
-                for name in ("sca_squared", "awk_squared", "gate_near_zero", "history_available"):
+                for name in ("sca_squared", "awk_squared", "gate_near_zero"):
                     for stat in ("min", "max"):
                         del metrics[f"{prefix}/{name}/{stat}"]
                 del metrics[f"{prefix}/sca_squared/mean"], metrics[f"{prefix}/awk_squared/mean"]
-                for name, metric_name in (
-                    ("gate_near_zero", "output_gate/near_zero_fraction"),
-                    ("history_available", "awk_history_available_fraction"),
-                ):
-                    metrics[f"{prefix}/{metric_name}"] = metrics.pop(f"{prefix}/{name}/mean")
+                metrics[f"{prefix}/output_gate/near_zero_fraction"] = metrics.pop(f"{prefix}/gate_near_zero/mean")
                 ratio_count = entry_counts[f"{prefix}/awk_update_ratio"]
                 metrics[f"{prefix}/awk_update_ratio/count"] = ratio_count
                 if ratio_count == 0:
                     for stat in ("mean", "min", "max"):
                         metrics[f"{prefix}/awk_update_ratio/{stat}"] = float("nan")
+
+        for prefix, _ in norm_gains:  # the entry packed squares, so its mean is still to be rooted
+            metrics[f"{prefix}/rms"] = math.sqrt(max(metrics[f"{prefix}/rms"], 0.0))
 
         if logits_index is not None:
             logit_sum, logit_count, logit_minimum, logit_maximum = torch.stack((

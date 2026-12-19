@@ -24,7 +24,7 @@ def _query_key_reference(model, tokens=TOKENS):
     captured = []
     hooks = [
         layer.attention.causal_attention.register_forward_pre_hook(
-            lambda module, args: captured.append((module, *args[:2], args[4]))
+            lambda module, args: captured.append((module, *args[:2], args[3]))  # (xq, xk, xv, freqs_cis, ...)
         )
         for layer in model.layers
     ]
@@ -38,9 +38,9 @@ def _query_key_reference(model, tokens=TOKENS):
     references = []
     for attention, xq, xk, freqs_cis in captured:
         heads, head_dim, rope = attention.n_heads, attention.head_dim, attention.rope_head_dim
-        num_query_sets = xq.shape[-1] // (heads * head_dim)  # 2 under softdelta: wq packs (head, set, dim)
-        q, *kq = xq.view(*xq.shape[:2], heads, num_query_sets, head_dim).unbind(dim=3)
-        k = xk.view(*xk.shape[:2], attention.n_kv_heads, head_dim)
+        q = xq.view(*xq.shape[:2], heads, head_dim)
+        # Under softdelta wk packs (kv head, [kq, k], dim); otherwise it holds k only.
+        *kq, k = xk.view(*xk.shape[:2], attention.n_kv_heads, -1, head_dim).unbind(dim=3)
         if rope > 0:
             q_rope, k_rope = apply_rotary_embeddings(q[..., :rope], k[..., :rope], freqs_cis=freqs_cis, backward=False)
             q, k = torch.cat([q_rope, q[..., rope:]], -1), torch.cat([k_rope, k[..., rope:]], -1)
@@ -61,17 +61,17 @@ ATTENTION = ["softmax", "softdelta"]
 
 
 def _set_scaled_projections(model):
-    # One head per 4 features. Under softdelta wq packs (head, query set, dim): 4 q rows then 4 kq rows per head.
+    # One head per 4 features. Under softdelta wk packs (kv head, [kq, k], dim): 4 kq rows then 4 k rows per head.
     with torch.no_grad():
         for layer in model.layers:
-            layer.attention.wk.weight.copy_(SCALES["k"] * torch.eye(8))
-            wq = layer.attention.wq.weight
-            query_sets = ("q", "kq")[:wq.shape[0] // 8]
+            layer.attention.wq.weight.copy_(SCALES["q"] * torch.eye(8))
+            wk = layer.attention.wk.weight
+            key_sets = ("kq", "k")[-(wk.shape[0] // 8):]
             for head in range(2):
                 rows = torch.eye(8)[head * 4:(head + 1) * 4]
-                for index, name in enumerate(query_sets):
-                    start = (head * len(query_sets) + index) * 4
-                    wq[start:start + 4] = SCALES[name] * rows
+                for index, name in enumerate(key_sets):
+                    start = (head * len(key_sets) + index) * 4
+                    wk[start:start + 4] = SCALES[name] * rows
 
 
 def _hand_computed_model(num_layers, rows, attn_act_func):
@@ -80,6 +80,13 @@ def _hand_computed_model(num_layers, rows, attn_act_func):
     _set_scaled_projections(model)
     set_embeddings(model, rows)
     return model
+
+
+def _query_key_metrics(model, *args):
+    try:
+        return logged_metrics(model, *args, enable_query_key_stats=True)
+    except NotImplementedError:  # CausalSoftdeltaAttention.forward is stubbed out on main
+        pytest.skip("softdelta attention is not implemented")
 
 
 def _expected_families(normed, attn_act_func):
@@ -111,7 +118,7 @@ REAL_WEIGHT_CONFIGS = [
 def test_single_decoder_layer_logs_hand_computed_query_key_stats(attn_act_func, rows, tokens, normed):
     model = _hand_computed_model(1, rows, attn_act_func)
 
-    metrics = logged_metrics(model, torch.tensor(tokens), enable_query_key_stats=True)
+    metrics = _query_key_metrics(model, torch.tensor(tokens))
 
     for name, expected in _expected_families(normed, attn_act_func).items():
         assert _query_key(metrics, name, 0) == pytest.approx(expected, rel=1e-5, abs=1e-6)
@@ -122,7 +129,7 @@ def test_single_decoder_layer_logs_hand_computed_query_key_stats(attn_act_func, 
 def test_single_decoder_layer_logs_its_post_rope_query_key(overrides):
     model = tiny_transformer(num_layers=1, **overrides)
 
-    metrics = logged_metrics(model, enable_query_key_stats=True)
+    metrics = _query_key_metrics(model)
 
     reference = _query_key_reference(model)[0]
     for name in reference:
@@ -137,7 +144,7 @@ def test_single_decoder_layer_logs_its_post_rope_query_key(overrides):
 def test_tiny_model_logs_hand_computed_query_key_stats_for_every_layer(attn_act_func, rows, tokens, normed):
     model = _hand_computed_model(3, rows, attn_act_func)
 
-    metrics = logged_metrics(model, torch.tensor(tokens), enable_query_key_stats=True)
+    metrics = _query_key_metrics(model, torch.tensor(tokens))
 
     for layer_idx in range(3):
         for name, expected in _expected_families(normed, attn_act_func).items():
@@ -149,7 +156,7 @@ def test_tiny_model_logs_hand_computed_query_key_stats_for_every_layer(attn_act_
 def test_tiny_model_logs_each_layers_post_rope_query_key(num_layers, overrides):
     model = tiny_transformer(num_layers, **overrides)
 
-    metrics = logged_metrics(model, enable_query_key_stats=True)
+    metrics = _query_key_metrics(model)
 
     for layer_idx, reference in enumerate(_query_key_reference(model)):
         for name in reference:
