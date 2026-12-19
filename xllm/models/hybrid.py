@@ -11,7 +11,7 @@ from xllm.modules.model_parallel import ParallelEmbedding
 from xllm.modules.context_parallel import gather_from_context_parallel_region
 from xllm.modules.residual import build_residual_read, build_residual_write
 from xllm.config import ModelConf
-from xllm.health_metrics import get_active_health_collector
+from xllm.metrics import health
 from xllm.distributed import (
     get_context_parallel_world_size,
     get_context_parallel_rank,
@@ -177,7 +177,6 @@ class HybridModel(XLLModel):
         freq_cis = None if self.rope is None else self.rope.get_freqs_cis(start, end, streams.device)
 
         aux_loss_sum = None
-        health_collector = get_active_health_collector()
         for i, layer in enumerate(self.layers):
             layer_cache = cache_layers[i] if cache is not None else None
             inputs = \
@@ -198,8 +197,7 @@ class HybridModel(XLLModel):
             else:
                 streams, aux_loss, layer_cache = layer(*inputs)
 
-            if health_collector is not None:
-                health_collector.record_activation(i, streams)
+            health.record_activation(i, streams)
 
             if aux_loss is not None:
                 aux_loss_sum = aux_loss if aux_loss_sum is None else aux_loss_sum + aux_loss

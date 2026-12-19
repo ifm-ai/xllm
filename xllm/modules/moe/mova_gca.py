@@ -8,7 +8,7 @@ from xllm.distributed import (
     get_model_parallel_world_size,
 )
 from xllm.distributed.utils import divide_and_check_no_remainder
-from xllm.health_metrics import get_active_health_collector
+from xllm.metrics import health
 from xllm.modules.rms_norm import GroupRMSNorm
 from xllm.modules.timestep_decay_norm import TimestepDecayNorm
 from xllm.modules.causal_conv import CausalConv1d
@@ -377,11 +377,7 @@ class GatedChunkMoVAttention(GatedChunkAttention):
         sx = x
         # B x L x K
         routing_scores, routing_indices, tokens_per_expert, aux_loss = self.router(sx, load_balancing_type)
-        health_collector = get_active_health_collector()
-        if health_collector is not None:
-            health_collector.record_router_stats(
-                "mova", self.layer_id, tokens_per_expert, routing_scores, self.router.bias, aux_loss,
-            )
+        health.record_router_stats("mova", self.layer_id, tokens_per_expert, routing_scores, self.router.bias, aux_loss)
 
         # B*L*K
         sorted_indices = torch.argsort(routing_indices.flatten(), stable=True)
@@ -429,20 +425,18 @@ class GatedChunkMoVAttention(GatedChunkAttention):
         else:
             raise ValueError(f"Unknown attention gate function {self.attn_gate_fn}")
 
-        health_collector = get_active_health_collector()
-        if health_collector is not None:
-            sca_key_l2 = None
-            if health_collector.enable_gekko_stats:
-                sca_key_l2 = torch.linalg.vector_norm(
-                    sk.detach().unflatten(-1, (self.local_kv_heads, self.head_dim)),
-                    dim=-1, dtype=torch.float32,
-                )
-            health_collector.record_gekko_query_key_stats(
-                self.layer_id, xq.unflatten(-1, (self.local_heads, self.head_dim)),
-                xk.unflatten(-1, (self.local_kv_heads, self.head_dim)),
-                sq.unflatten(-1, (self.local_heads, self.head_dim)),
-                sca_key_l2=sca_key_l2,
+        sca_key_l2 = None
+        if health.gekko_stats_enabled():
+            sca_key_l2 = torch.linalg.vector_norm(
+                sk.detach().unflatten(-1, (self.local_kv_heads, self.head_dim)),
+                dim=-1, dtype=torch.float32,
             )
+        health.record_gekko_query_key_stats(
+            self.layer_id, xq.unflatten(-1, (self.local_heads, self.head_dim)),
+            xk.unflatten(-1, (self.local_kv_heads, self.head_dim)),
+            sq.unflatten(-1, (self.local_heads, self.head_dim)),
+            sca_key_l2=sca_key_l2,
+        )
 
         prev_sv = prev_v
         prev_av = prev_v.transpose(1, 2) if prev_v is not None else None
@@ -456,8 +450,7 @@ class GatedChunkMoVAttention(GatedChunkAttention):
             xq, xk, xv, ag, memory, log_norm_term, prev_aqk, prev_akk, prev_av, prev_ag, segment_idx, prev_segment_count,
         )
 
-        if health_collector is not None:
-            health_collector.record_gekko_branches(self.layer_id, sca, awk, r)
+        health.record_gekko_branches(self.layer_id, sca=sca, awk=awk, output_gate=r)
 
         # B x L x E/TP
         attn = self.attn_norm(sca + awk) * r

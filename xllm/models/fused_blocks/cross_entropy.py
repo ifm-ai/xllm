@@ -12,6 +12,7 @@ from xllm.distributed import (
     get_model_parallel_world_size,
 )
 from xllm.distributed.utils import reshape_gathered_tensor_along_specific_dim
+from xllm.metrics.health import LogitsStats
 from .distributed import (
     all_gather,
     all_reduce,
@@ -19,13 +20,6 @@ from .distributed import (
 )
 
 NUM_BLOCKS_PER_CHUNK = 1
-
-
-class LogitsStats(NamedTuple):
-    sum: Tensor
-    count: Tensor
-    minimum: Tensor
-    maximum: Tensor
 
 
 class FusedCrossEntropyOutput(NamedTuple):
