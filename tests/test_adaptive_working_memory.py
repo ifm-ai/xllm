@@ -280,7 +280,6 @@ def test(B: int, L: int, H: int, HKV: int, D: int, chunk_size: int, fgate: bool,
         else:
             g1 = g2 = None
 
-
         y1, memory1, log_norm_term1, prev_qk1, prev_kk1, prev_v1, prev_g1, prev_seg1, prev_count1 = awk_fwd(
             q1, qk1, kk1, v1, g1, None, None, None, None, None, None,
             chunk_size, seg1, None, fgate, ortho, eps,
@@ -293,7 +292,7 @@ def test(B: int, L: int, H: int, HKV: int, D: int, chunk_size: int, fgate: bool,
         )
 
         torch.testing.assert_close(torch.cat([y1, y2], dim=2), y_manual.to(pt_dtype), rtol=rtol, atol=atol)
-        torch.testing.assert_close(memory2, memory_manual.to(pt_dtype), rtol=rtol, atol=atol)
+        torch.testing.assert_close(memory2, memory_manual.float(), rtol=rtol, atol=atol)
         print(f"B={B}, L={L}, H={H} ({HKV}), D={D}, chunk={chunk_size}, fgate={fgate}, ortho={ortho}, mseg={multi_segment}, dtype={dtype}: pass fwd test")
 
         q2_grad, qk2_grad, kk2_grad, v2_grad, g2_grad, mem_grad, lnt_grad, \
