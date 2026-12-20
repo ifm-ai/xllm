@@ -83,6 +83,8 @@ class TransformerMoEBlock(nn.Module):
             router_score_func=cfg.moe_router_score_func,
             router_bias=cfg.moe_router_bias,
             router_bias_update_rate=cfg.moe_router_bias_update_rate,
+            router_bias_mode=cfg.moe_router_bias_mode,
+            router_bias_alpha=cfg.moe_router_bias_alpha,
             router_scaling_factor=cfg.moe_router_scaling_factor,
             dropout=cfg.dropout,
             hidden_dropout=cfg.hidden_dropout,

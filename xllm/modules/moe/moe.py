@@ -23,6 +23,7 @@ from xllm.modules.residual import build_residual
 from xllm.health_metrics import get_active_health_collector
 from xllm.utils import get_init_fn
 from xllm.optim.muon_spec import register_muon
+from xllm.optim.roles import register_role
 from .router import TopKRouter
 from .expert import Expert
 from .permute import fused_permute_y
@@ -42,6 +43,8 @@ class NormalizedMoE(nn.Module):
         router_score_func: str = 'sigmoid',
         router_bias: bool = False,
         router_bias_update_rate: Optional[float] = None,
+        router_bias_mode: str = 'sign',
+        router_bias_alpha: float = 0.25,
         router_scaling_factor: Optional[float] = None,
         dropout: float = 0.0,
         hidden_dropout: float = 0.0,
@@ -95,6 +98,8 @@ class NormalizedMoE(nn.Module):
             self.topk,
             bias=router_bias,
             bias_update_rate=router_bias_update_rate,
+            bias_mode=router_bias_mode,
+            bias_alpha=router_bias_alpha,
             score_func=router_score_func,
             scaling_factor=router_scaling_factor,
             init_method=init_fn
@@ -147,7 +152,8 @@ class NormalizedMoE(nn.Module):
         for fc, tp_dim in ((self.fc1, 1), (self.fc2, 0), (self.fc3, 1)):  # row, column, row parallel
             if fc is not None:
                 register_muon(fc, tp_dim=tp_dim)  # Muon, shared experts as whole matrices (xllm/optim/muon.py)
-        # TODO: register role
+        register_role(self.norm, "weight", "hidden_vector")
+        register_role(self.norm, "bias", "hidden_vector")
 
     def forward(
         self,

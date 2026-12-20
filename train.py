@@ -41,6 +41,7 @@ from xllm.distributed import (
     get_data_parallel_group,
     get_hybrid_shard_data_parallel_group,
 )
+from xllm.distributed.desync_monitor import DesyncMonitor
 from xllm.distributed.utils import reduce_scalar
 from xllm.distributed.slurm import get_global_rank
 from xllm.logger import initialize_logger, add_logger_file_handler
@@ -145,17 +146,26 @@ def _validate_base_checkpoint_config(base_model_dir: str, cfg: TrainerConf) -> D
         raise RuntimeError(f"Base model checkpoint config.json missing 'model' object: {cfg_path}")
 
     model_checks = (
-        ("arch", cfg.model.arch),
-        ("model_dim", cfg.model.model_dim),
-        ("num_layers", cfg.model.num_layers),
-        ("ffn_hidden_dim", cfg.model.ffn_hidden_dim),
-        ("num_heads", cfg.model.num_heads),
-        ("num_kv_heads", cfg.model.num_kv_heads),
-        ("head_dim", cfg.model.head_dim),
-        ("vocab_size", cfg.model.vocab_size),
+        ("arch", cfg.model.arch, None),
+        ("model_dim", cfg.model.model_dim, None),
+        ("num_layers", cfg.model.num_layers, None),
+        ("ffn_hidden_dim", cfg.model.ffn_hidden_dim, None),
+        ("num_heads", cfg.model.num_heads, None),
+        ("num_kv_heads", cfg.model.num_kv_heads, None),
+        ("head_dim", cfg.model.head_dim, None),
+        ("vocab_size", cfg.model.vocab_size, None),
+        ("num_experts", cfg.model.num_experts, 0),
+        ("num_activated_experts", cfg.model.num_activated_experts, 0),
+        ("num_shared_experts", cfg.model.num_shared_experts, 0),
+        ("expert_inter_dim", cfg.model.expert_inter_dim, 0),
     )
-    for field_name, expected in model_checks:
-        actual = p_model.get(field_name)
+    if cfg.model.num_experts > 0:
+        model_checks = model_checks + (
+            ("moe_router_bias", cfg.model.moe_router_bias, None),
+            ("moe_router_bias_mode", cfg.model.moe_router_bias_mode, None),
+        )
+    for field_name, expected, dense_default in model_checks:
+        actual = p_model.get(field_name, dense_default if expected == 0 else None)
         if actual != expected:
             raise RuntimeError(
                 f"Base checkpoint model.{field_name}={actual!r} does not match fork "
@@ -458,6 +468,7 @@ def main(cfg: TrainerConf):
 
     # build optimizer / scheduler
     optimizer, scheduler = build_optimizer(model, cfg.optim, cfg.steps, cfg.dtype)
+    desync_monitor = DesyncMonitor.from_trainer_cfg(model, cfg) if cfg.desync_check_every > 0 else None
 
     # setup loggers
     enable_loggers = cfg.slurm.is_master and not cfg.disable_logging
@@ -468,10 +479,16 @@ def main(cfg: TrainerConf):
         to_log.append("eval")
     if enable_health:
         to_log.append("health")
+    if cfg.desync_check_every > 0:
+        to_log.append("desync")
 
     mloggers: Dict[str, MetricLogger] = {
         k: build_mlogger(
-            cfg.dump_dir, k, enable_loggers, enable_wandb, enable_prefix_keys=k != "health"
+            cfg.dump_dir,
+            k,
+            enable_loggers,
+            enable_wandb,
+            enable_prefix_keys=k not in ("health", "desync"),
         ) for k in to_log
     }
     router_stats_layers = {}
@@ -638,6 +655,15 @@ def main(cfg: TrainerConf):
         for group, lr in zip(optimizer.param_groups, scheduler.get_last_lr()):
             group["lr"] = lr
 
+    attempt_start_step = int(state.step)
+    if desync_monitor is not None and (model_path is not None or cfg.base_model_dir is not None):
+        desync_monitor.check(
+            step=attempt_start_step,
+            attempt_start_step=attempt_start_step,
+            phase="post_reload",
+            mlogger=mloggers["desync"],
+        )
+
     readout_init_snapshot = None
     if cfg.model.freeze_readout:
         readout_init_snapshot = _compute_readout_invariance_snapshot(model)
@@ -782,6 +808,18 @@ def main(cfg: TrainerConf):
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad()
+
+        if desync_monitor is not None and (
+            state.step == attempt_start_step + 1
+            or state.step % cfg.desync_check_every == 0
+            or state.step == cfg.steps
+        ):
+            desync_monitor.check(
+                step=state.step,
+                attempt_start_step=attempt_start_step,
+                phase="step",
+                mlogger=mloggers["desync"],
+            )
 
         # logging
         s_logging = timer()

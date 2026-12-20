@@ -205,7 +205,9 @@ class ModelConf(Config):
     expert_inter_dim: int = 0  # Hidden dimension of the FFN in a single expert.
     moe_router_score_func: str = 'sigmoid'  # sigmoid or softmax
     moe_router_bias: bool = False  # Whether to include the router bias, only affects top-k selection.
-    moe_router_bias_update_rate: Optional[float] = None  # Update rate for the router bias during backprop
+    moe_router_bias_mode: str = 'sign'  # Router bias update mode: sign, prop, or sigmas_dp
+    moe_router_bias_alpha: float = 0.25  # Step scale alpha for sigmas_dp router bias mode
+    moe_router_bias_update_rate: Optional[float] = None  # Update rate for the router bias during backprop (sign/prop)
     moe_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected experts. None means no scaling
     moe_expert_backend: str = 'torch'  # sequential, nested, torch, or te
     moe_permutation_backend: str = 'triton'  # Token permutation and unpermutation backend: torch or triton
@@ -330,8 +332,20 @@ class ModelConf(Config):
             assert self.num_dense_layers is None or self.num_dense_layers <= self.num_layers
             assert self.expert_inter_dim > 0
             assert self.moe_router_score_func in ['softmax', 'sigmoid']
+            assert self.moe_router_bias_mode in ['sign', 'prop', 'sigmas_dp']
             if self.moe_router_bias:
-                assert self.moe_router_bias_update_rate > 0.0, f"Invalid MoE router bias update rate: {self.moe_router_bias_update_rate}"
+                if self.moe_router_bias_mode == 'sigmas_dp':
+                    assert math.isfinite(self.moe_router_bias_alpha) and 0.0 < self.moe_router_bias_alpha <= 2.0, (
+                        f"Invalid moe_router_bias_alpha: {self.moe_router_bias_alpha}"
+                    )
+                else:
+                    assert self.moe_router_bias_update_rate is not None and self.moe_router_bias_update_rate > 0.0, (
+                        f"Invalid MoE router bias update rate: {self.moe_router_bias_update_rate}"
+                    )
+                if self.moe_router_bias_mode != 'sign':
+                    assert not self.fused_block, (
+                        "model.fused_block=True is unsupported when moe_router_bias_mode != 'sign'"
+                    )
         else:
             assert self.num_dense_layers is None
 
@@ -485,6 +499,10 @@ class TrainerConf(Config):
     eval_freq: int = 1000  # Evaluates every N steps. <= 0 disables it.
     gc_collect_freq: int = 1000  # Calls gc.collect() every N steps.
     sync_check_freq: int = 10000  # Interval for checking batch consistency within MP/CP groups before sequence splitting; <= 0 disables it.
+    desync_check_every: int = 0  # Interval (in steps) for runtime replicated-state desync checks; 0 disables it.
+    desync_abort_on_violation: bool = True  # Abort training immediately if DesyncMonitor detects a replicated-state divergence.
+    desync_param_atol: float = 1e-6  # Absolute tolerance for HSDP-replicated float parameters (buffers remain strictly bit-exact).
+    desync_param_rtol: float = 1e-5  # Relative tolerance for HSDP-replicated float parameters (buffers remain strictly bit-exact).
 
     keep_n_last_checkpoints: int = 2  # Keeps the latest N checkpoints plus any retained eval checkpoints; -1 keeps all.
     keep_eval_checkpoints: bool = True  # Whether to additionally retain checkpoints used for evals.
@@ -553,6 +571,9 @@ class TrainerConf(Config):
         # freq checks
         assert self.dump_freq % self.log_freq == 0
         assert self.eval_freq < 0 or (self.eval_freq % self.log_freq == 0)
+        assert self.desync_check_every >= 0
+        assert math.isfinite(self.desync_param_atol) and self.desync_param_atol >= 0.0
+        assert math.isfinite(self.desync_param_rtol) and self.desync_param_rtol >= 0.0
         if self.health_metrics:
             assert self.health_log_freq > 0
             assert self.model.arch in ("transformer", "gekko"), "Health metrics require Transformer or Gekko"

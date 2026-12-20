@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v2 sealed runner trainer entrypoint for xllm (Dense-135M / Dense-570M pinned base config).
+"""v2 sealed runner trainer entrypoint for xllm (Dense-384/768/1280 & MoE-536M/1.74B/3.36B pinned base configs).
 
 Invoked by v2/pinned_trainer.py with:
   --knob-diff-json <path>
@@ -8,15 +8,17 @@ Invoked by v2/pinned_trainer.py with:
   --wandb_entity mbzuai-llm
   --wandb_project <v2-sealed-target_id>
 
-Maps validated knob_diff.json onto the pinned Dense-135M arm5 (or Dense-570M) base config,
-rejects any unhandled or conflicting knob, launches torchrun --nproc_per_node=<gpus> against
-this snapshot's train.py (injecting top-level W&B metadata), and collects exact FIELD_SCHEMA_V1
-weight/grad/norm/drift measurements plus sealed train/eval loss into --telemetry-out (JSONL).
+Maps validated knob_diff.json onto the pinned Dense or MoE base config, rejects any unhandled
+or conflicting knob, launches torchrun --nproc_per_node=<gpus> against this snapshot's train.py
+(injecting top-level W&B metadata), enforces runtime DesyncMonitor receipts on MoE runs, and
+collects exact FIELD_SCHEMA_V1 weight/grad/norm/drift measurements plus sealed train/eval loss
+into --telemetry-out (JSONL).
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -105,10 +107,16 @@ DEFAULT_LR_MAT = 0.005526
 DEFAULT_WD_MAT = 0.045241
 DEFAULT_RO_LR = 0.004000
 DEFAULT_RO_WD = 0.0
+DEFAULT_MOE_ROUTER_BIAS_MODE = "sigmas_dp"
+DEFAULT_MOE_ROUTER_BIAS_ALPHA = 0.25
+DEFAULT_MOE_ROUTER_BIAS_RATE = 0.004
+DEFAULT_MOE_DESYNC_CHECK_EVERY = 500
+DEFAULT_MOE_FFN_HIDDEN_DIM = 2048
 
-# Strict allowlist of knob_diff keys honoured by this dense entrypoint (any other key fails closed)
+# Strict allowlist of knob_diff keys honoured by this pinned entrypoint (any other key fails closed)
 SUPPORTED_KNOB_KEYS: frozenset[str] = frozenset(
     {
+        "arch",
         "lr",
         "wd",
         "tau_epoch",
@@ -119,6 +127,7 @@ SUPPORTED_KNOB_KEYS: frozenset[str] = frozenset(
         "d_model",
         "n_layers",
         "vocab_size",
+        "e_over_k",
         "seed",
         "train_steps",
         "cooldown_frac",
@@ -130,6 +139,12 @@ SUPPORTED_KNOB_KEYS: frozenset[str] = frozenset(
         "save_checkpoint_every",
         "resume_from_run_id",
         "resume_from_step",
+        "moe_router_bias_mode",
+        "moe_router_bias_alpha",
+        "moe_router_bias_rate",
+        "ro_lr",
+        "ro_wd",
+        "desync_check_every",
     }
 )
 
@@ -138,6 +153,86 @@ PINNED_DENSE_ARCHS: dict[int, tuple[int, int, int, int, int]] = {
     768: (768, 12, 2048, 6, 6),
     1280: (1280, 24, 3584, 10, 10),
 }
+
+
+@dataclass(frozen=True)
+class MoEArchSpec:
+    name: str
+    d_model: int
+    n_layers: int
+    num_heads: int
+    num_kv_heads: int
+    num_experts: int
+    topk: int
+    expert_inter_dim: int
+    num_shared_experts: int
+    num_dense_layers: int
+    default_ro_lr: float
+
+    @property
+    def e_over_k(self) -> float:
+        return float(self.num_experts) / float(self.topk)
+
+
+PINNED_MOE_ARCHS: dict[str, MoEArchSpec] = {
+    "moe:536m": MoEArchSpec(
+        name="moe:536m",
+        d_model=1024,
+        n_layers=16,
+        num_heads=8,
+        num_kv_heads=8,
+        num_experts=16,
+        topk=2,
+        expert_inter_dim=512,
+        num_shared_experts=0,
+        num_dense_layers=0,
+        default_ro_lr=0.0015,
+    ),
+    "moe:1p74b": MoEArchSpec(
+        name="moe:1p74b",
+        d_model=1024,
+        n_layers=16,
+        num_heads=8,
+        num_kv_heads=8,
+        num_experts=64,
+        topk=2,
+        expert_inter_dim=512,
+        num_shared_experts=0,
+        num_dense_layers=0,
+        default_ro_lr=0.002708,
+    ),
+    "moe:1p74b_k4": MoEArchSpec(
+        name="moe:1p74b_k4",
+        d_model=1024,
+        n_layers=16,
+        num_heads=8,
+        num_kv_heads=8,
+        num_experts=128,
+        topk=4,
+        expert_inter_dim=256,
+        num_shared_experts=0,
+        num_dense_layers=0,
+        default_ro_lr=0.003,
+    ),
+    "moe:3p36b": MoEArchSpec(
+        name="moe:3p36b",
+        d_model=1024,
+        n_layers=16,
+        num_heads=8,
+        num_kv_heads=8,
+        num_experts=128,
+        topk=2,
+        expert_inter_dim=512,
+        num_shared_experts=0,
+        num_dense_layers=0,
+        default_ro_lr=0.003,
+    ),
+}
+
+PINNED_DENSE_ARCH_NAMES: frozenset[str] = frozenset({f"dense:{d}" for d in PINNED_DENSE_ARCHS})
+PINNED_MOE_ARCH_NAMES: frozenset[str] = frozenset(PINNED_MOE_ARCHS.keys())
+PINNED_ARCHS: frozenset[str] = PINNED_DENSE_ARCH_NAMES | PINNED_MOE_ARCH_NAMES
+VALID_MOE_ROUTER_BIAS_MODES: frozenset[str] = frozenset({"sigmas_dp", "prop", "sign", "none"})
 
 _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}\Z", re.ASCII)
 _CKPT_DIR_RE = re.compile(r"^checkpoint_(\d+)\Z", re.ASCII)
@@ -281,8 +376,12 @@ def _resolve_resume_checkpoint_dir(
         p_model = parent_cfg.get("model")
         if not isinstance(p_model, dict):
             raise ValueError(f"Resume checkpoint config.json missing 'model' object: {cfg_real}")
+        dense_zero_fields = {"num_experts", "num_activated_experts", "num_shared_experts", "expert_inter_dim"}
         for field_name, exp_val in expected_arch.items():
-            act_val = p_model.get(field_name)
+            if field_name in dense_zero_fields and exp_val == 0:
+                act_val = p_model.get(field_name, 0)
+            else:
+                act_val = p_model.get(field_name)
             if act_val != exp_val:
                 raise ValueError(
                     f"Resume checkpoint model.{field_name}={act_val!r} does not match fork "
@@ -341,6 +440,33 @@ def _dense_param_count(d: int, n_layers: int, h_e: int, h: int, kv: int, vocab_s
     attn = d * (h * DEFAULT_HEAD_DIM) + 2 * d * (kv * DEFAULT_HEAD_DIM) + (h * DEFAULT_HEAD_DIM) * d
     ffn = 3 * d * h_e
     return emb_readout + n_layers * (attn + ffn)
+
+
+def _moe_param_count(
+    d: int,
+    n_layers: int,
+    h: int,
+    kv: int,
+    num_experts: int,
+    topk: int,
+    expert_inter_dim: int,
+    num_shared_experts: int,
+    vocab_size: int,
+    *,
+    head_dim: int = DEFAULT_HEAD_DIM,
+) -> tuple[int, int, int]:
+    """Exact (N_tot, N_act, embed_readout) matching mha_moe.py:189-253 + llm_head.py:122-128."""
+    embed_readout = 2 * vocab_size * d
+    final_norm = d
+    mha = d + d * (h + 2 * kv) * head_dim + (h * head_dim) * d + (h * head_dim + kv * head_dim)
+    moe_norm = d
+    shared = 3 * d * expert_inter_dim * num_shared_experts
+    routed_tot = 3 * d * expert_inter_dim * num_experts
+    routed_act = 3 * d * expert_inter_dim * topk
+    router = d * num_experts
+    n_tot = embed_readout + final_norm + n_layers * (mha + moe_norm + shared + routed_tot + router)
+    n_act = embed_readout + final_norm + n_layers * (mha + moe_norm + shared + routed_act + router)
+    return n_tot, n_act, embed_readout
 
 
 def _parse_gpus_on_node() -> int:
@@ -403,29 +529,177 @@ def resolve_train_config(
     sealed_runs_root: Path | None = None,
     current_run_id: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Map validated knob_diff onto the pinned Dense-384/768/1280 config and build train.py CLI argv."""
+    """Map validated knob_diff onto the pinned Dense/MoE config and build train.py CLI argv."""
     if not isinstance(knob_diff, dict):
         raise ValueError("knob_diff must be a dict")
     unsupported = sorted(set(knob_diff.keys()) - SUPPORTED_KNOB_KEYS)
     if unsupported:
         raise ValueError(
-            f"Unsupported knob_diff key(s) for pinned dense entrypoint: {unsupported}; "
+            f"Unsupported knob_diff key(s) for pinned entrypoint: {unsupported}; "
             f"supported: {sorted(SUPPORTED_KNOB_KEYS)}"
         )
 
     world_size = max(1, nproc * nnodes)
-    raw_d_model = knob_diff.get("d_model", 768)
-    if type(raw_d_model) is not int:
-        raise ValueError(f"knob_diff['d_model'] must be int, got {raw_d_model!r}")
-    d, n_layers, h_e, h, kv = _dense_arch_for_d_model(raw_d_model)
 
-    if "n_layers" in knob_diff:
-        raw_n_layers = knob_diff["n_layers"]
-        if type(raw_n_layers) is not int or raw_n_layers < 2 or raw_n_layers > 64:
+    raw_arch = knob_diff.get("arch")
+    if raw_arch is not None:
+        if type(raw_arch) is not str or raw_arch not in PINNED_ARCHS:
             raise ValueError(
-                f"knob_diff['n_layers'] must be int in [2, 64], got {raw_n_layers!r}"
+                f"knob_diff['arch'] must be one of {sorted(PINNED_ARCHS)}, got {raw_arch!r}"
             )
-        n_layers = raw_n_layers
+    is_moe = isinstance(raw_arch, str) and raw_arch.startswith("moe:")
+
+    moe_spec: MoEArchSpec | None = None
+    moe_router_bias_mode: str | None = None
+    moe_router_bias_alpha: float | None = None
+    moe_router_bias_rate: float | None = None
+    e_over_k_val: float | None = None
+
+    if is_moe:
+        assert raw_arch is not None
+        moe_spec = PINNED_MOE_ARCHS[raw_arch]
+        d = moe_spec.d_model
+        n_layers = moe_spec.n_layers
+        h_e = DEFAULT_MOE_FFN_HIDDEN_DIM
+        h = moe_spec.num_heads
+        kv = moe_spec.num_kv_heads
+        e_over_k_val = moe_spec.e_over_k
+        arch_name = moe_spec.name
+
+        if "d_model" in knob_diff:
+            raw_d_model = knob_diff["d_model"]
+            if type(raw_d_model) is not int or raw_d_model != d:
+                raise ValueError(
+                    f"knob_diff['d_model']={raw_d_model!r} conflicts with arch={arch_name!r} (expected {d})"
+                )
+        if "n_layers" in knob_diff:
+            raw_n_layers = knob_diff["n_layers"]
+            if type(raw_n_layers) is not int or raw_n_layers != n_layers:
+                raise ValueError(
+                    f"knob_diff['n_layers']={raw_n_layers!r} conflicts with arch={arch_name!r} (expected {n_layers})"
+                )
+        if "e_over_k" in knob_diff:
+            raw_ek = knob_diff["e_over_k"]
+            if type(raw_ek) not in (int, float) or not math.isfinite(float(raw_ek)):
+                raise ValueError(f"knob_diff['e_over_k'] must be finite numeric, got {raw_ek!r}")
+            if abs(float(raw_ek) - e_over_k_val) > 1e-9:
+                raise ValueError(
+                    f"knob_diff['e_over_k']={raw_ek!r} conflicts with arch={arch_name!r} (expected {e_over_k_val})"
+                )
+
+        if "lr" not in knob_diff:
+            raise ValueError(
+                f"knob_diff['lr'] is required for MoE arch={arch_name!r} (refusing to inherit Dense-135M default lr)"
+            )
+        raw_lr = knob_diff["lr"]
+        if type(raw_lr) not in (int, float) or not math.isfinite(float(raw_lr)) or float(raw_lr) <= 0.0:
+            raise ValueError(f"knob_diff['lr'] must be positive finite numeric, got {raw_lr!r}")
+
+        raw_mode = knob_diff.get("moe_router_bias_mode", DEFAULT_MOE_ROUTER_BIAS_MODE)
+        if type(raw_mode) is not str or raw_mode not in VALID_MOE_ROUTER_BIAS_MODES:
+            raise ValueError(
+                f"knob_diff['moe_router_bias_mode'] must be one of {sorted(VALID_MOE_ROUTER_BIAS_MODES)}, got {raw_mode!r}"
+            )
+        moe_router_bias_mode = raw_mode
+
+        if "moe_router_bias_alpha" in knob_diff:
+            if moe_router_bias_mode != "sigmas_dp":
+                raise ValueError(
+                    f"knob_diff['moe_router_bias_alpha'] is only allowed when moe_router_bias_mode='sigmas_dp', "
+                    f"got {moe_router_bias_mode!r}"
+                )
+            raw_alpha = knob_diff["moe_router_bias_alpha"]
+            if (
+                type(raw_alpha) not in (int, float)
+                or not math.isfinite(float(raw_alpha))
+                or float(raw_alpha) < 0.01
+                or float(raw_alpha) > 2.0
+            ):
+                raise ValueError(
+                    f"knob_diff['moe_router_bias_alpha'] must be finite in [0.01, 2.0], got {raw_alpha!r}"
+                )
+            moe_router_bias_alpha = float(raw_alpha)
+        elif moe_router_bias_mode == "sigmas_dp":
+            moe_router_bias_alpha = DEFAULT_MOE_ROUTER_BIAS_ALPHA
+
+        if "moe_router_bias_rate" in knob_diff:
+            if moe_router_bias_mode not in ("prop", "sign"):
+                raise ValueError(
+                    f"knob_diff['moe_router_bias_rate'] is only allowed when moe_router_bias_mode in ('prop', 'sign'), "
+                    f"got {moe_router_bias_mode!r}"
+                )
+            raw_rate = knob_diff["moe_router_bias_rate"]
+            if (
+                type(raw_rate) not in (int, float)
+                or not math.isfinite(float(raw_rate))
+                or float(raw_rate) < 1e-6
+                or float(raw_rate) > 0.1
+            ):
+                raise ValueError(
+                    f"knob_diff['moe_router_bias_rate'] must be finite in [1e-6, 0.1], got {raw_rate!r}"
+                )
+            moe_router_bias_rate = float(raw_rate)
+        elif moe_router_bias_mode in ("prop", "sign"):
+            moe_router_bias_rate = DEFAULT_MOE_ROUTER_BIAS_RATE
+
+        if "desync_check_every" in knob_diff:
+            raw_dc = knob_diff["desync_check_every"]
+            if type(raw_dc) is not int or raw_dc < 1 or raw_dc > 500:
+                raise ValueError(
+                    f"knob_diff['desync_check_every'] must be int in [1, 500], got {raw_dc!r}"
+                )
+            desync_check_every = raw_dc
+        else:
+            desync_check_every = DEFAULT_MOE_DESYNC_CHECK_EVERY
+    else:
+        for forbidden_moe_key in ("moe_router_bias_mode", "moe_router_bias_alpha", "moe_router_bias_rate"):
+            if forbidden_moe_key in knob_diff:
+                raise ValueError(
+                    f"knob_diff[{forbidden_moe_key!r}] is forbidden for Dense architecture"
+                )
+        if "e_over_k" in knob_diff:
+            raw_ek = knob_diff["e_over_k"]
+            if type(raw_ek) not in (int, float) or not math.isfinite(float(raw_ek)):
+                raise ValueError(f"knob_diff['e_over_k'] must be finite numeric, got {raw_ek!r}")
+            if abs(float(raw_ek) - 1.0) > 1e-9:
+                raise ValueError(
+                    f"knob_diff['e_over_k']={raw_ek!r} must equal 1.0 for Dense architecture"
+                )
+
+        if raw_arch is not None:
+            arch_d = int(raw_arch.split(":", 1)[1])
+            if "d_model" in knob_diff:
+                raw_d_model = knob_diff["d_model"]
+                if type(raw_d_model) is not int or raw_d_model != arch_d:
+                    raise ValueError(
+                        f"knob_diff['d_model']={raw_d_model!r} conflicts with arch={raw_arch!r}"
+                    )
+            else:
+                raw_d_model = arch_d
+        else:
+            raw_d_model = knob_diff.get("d_model", 768)
+            if type(raw_d_model) is not int:
+                raise ValueError(f"knob_diff['d_model'] must be int, got {raw_d_model!r}")
+        d, n_layers, h_e, h, kv = _dense_arch_for_d_model(raw_d_model)
+        arch_name = f"dense:{d}"
+
+        if "n_layers" in knob_diff:
+            raw_n_layers = knob_diff["n_layers"]
+            if type(raw_n_layers) is not int or raw_n_layers < 2 or raw_n_layers > 64:
+                raise ValueError(
+                    f"knob_diff['n_layers'] must be int in [2, 64], got {raw_n_layers!r}"
+                )
+            n_layers = raw_n_layers
+
+        if "desync_check_every" in knob_diff:
+            raw_dc = knob_diff["desync_check_every"]
+            if type(raw_dc) is not int or raw_dc < 1 or raw_dc > 500:
+                raise ValueError(
+                    f"knob_diff['desync_check_every'] must be int in [1, 500], got {raw_dc!r}"
+                )
+            desync_check_every = raw_dc
+        else:
+            desync_check_every = 0
 
     vocab_size = int(knob_diff.get("vocab_size", DEFAULT_VOCAB_SIZE))
     if vocab_size != DEFAULT_VOCAB_SIZE:
@@ -435,7 +709,22 @@ def resolve_train_config(
 
     seq_len = DEFAULT_SEQ_LEN
     seed = int(knob_diff.get("seed", 1))
-    n_tot_raw = _dense_param_count(d, n_layers, h_e, h, kv, vocab_size)
+    if is_moe:
+        assert moe_spec is not None
+        n_tot_raw, n_act_raw, _ = _moe_param_count(
+            d,
+            n_layers,
+            h,
+            kv,
+            moe_spec.num_experts,
+            moe_spec.topk,
+            moe_spec.expert_inter_dim,
+            moe_spec.num_shared_experts,
+            vocab_size,
+        )
+    else:
+        n_tot_raw = _dense_param_count(d, n_layers, h_e, h, kv, vocab_size)
+        n_act_raw = n_tot_raw
 
     # Global batch size (unambiguous: matches FIELD_SCHEMA_V1['batch_size']; must divide evenly across world_size)
     global_batch = int(knob_diff.get("batch_size", DEFAULT_GLOBAL_BATCH))
@@ -518,7 +807,7 @@ def resolve_train_config(
             resume_from_step = raw_resume_step
         if sealed_runs_root is None:
             raise ValueError("resume_from_run_id requires sealed_runs_root")
-        expected_arch = {
+        expected_arch: dict[str, Any] = {
             "arch": "transformer",
             "model_dim": d,
             "num_layers": n_layers,
@@ -527,7 +816,16 @@ def resolve_train_config(
             "num_kv_heads": kv,
             "head_dim": DEFAULT_HEAD_DIM,
             "vocab_size": vocab_size,
+            "num_experts": moe_spec.num_experts if moe_spec is not None else 0,
+            "num_activated_experts": moe_spec.topk if moe_spec is not None else 0,
+            "num_shared_experts": moe_spec.num_shared_experts if moe_spec is not None else 0,
+            "expert_inter_dim": moe_spec.expert_inter_dim if moe_spec is not None else 0,
         }
+        if moe_spec is not None:
+            expected_arch["moe_router_bias"] = moe_router_bias_mode != "none"
+            expected_arch["moe_router_bias_mode"] = (
+                "sign" if moe_router_bias_mode == "none" else moe_router_bias_mode
+            )
         resume_ckpt_dir, resume_from_step, parent_info = _resolve_resume_checkpoint_dir(
             sealed_runs_root,
             resume_from_run_id,
@@ -653,16 +951,48 @@ def resolve_train_config(
             raise ValueError(f"knob_diff['freeze_readout'] must be bool, got {raw_freeze_ro!r}")
         freeze_readout = raw_freeze_ro
 
+    default_ro_lr = moe_spec.default_ro_lr if moe_spec is not None else DEFAULT_RO_LR
+    if "ro_lr" in knob_diff:
+        raw_ro_lr = knob_diff["ro_lr"]
+        if (
+            type(raw_ro_lr) not in (int, float)
+            or not math.isfinite(float(raw_ro_lr))
+            or float(raw_ro_lr) < 0.0
+            or float(raw_ro_lr) > 1.0
+        ):
+            raise ValueError(f"knob_diff['ro_lr'] must be finite in [0.0, 1.0], got {raw_ro_lr!r}")
+        ro_lr = float(raw_ro_lr)
+        if freeze_readout and ro_lr > 0.0:
+            raise ValueError(f"knob_diff['ro_lr']={ro_lr!r} > 0 conflicts with freeze_readout=True")
+    else:
+        ro_lr = default_ro_lr
+
+    if "ro_wd" in knob_diff:
+        raw_ro_wd = knob_diff["ro_wd"]
+        if (
+            type(raw_ro_wd) not in (int, float)
+            or not math.isfinite(float(raw_ro_wd))
+            or float(raw_ro_wd) < 0.0
+            or float(raw_ro_wd) > 10.0
+        ):
+            raise ValueError(f"knob_diff['ro_wd'] must be finite in [0.0, 10.0], got {raw_ro_wd!r}")
+        ro_wd = float(raw_ro_wd)
+    else:
+        ro_wd = DEFAULT_RO_WD
+
     embed_mult = float(knob_diff.get("m_emb", math.sqrt(n_layers / 6.0)))
     parent_step = int(parent_info["parent_step"]) if is_fork else 0
     parent_tokens = int(parent_info["parent_tokens"]) if is_fork else 0
     d_tokens_fork = global_batch * seq_len * steps
     d_tokens_total = parent_tokens + d_tokens_fork
     tpp_tot = d_tokens_total / float(n_tot_raw)
+    tpp_act = d_tokens_total / float(n_act_raw)
+    tpp_geom = d_tokens_total / math.sqrt(float(n_tot_raw) * float(n_act_raw))
     n_eq_val = 2.0 * lr_mat * wd_mat * steps
     tau_epoch_val = (2.0 / n_eq_val) if n_eq_val > 0.0 else None
 
     wd_mat_str = f"{wd_mat:.8g}" if wd_mat != 0.0 else "0.0"
+    fully_sharded_size = min(world_size, nproc) if is_moe else world_size
 
     train_args: list[str] = [
         "--async_checkpointing", "false",
@@ -673,6 +1003,10 @@ def resolve_train_config(
         "--dataloader.buffer_size", "16384",
         "--dataloader.packing_type", "bestfit",
         "--dcp_for_optimizer", "true",
+        "--desync_abort_on_violation", "true",
+        "--desync_check_every", str(desync_check_every),
+        "--desync_param_atol", "1e-6",
+        "--desync_param_rtol", "1e-5",
         "--deterministic", "true",
         "--disable_workers_print", "true",
         "--dtype", "bf16",
@@ -680,12 +1014,13 @@ def resolve_train_config(
         "--dump_freq", str(dump_freq),
         "--eval_freq", str(eval_freq),
         "--forward_prefetch", "false",
-        "--fully_sharded_size", str(world_size),
+        "--fp32_reduce_scatter", "true",
+        "--fully_sharded_size", str(fully_sharded_size),
         "--health_gradient_norms", "true",
         "--health_log_freq", str(health_log_freq),
         "--health_logits_stats", "true",
         "--health_metrics", "true",
-        "--health_moe_stats", "false",
+        "--health_moe_stats", "true" if is_moe else "false",
         "--health_query_key_stats", "true",
         "--health_weight_norms", "true",
         "--keep_eval_checkpoints", "false",
@@ -699,7 +1034,9 @@ def resolve_train_config(
         "--model.chunk_size", str(seq_len),
         "--model.ddp_backend", "fsdp2",
         "--model.embed_multiplier", f"{embed_mult:.6f}",
+        "--model.expert_inter_dim", str(moe_spec.expert_inter_dim if moe_spec is not None else 0),
         "--model.ffn_hidden_dim", str(h_e),
+        "--model.fused_block", "false",
         "--model.head_dim", str(DEFAULT_HEAD_DIM),
         "--model.hidden_dropout", "0.0",
         "--model.init_embed_std", f"{DEFAULT_INIT_EMBED_STD:.6g}",
@@ -712,11 +1049,12 @@ def resolve_train_config(
         "--model.layerwise_ckpt", "false",
         "--model.memory_efficient_norm", "false",
         "--model.model_dim", str(d),
-        "--model.num_activated_experts", "0",
-        "--model.num_experts", "0",
+        "--model.num_activated_experts", str(moe_spec.topk if moe_spec is not None else 0),
+        "--model.num_experts", str(moe_spec.num_experts if moe_spec is not None else 0),
         "--model.num_heads", str(h),
         "--model.num_kv_heads", str(kv),
         "--model.num_layers", str(n_layers),
+        "--model.num_shared_experts", str(moe_spec.num_shared_experts if moe_spec is not None else 0),
         "--model.qknorm", "true",
         "--model.rmsnorm_eps", "1e-6",
         "--model.rope_base", "500000",
@@ -736,9 +1074,11 @@ def resolve_train_config(
         "--optim.optimizer", xllm_optimizer,
         "--optim.scheduler", xllm_scheduler,
         "--optim.warmup", str(warmup),
+        "--reshard_after_forward", "true",
         "--seed", str(seed),
         "--seq_len", str(seq_len),
         "--steps", str(steps),
+        "--sync_check_freq", "10000",
         "--tokenizer.path", TOKENIZER_PATH,
         "--tokenizer.type", "huggingface",
         "--valid.batch_size", "8",
@@ -750,6 +1090,25 @@ def resolve_train_config(
         "--wandb_name", wandb_name,
         "--wandb_project", wandb_project,
     ]
+
+    if is_moe:
+        assert moe_spec is not None and moe_router_bias_mode is not None
+        train_args.extend([
+            "--model.num_dense_layers", str(moe_spec.num_dense_layers),
+            "--model.moe_expert_backend", "torch",
+            "--model.moe_permutation_backend", "triton",
+            "--model.moe_router_score_func", "sigmoid",
+            "--model.moe_router_bias", "false" if moe_router_bias_mode == "none" else "true",
+            "--moe_aux_loss_coeff", "0.0",
+        ])
+        if moe_router_bias_mode != "none":
+            train_args.extend(["--model.moe_router_bias_mode", moe_router_bias_mode])
+        if moe_router_bias_mode == "sigmas_dp":
+            assert moe_router_bias_alpha is not None
+            train_args.extend(["--model.moe_router_bias_alpha", f"{moe_router_bias_alpha:.8g}"])
+        elif moe_router_bias_mode in ("prop", "sign"):
+            assert moe_router_bias_rate is not None
+            train_args.extend(["--model.moe_router_bias_update_rate", f"{moe_router_bias_rate:.8g}"])
 
     if init_std is not None:
         train_args.extend(["--model.init_std", f"{init_std:.8g}"])
@@ -780,8 +1139,8 @@ def resolve_train_config(
             "--optim.adamw.hidden_vector.weight_decay", "0.0",
             "--optim.adamw.lr", "0.002",
             "--optim.adamw.readout.epsilon", "1e-08",
-            "--optim.adamw.readout.lr", f"{DEFAULT_RO_LR:.6f}",
-            "--optim.adamw.readout.weight_decay", f"{DEFAULT_RO_WD:.6g}",
+            "--optim.adamw.readout.lr", f"{ro_lr:.6g}",
+            "--optim.adamw.readout.weight_decay", f"{ro_wd:.6g}",
             "--optim.adamw.weight_decay", "0.01",
             "--optim.muon.adjust_lr", "rms_norm",
             "--optim.muon.lr", f"{lr_mat:.8g}",
@@ -798,6 +1157,20 @@ def resolve_train_config(
         ])
 
     meta: dict[str, Any] = {
+        "arch": arch_name,
+        "is_moe": is_moe,
+        "e_over_k": e_over_k_val,
+        "num_experts": moe_spec.num_experts if moe_spec is not None else 0,
+        "topk": moe_spec.topk if moe_spec is not None else 0,
+        "expert_inter_dim": moe_spec.expert_inter_dim if moe_spec is not None else 0,
+        "num_shared_experts": moe_spec.num_shared_experts if moe_spec is not None else 0,
+        "moe_router_bias_mode": moe_router_bias_mode,
+        "moe_router_bias_alpha": moe_router_bias_alpha,
+        "moe_router_bias_rate": moe_router_bias_rate,
+        "ro_lr": ro_lr,
+        "ro_wd": ro_wd,
+        "desync_check_every": desync_check_every,
+        "fully_sharded_size": fully_sharded_size,
         "d_model": d,
         "n_layers": n_layers,
         "ffn_hidden_dim": h_e,
@@ -816,6 +1189,8 @@ def resolve_train_config(
         "n_eq": n_eq_val,
         "tau_epoch": tau_epoch_val,
         "tpp": tpp_tot,
+        "tpp_act": tpp_act,
+        "tpp_geom": tpp_geom,
         "m_emb": embed_mult,
         "seed": seed,
         "optimizer": optimizer_knob,
@@ -833,6 +1208,7 @@ def resolve_train_config(
         "parent_tokens": parent_tokens,
         "lr_end_ratio": lr_end_ratio,
         "n_tot_params": n_tot_raw,
+        "n_act_params": n_act_raw,
     }
     return meta, train_args
 
@@ -873,6 +1249,8 @@ def _parse_health_row(row: dict[str, Any], n_layers: int) -> dict[str, Any]:
     layer_w_sq: dict[int, float] = {}
     dn_up_ratios: list[float] = []
     norm_scales: list[float] = []
+    moe_expert_dn: dict[tuple[int, int], float] = {}
+    moe_expert_up: dict[tuple[int, int], float] = {}
 
     for k, v in row.items():
         fv = _finite(v)
@@ -897,12 +1275,37 @@ def _parse_health_row(row: dict[str, Any], n_layers: int) -> dict[str, Any]:
                 w_mlp_sq += sq
             continue
 
+        m_moe_w = re.match(
+            r"^weight_norms/layer_(\d+)/moe/(?:router|experts/expert_(\d+)/(gate_proj|up_proj|down_proj)|shared_experts/expert_\d+/(?:gate_proj|up_proj|down_proj))/l2$",
+            k,
+        )
+        if m_moe_w:
+            li = int(m_moe_w.group(1))
+            sq = fv * fv
+            layer_w_sq[li] = layer_w_sq.get(li, 0.0) + sq
+            w_mlp_sq += sq
+            if m_moe_w.group(2) is not None:
+                e_idx = int(m_moe_w.group(2))
+                e_proj = m_moe_w.group(3)
+                if e_proj == "down_proj":
+                    moe_expert_dn[(li, e_idx)] = fv
+                elif e_proj == "up_proj":
+                    moe_expert_up[(li, e_idx)] = fv
+            continue
+
         m_g = re.match(r"^gradient_norms/layer_(\d+)/(attention|mlp)/([^/]+)/l2$", k)
         if m_g and m_g.group(3) != "norm":
             g_body_sq += fv * fv
             continue
 
-        if re.match(r"^weight_norms/layer_\d+/(attention|mlp)/norm/(?:gain_rms|rms)$", k):
+        if re.match(
+            r"^gradient_norms/layer_(\d+)/moe/(?:router|experts/expert_\d+/(?:gate_proj|up_proj|down_proj)|shared_experts/expert_\d+/(?:gate_proj|up_proj|down_proj))/l2$",
+            k,
+        ):
+            g_body_sq += fv * fv
+            continue
+
+        if re.match(r"^weight_norms/layer_\d+/(attention|mlp|moe)/norm/(?:gain_rms|rms)$", k):
             norm_scales.append(fv)
             continue
 
@@ -947,6 +1350,10 @@ def _parse_health_row(row: dict[str, Any], n_layers: int) -> dict[str, Any]:
         up = _finite(row.get(f"weight_norms/layer_{li:03d}/mlp/up_proj/l2"))
         if dn is not None and up is not None and up > 0.0:
             dn_up_ratios.append(dn / up)
+    for key in sorted(moe_expert_dn.keys() & moe_expert_up.keys()):
+        up = moe_expert_up[key]
+        if up > 0.0:
+            dn_up_ratios.append(moe_expert_dn[key] / up)
     if dn_up_ratios:
         out["dn_up_norm_ratio"] = sum(dn_up_ratios) / len(dn_up_ratios)
 
@@ -986,6 +1393,8 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
             }
             if meta.get("tau_epoch") is not None and math.isfinite(float(meta["tau_epoch"])):
                 rec["tau_epoch"] = float(meta["tau_epoch"])
+            if meta.get("e_over_k") is not None and math.isfinite(float(meta["e_over_k"])):
+                rec["e_over_k"] = float(meta["e_over_k"])
             by_step[step] = rec
         return rec
 
@@ -1171,6 +1580,90 @@ def collect_telemetry_records(dump_dir: Path, meta: dict[str, Any]) -> list[dict
         ):
             raise RuntimeError(
                 f"resume_from_run_id={meta['resume_from_run_id']!r} fork verification mismatch: {fork_verif}"
+            )
+
+    if meta.get("is_moe") or int(meta.get("desync_check_every") or 0) > 0:
+        desync_path = dump_dir / "metrics.desync.jsonl"
+        desync_rows = _read_jsonl(desync_path)
+        if not desync_rows:
+            raise RuntimeError(
+                f"Missing or empty desync monitor receipt {desync_path} "
+                f"(required for MoE / desync_check_every={meta.get('desync_check_every')})"
+            )
+
+        observed_attempts: set[int] = set()
+        passing_step_checks: set[tuple[int, int]] = set()  # (attempt_start_step, step)
+        passing_post_reload: set[tuple[int, int]] = set()  # (attempt_start_step, step)
+        passing_any_steps: set[int] = set()
+
+        for row in desync_rows:
+            step = int(row.get("global_step", row.get("step", -1)))
+            phase = row.get("phase")
+            attempt_start = row.get("attempt_start_step")
+            if type(attempt_start) is not int or attempt_start < 0:
+                raise RuntimeError(
+                    f"Malformed metrics.desync.jsonl row at step {step}: invalid attempt_start_step={attempt_start!r}"
+                )
+            if row.get("violated") is not False:
+                raise RuntimeError(
+                    f"DesyncMonitor recorded violation at step {step} (phase={phase!r}): {row.get('violation_detail')!r}"
+                )
+            if row.get("all_finite") is not True:
+                raise RuntimeError(
+                    f"DesyncMonitor recorded non-finite state at step {step} (phase={phase!r})"
+                )
+            rb_diff = _finite(row.get("max_rank_diff/router_bias"))
+            rb_bmm = _finite(row.get("max_rank_diff/router_bias_bit_mismatches"))
+            buf_diff = _finite(row.get("max_rank_diff/all_buffers"))
+            if rb_diff is None or rb_diff != 0.0:
+                raise RuntimeError(
+                    f"DesyncMonitor router_bias diff != 0.0 at step {step}: {rb_diff!r}"
+                )
+            if rb_bmm is None or rb_bmm != 0.0:
+                raise RuntimeError(
+                    f"DesyncMonitor router_bias_bit_mismatches != 0 at step {step}: {rb_bmm!r}"
+                )
+            if buf_diff is None or buf_diff != 0.0:
+                raise RuntimeError(
+                    f"DesyncMonitor all_buffers diff != 0.0 at step {step}: {buf_diff!r}"
+                )
+
+            observed_attempts.add(attempt_start)
+            if phase == "step":
+                passing_step_checks.add((attempt_start, step))
+                passing_any_steps.add(step)
+            elif phase == "post_reload":
+                passing_post_reload.add((attempt_start, step))
+                passing_any_steps.add(step)
+            else:
+                raise RuntimeError(
+                    f"Malformed metrics.desync.jsonl row at step {step}: unknown phase={phase!r}"
+                )
+
+            if step > 0:
+                rec = _ensure_step(step)
+                for dk, dv in row.items():
+                    if dk.startswith("max_rank_diff/"):
+                        fdv = _finite(dv)
+                        if fdv is not None:
+                            rec[dk] = fdv
+
+        if not observed_attempts:
+            raise RuntimeError(f"No valid DesyncMonitor attempts recorded in {desync_path}")
+        for att_start in sorted(observed_attempts):
+            if att_start > 0 and (att_start, att_start) not in passing_post_reload:
+                raise RuntimeError(
+                    f"DesyncMonitor missing passing post_reload receipt at resumed attempt_start_step={att_start} in {desync_path}"
+                )
+            # N5: exempt attempt_start_step == final_step (resuming a run already at cfg.steps)
+            if att_start < final_step and (att_start, att_start + 1) not in passing_step_checks:
+                raise RuntimeError(
+                    f"DesyncMonitor missing passing step receipt at step={att_start + 1} "
+                    f"for attempt_start_step={att_start} in {desync_path}"
+                )
+        if final_step not in passing_any_steps:
+            raise RuntimeError(
+                f"DesyncMonitor missing passing receipt at final_step={final_step} in {desync_path}"
             )
 
     return [by_step[s] for s in sorted(by_step)]

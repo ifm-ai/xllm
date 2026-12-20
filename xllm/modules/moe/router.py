@@ -52,7 +52,9 @@ class TopKRouting(torch.autograd.Function):
         router_bias: Optional[torch.Tensor],
         bias_update_rate: Optional[float],
         scaling_factor: Optional[float],
-        load_balancing_type: Optional[str] = None
+        load_balancing_type: Optional[str] = None,
+        bias_mode: str = "sign",
+        bias_alpha: float = 0.25,
     ):  # type: ignore
 
         world_size = get_model_parallel_world_size()
@@ -105,6 +107,8 @@ class TopKRouting(torch.autograd.Function):
         ctx.topk = topk
         ctx.score_func = score_func
         ctx.bias_update_rate = bias_update_rate
+        ctx.bias_mode = bias_mode
+        ctx.bias_alpha = bias_alpha
         ctx.scaling_factor = scaling_factor
         ctx.load_balancing_type = load_balancing_type
 
@@ -123,6 +127,8 @@ class TopKRouting(torch.autograd.Function):
         topk = ctx.topk
         score_func = ctx.score_func
         bias_update_rate = ctx.bias_update_rate
+        bias_mode = ctx.bias_mode
+        bias_alpha = ctx.bias_alpha
         scaling_factor = ctx.scaling_factor
         load_balancing_type = ctx.load_balancing_type
 
@@ -168,14 +174,32 @@ class TopKRouting(torch.autograd.Function):
             else:
                 raise ValueError(f"Unknown score function: {score_func}.")
 
-        # reduce tokens/expert for router bias updating
+        # reduce tokens/expert (and global float64 score moments for sigmas_dp) for router bias updating
         if router_bias is not None:
             group = get_hybrid_shard_data_parallel_group()
             tokens_per_expert, handle_bias = all_reduce(
                 tokens_per_expert, get_hybrid_shard_data_parallel_world_size(), group, async_op=True
             )
+            if bias_mode == "sigmas_dp":
+                s64 = original_scores.detach().to(torch.float64)
+                sigma_moments = torch.stack([
+                    s64.sum(),
+                    (s64 * s64).sum(),
+                    torch.tensor(float(s64.numel()), device=s64.device, dtype=torch.float64),
+                ])
+                if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                    sigma_handle = torch.distributed.all_reduce(
+                        sigma_moments, op=torch.distributed.ReduceOp.SUM, async_op=True
+                    )
+                else:
+                    sigma_handle = None
+            else:
+                sigma_moments = None
+                sigma_handle = None
         else:
             handle_bias = None
+            sigma_moments = None
+            sigma_handle = None
 
         if handle_scores is not None:
             handle_scores.wait()
@@ -206,11 +230,28 @@ class TopKRouting(torch.autograd.Function):
         if router_bias is not None:
             if handle_bias is not None:
                 handle_bias.wait()
-            average_tokens = tokens_per_expert.sum() / n_experts
-            bias_update = torch.sign(average_tokens - tokens_per_expert)
-            router_bias.add_(bias_update, alpha=bias_update_rate)
+            if sigma_handle is not None:
+                sigma_handle.wait()
+            loads = tokens_per_expert.float()
+            mean_load = (loads.sum() / n_experts).clamp_min(1.0)
+            if bias_mode == "sigmas_dp":
+                g_cnt = sigma_moments[2].clamp_min(1.0)
+                g_mean = sigma_moments[0] / g_cnt
+                g_var = (sigma_moments[1] / g_cnt - g_mean * g_mean).clamp_min(0.0)
+                sigma_s = torch.sqrt(g_var).to(torch.float32).clamp_min(1e-6)
+                gamma_t = bias_alpha * sigma_s / math.sqrt(2.0 * math.log(max(n_experts / max(topk, 1), 1.0001)))
+                bias_update = (mean_load - loads) / mean_load
+                router_bias.add_((bias_update * gamma_t).to(router_bias.dtype))
+            elif bias_mode == "prop":
+                bias_update = (mean_load - loads) / mean_load
+                router_bias.add_(bias_update.to(router_bias.dtype), alpha=bias_update_rate)
+            elif bias_mode == "sign":
+                bias_update = torch.sign(mean_load - loads)
+                router_bias.add_(bias_update.to(router_bias.dtype), alpha=bias_update_rate)
+            else:
+                raise ValueError(f"Unknown bias_mode: {bias_mode!r}")
 
-        return x_grad, w_grad, None, None, None, None, None, None, None
+        return x_grad, w_grad, None, None, None, None, None, None, None, None, None
 
 
 topk_routing = TopKRouting.apply
@@ -235,6 +276,8 @@ class TopKRouter(torch.nn.Module):
         topk: int,
         bias: bool = True,
         bias_update_rate: Optional[float] = None,
+        bias_mode: str = "sign",
+        bias_alpha: float = 0.25,
         score_func: str = 'sigmoid',
         scaling_factor: Optional[float] = None,
         init_method: Callable[[torch.Tensor], torch.Tensor] = init.xavier_normal_,
@@ -254,12 +297,18 @@ class TopKRouter(torch.nn.Module):
 
         self.input_size_per_partition = divide_and_check_no_remainder(in_features, world_size)
         self.weight = Parameter(torch.empty(self.num_experts, self.input_size_per_partition))
+        assert bias_mode in ("sign", "prop", "sigmas_dp"), f"Unknown bias_mode: {bias_mode!r}"
         if bias:
-            assert bias_update_rate is not None and bias_update_rate > 0.0, f"Invalid bias update rate: {bias_update_rate}"
+            if bias_mode == "sigmas_dp":
+                assert math.isfinite(bias_alpha) and 0.0 < bias_alpha <= 2.0, f"Invalid bias_alpha: {bias_alpha}"
+            else:
+                assert bias_update_rate is not None and bias_update_rate > 0.0, f"Invalid bias update rate: {bias_update_rate}"
             self.register_buffer('bias', torch.zeros(self.num_experts))
         else:
             self.register_buffer("bias", None)
         self.bias_update_rate = bias_update_rate
+        self.bias_mode = bias_mode
+        self.bias_alpha = bias_alpha
 
         # Initialize weight.
         master_weight = torch.empty(num_experts, in_features, dtype=self.weight.dtype, requires_grad=False)
@@ -277,12 +326,13 @@ class TopKRouter(torch.nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         scores, indices, tokens_per_expert, aux_loss = topk_routing(
             x, self.weight, self.num_experts, self.topk, self.score_func,
-            self.bias, self.bias_update_rate, self.scaling_factor, load_balancing_type
+            self.bias, self.bias_update_rate, self.scaling_factor, load_balancing_type,
+            self.bias_mode, self.bias_alpha,
         )
         return scores, indices, tokens_per_expert, aux_loss
 
     def extra_repr(self) -> str:
-        return 'in_features={} ({}), n_experts={}, topk={}, score_func={}, bias={}, scaling_factor={}'.format(
+        return 'in_features={} ({}), n_experts={}, topk={}, score_func={}, bias={} (mode={}), scaling_factor={}'.format(
             self.in_features, self.input_size_per_partition, self.num_experts, self.topk,
-            self.score_func, self.bias is not None, self.scaling_factor,
+            self.score_func, self.bias is not None, self.bias_mode, self.scaling_factor,
         )

@@ -492,6 +492,14 @@ class HealthMetricCollector:
                         mnorm.weight,
                         "GroupRMSNorm" in type(mnorm).__name__,
                     ))
+                moe = getattr(layer, "moe", None)
+                moe_norm = getattr(moe, "norm", None) if moe is not None else None
+                if moe_norm is not None and getattr(moe_norm, "weight", None) is not None:
+                    extra_items.append((
+                        f"layer_{layer_idx:03d}/moe/norm",
+                        moe_norm.weight,
+                        "GroupRMSNorm" in type(moe_norm).__name__,
+                    ))
 
             for base_name, param, is_group_rmsnorm in extra_items:
                 if self.enable_weight_norms:
