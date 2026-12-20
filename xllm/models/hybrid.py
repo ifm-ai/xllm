@@ -173,10 +173,12 @@ class HybridModel(XLLModel):
         # embeddings
         emb = self.embed(tokens)
         streams = self.embed_stream_write(emb)
+        del emb
         # rope frequencies
         freq_cis = None if self.rope is None else self.rope.get_freqs_cis(start, end, streams.device)
 
         aux_loss_sum = None
+        residual_kwargs = self.build_residual_kwargs(streams)
         for i, layer in enumerate(self.layers):
             layer_cache = cache_layers[i] if cache is not None else None
             inputs = \
@@ -195,7 +197,7 @@ class HybridModel(XLLModel):
                     layer, *inputs, use_reentrant=False, preserve_rng_state=True
                 )
             else:
-                streams, aux_loss, layer_cache = layer(*inputs)
+                streams, aux_loss, layer_cache = layer(*inputs, **residual_kwargs)
 
             health.record_activation(i, streams)
 
@@ -206,6 +208,7 @@ class HybridModel(XLLModel):
                 cache_layers[i] = layer_cache
 
         x, _ = self.out_stream_read(streams)
+        del streams, inputs  # not needed in the loss
         logits_or_loss, cache_output = self.output(x, targets, token_mask, bos_mask, cache_output)
         if targets is not None and self.context_parallel_size > 1:
             logits_or_loss = gather_from_context_parallel_region(logits_or_loss)

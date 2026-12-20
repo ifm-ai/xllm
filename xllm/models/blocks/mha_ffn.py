@@ -106,6 +106,7 @@ class TransformerBlock(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
+        residual_state=None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             fn = TransformerBlockFunction
@@ -162,7 +163,7 @@ class TransformerBlock(nn.Module):
                 self.nffn.res_read.weight,
                 self.nffn.res_read.bias,
                 self.nffn.res_read.scale,
-                None,  # residual_state
+                residual_state,
             )
 
         streams, cache = self.attention(

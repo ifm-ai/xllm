@@ -9,12 +9,25 @@ residual_func = "ihc"
 residual_stream_width = 4
 residual_heads = 1
 hc_backend = "triton"
-fused_block = False
+fused_block = True
+recompute_stream = 1
 ```
 
-The nine ordinary block types support both `hc_backend="torch"` and
-`hc_backend="triton"`. The Triton operators require CUDA. Layerwise
-checkpointing is optional.
+`residual_func` selects the algorithm. `hc_backend` selects its operators.
+`fused_block` controls training execution. `recompute_stream` controls what a
+fused block saves: the streams every k layers, or with -1 none of them.
+
+| Execution | Operators | Saved residual activations |
+| --- | --- | --- |
+| Ordinary blocks | `torch` or `triton` | Module autograd retains inputs. Optional layerwise checkpointing. |
+| Fused, `recompute_stream = k` | `triton` | Per-update outputs and gates, plus the streams every k layers. |
+| Fused, `recompute_stream = -1` | `triton` | Per-update outputs and gates, plus one final pair of streams. |
+
+The ordinary path covers all nine existing block types. Fused training covers
+MHA + FFN, MHA + MoE, MoVA + MoE, and GCA + FFN. Hybrid models can interleave
+dense Gekko and full attention layers. Fused iHC requires softmax attention,
+no QKV convolution in full attention, no Gekko AWM gate, and no layerwise
+checkpointing. The usual backend restrictions of each block still apply.
 
 `residual_heads` sets the number of independent iHC heads. It must be a
 positive divisor of `model_dim` and is independent of attention heads.
@@ -92,8 +105,78 @@ except for `go` with `inplace=True`, which must be contiguous and writable.
 streams are a view, so the direct gradient reaches the read backward in the same
 kernel as the gate contribution. PyTorch keeps the original streams.
 
+## Residuals of the fused blocks
+
+iHC has no fused block of its own. The four fused blocks of the base model call
+two residuals where they used to add: `attn_res` around the attention, `ffn_res`
+around the FFN or MoE. `build_fused_residual(cfg, layer_id)` builds them with the
+block. They hold no tensors. The block passes each context from call to call and saves
+what the writes return. The parameters stay in `res_read` of the ordinary modules,
+which evaluation uses. The block passes them by name, `None` for Base.
+
+```python
+x, ctx = attn_res.read_fwd(streams, weight, bias, scale, state)
+streams, saved = attn_res.write_fwd(attention(x), ctx)
+
+x, ctx = attn_res.recover(saved, state)
+dy, ctx = attn_res.write_bwd(d_streams, ctx)
+d_streams, dweight, dbias, dscale = attn_res.read_bwd(attention_bwd(dy), ctx)
+```
+
+| Operation | Base and current fused Ortho | Fused iHC |
+| --- | --- | --- |
+| `read_fwd` | Return the streams | Compute the gates and `h` |
+| `write_fwd` | Add `y`, save the streams | Add the gated `y`, save it with its gates |
+| `recover` | Return the saved streams | Recover the streams, compute `h` from them and the saved `a` |
+| `write_bwd` | Return the gradient | Compute dy and db |
+| `read_bwd` | Add the skip gradient | Combine both gradient paths, compute the gate gradients |
+
+The backward of a block first recovers the inputs of the FFN and of the attention.
+This needs no gradient. From there on every residual has the same order of
+computation and communication, the one of the base model.
+
+Each training forward creates its own state. The attention write
+allocates the block's output buffer. The FFN write updates it in place. Earlier
+block outputs remain unchanged. Nothing may change the streams between two
+blocks: the backward would recover other streams, and no check reports it. Each
+graph supports one backward, from the last block to the first.
+Independent outstanding forwards can be differentiated in either order.
+
+## Replay
+
+With `recompute_stream = k` the last block of every k saves the streams that
+the first one read. Its backward repeats the 2k - 1 writes up to the last read
+from the saved updates and gates, so every block gets the streams of the forward
+bit for bit. For L blocks the streams take `4BSD * (ceil(L/k) + 2k - 1)` elements
+at the peak of the backward. A larger k saves memory until the second term
+dominates, near k = sqrt(L/2).
+
+## Inversion and storage
+
+With `recompute_stream = -1` the two writes of a block read the rounded stream
+value and use FP32 arithmetic for the update and its rounding error.
+
+```text
+u = fp32(x) + lo + b * fp32(y)
+x = round_to_stream_dtype(u)
+lo = u - fp32(x)
+```
+
+The reverse update uses the saved b and y with a minus sign. FP32 operations
+still round, so inversion is approximate. The final stream pair is saved once
+through autograd. The first backward clones the rounded output before writing
+to it.
+
+For L blocks, B batches, S tokens, H residual heads and hidden width D,
+the retained residual storage is `(2L + 4)BSD` stream-dtype elements and `4BSD + 34LBSH` FP32
+elements. Each of the two updates per block retains y and 17 FP32 values
+per token and head (8 logits, inverse RMS, 4 read gates and 4 write gates). The final
+stream and rounding buffer have shape `[B, S, 4, D]`. This excludes weights,
+the attention and feed-forward internals, and transient workspaces.
+
 ## Local verification
 
 ```bash
-PYTHONPATH=. python -m pytest -q tests/test_ihc_ops.py tests/test_ihc.py tests/test_fused_residual.py
+PYTHONPATH=. python -m pytest -q tests/test_ihc_ops.py tests/test_ihc.py tests/test_fused_residual.py tests/test_ihc_fused.py
+PYTHONPATH=. torchrun --standalone --nproc_per_node=4 -m pytest -q tests/test_ihc_parallel.py
 ```
