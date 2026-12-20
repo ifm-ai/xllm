@@ -105,6 +105,7 @@ DEFAULT_INIT_EMBED_STD = 0.051
 DEFAULT_INIT_LOGITS_STD = 0.051
 DEFAULT_LR_MAT = 0.005526
 DEFAULT_WD_MAT = 0.045241
+DEFAULT_MUON_MOMENTUM = 0.90
 DEFAULT_RO_LR = 0.004000
 DEFAULT_RO_WD = 0.0
 DEFAULT_MOE_ROUTER_BIAS_MODE = "sigmas_dp"
@@ -132,6 +133,7 @@ SUPPORTED_KNOB_KEYS: frozenset[str] = frozenset(
         "train_steps",
         "cooldown_frac",
         "optimizer",
+        "muon_momentum",
         "schedule",
         "init_std",
         "freeze_preln_gains",
@@ -980,6 +982,28 @@ def resolve_train_config(
     else:
         ro_wd = DEFAULT_RO_WD
 
+    muon_momentum: float | None = None
+    if "muon_momentum" in knob_diff:
+        if xllm_optimizer == "adamw":
+            raise ValueError(
+                "knob_diff['muon_momentum'] is not supported when optimizer='adamw'"
+            )
+        raw_muon_momentum = knob_diff["muon_momentum"]
+        if (
+            type(raw_muon_momentum) not in (int, float)
+            or not math.isfinite(float(raw_muon_momentum))
+            or float(raw_muon_momentum) < 0.0
+            or float(raw_muon_momentum) > 0.999
+        ):
+            raise ValueError(
+                f"knob_diff['muon_momentum'] must be finite in [0.0, 0.999], got {raw_muon_momentum!r}"
+            )
+        muon_momentum = float(raw_muon_momentum)
+        if muon_momentum == 0.0:
+            muon_momentum = 0.0
+    elif xllm_optimizer == "muon":
+        muon_momentum = DEFAULT_MUON_MOMENTUM
+
     embed_mult = float(knob_diff.get("m_emb", math.sqrt(n_layers / 6.0)))
     parent_step = int(parent_info["parent_step"]) if is_fork else 0
     parent_tokens = int(parent_info["parent_tokens"]) if is_fork else 0
@@ -1144,7 +1168,7 @@ def resolve_train_config(
             "--optim.adamw.weight_decay", "0.01",
             "--optim.muon.adjust_lr", "rms_norm",
             "--optim.muon.lr", f"{lr_mat:.8g}",
-            "--optim.muon.momentum", "0.90",
+            "--optim.muon.momentum", ("0.90" if "muon_momentum" not in knob_diff else f"{muon_momentum:.6g}"),
             "--optim.muon.nesterov", "false",
             "--optim.muon.per_head", "false",
             "--optim.muon.scale_shape", "block",
@@ -1194,6 +1218,7 @@ def resolve_train_config(
         "m_emb": embed_mult,
         "seed": seed,
         "optimizer": optimizer_knob,
+        "muon_momentum": muon_momentum,
         "schedule": schedule_knob,
         "wsd_decay_style": wsd_decay_style if is_wsd_schedule else None,
         "init_std": init_std,

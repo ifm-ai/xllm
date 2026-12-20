@@ -1385,6 +1385,105 @@ def test_wsd_one_minus_sqrt_schedule_curve_and_p3_integral_parity() -> None:
     assert raised_cfg
 
 
+def test_muon_momentum_knob_validation_formatting_and_cli_parse() -> None:
+    """Validate muon_momentum default '0.90', explicit values, bounds/type rejection, and adamw fail-closed."""
+    from xllm.configuration import cfg_from_cli
+    from xllm.config import DataLoaderConfig, SlurmConf, TokenizerConf, TrainerConf, ValidConf
+
+    # 1. Default omitted -> exact "0.90" CLI string and meta["muon_momentum"] == 0.90.
+    meta_def, args_def = ep.resolve_train_config(
+        {"train_steps": 10},
+        nproc=8,
+        nnodes=1,
+        dump_dir=Path("/tmp/d_mm_def"),
+        wandb_entity="mbzuai-llm",
+        wandb_project="test",
+        wandb_name="test",
+    )
+    assert meta_def["muon_momentum"] == 0.90
+    assert args_def[args_def.index("--optim.muon.momentum") + 1] == "0.90"
+
+    # 2. Explicit valid values: 0.5, 0.0, -0.0 (normalized to 0.0), 0.999, int 0 -> CLI & TrainerConf parse.
+    for raw_val, expected_float, expected_str in (
+        (0.5, 0.5, "0.5"),
+        (0.0, 0.0, "0"),
+        (-0.0, 0.0, "0"),
+        (0, 0.0, "0"),
+        (0.999, 0.999, "0.999"),
+        (0.95, 0.95, "0.95"),
+    ):
+        meta_v, args_v = ep.resolve_train_config(
+            {"train_steps": 10, "muon_momentum": raw_val},
+            nproc=8,
+            nnodes=1,
+            dump_dir=Path("/tmp/d_mm_val"),
+            wandb_entity="mbzuai-llm",
+            wandb_project="test",
+            wandb_name="test",
+        )
+        assert meta_v["muon_momentum"] == expected_float
+        assert args_v[args_v.index("--optim.muon.momentum") + 1] == expected_str
+
+        cli_argv = list(args_v)
+        ppl_idx = cli_argv.index("--valid.ppl_file_list")
+        cli_argv[ppl_idx + 1] = ""
+        cfg = TrainerConf(
+            tokenizer=TokenizerConf(),
+            slurm=SlurmConf(),
+            model=ModelConf(),
+            optim=OptimConf(),
+            valid=ValidConf(),
+            dataloader=DataLoaderConfig(),
+        )
+        with mock.patch("sys.argv", ["train.py", *cli_argv]):
+            parsed = cfg_from_cli(cfg)
+        assert math.isclose(parsed.optim.muon.momentum, expected_float, rel_tol=0.0, abs_tol=1e-12)
+
+    # 3. AdamW without muon_momentum succeeds (meta["muon_momentum"] is None, no --optim.muon.momentum flag).
+    meta_adam, args_adam = ep.resolve_train_config(
+        {"train_steps": 10, "optimizer": "adamw", "lr": 1e-3},
+        nproc=8,
+        nnodes=1,
+        dump_dir=Path("/tmp/d_mm_adam"),
+        wandb_entity="mbzuai-llm",
+        wandb_project="test",
+        wandb_name="test",
+    )
+    assert meta_adam["muon_momentum"] is None
+    assert "--optim.muon.momentum" not in args_adam
+
+    # 4. Out-of-range, non-finite, bool/non-numeric, and AdamW fail-closed rejection.
+    for bad in (
+        {"muon_momentum": -0.01},
+        {"muon_momentum": 1.0},
+        {"muon_momentum": 1.5},
+        {"muon_momentum": float("nan")},
+        {"muon_momentum": float("inf")},
+        {"muon_momentum": float("-inf")},
+        {"muon_momentum": True},
+        {"muon_momentum": False},
+        {"muon_momentum": "0.5"},
+        {"muon_momentum": None},
+        {"optimizer": "adamw", "lr": 1e-3, "muon_momentum": 0.5},
+        {"optimizer": "adamw", "lr": 1e-3, "muon_momentum": 0.9},
+        {"optimizer": "adamw", "lr": 1e-3, "muon_momentum": 0.0},
+    ):
+        raised = False
+        try:
+            ep.resolve_train_config(
+                bad,
+                nproc=8,
+                nnodes=1,
+                dump_dir=Path("/tmp/d_mm_bad"),
+                wandb_entity="mbzuai-llm",
+                wandb_project="test",
+                wandb_name="test",
+            )
+        except ValueError:
+            raised = True
+        assert raised, f"Should have rejected {bad!r}"
+
+
 if __name__ == "__main__":
     for fn in (
         test_init_std_scales_body_weights_and_preserves_embed_logits,
@@ -1398,6 +1497,7 @@ if __name__ == "__main__":
         test_collect_telemetry_freeze_readout_and_fork_invariants,
         test_fused_output_layer_backward_respects_needs_input_grad,
         test_wsd_one_minus_sqrt_schedule_curve_and_p3_integral_parity,
+        test_muon_momentum_knob_validation_formatting_and_cli_parse,
     ):
         fn()
         print(f"PASS: {fn.__name__}")
