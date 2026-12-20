@@ -26,7 +26,7 @@ Base new work on `main` and rebase onto the latest `main` (or the parent PR bran
 
 1. What problem this solves and what you intentionally left out.
 2. How the change works and any non-obvious trade-offs.
-3. Verification evidence: output of `python -m pytest -q tests/` (including fused-vs-unfused forward and gradient parity within the test suite's RTOL), plus GPU run logs for training, kernel, or distributed changes. For training and infrastructure changes, verify that a fixed script matches before and after the PR on loss, grad norm, throughput, and memory with new flags off, and show seed-locked loss parity against the unfused reference when applicable. For kernel PRs, include BF16 and MXFP8 tolerance checks, before-and-after speed numbers against the reference, and deterministic execution (or an opt-in determinism flag with a table showing its speed cost). Say explicitly if a PR is CPU-only.
+3. Verification evidence: paste the `SUMMARY` block from `tests/runner/run_tests.sbatch` (which covers the `pytest` suite—including fused-vs-unfused forward and gradient parity within the suite's RTOL—and the multi-GPU `torchrun` steps), plus GPU run logs for training, kernel, or distributed changes. Add new `torchrun` tests to the runner's `STEP` list so they get run, and if your PR touches code covered by standalone scripts in `tests/runner/pytest_ignore.txt`, state which ones you ran by hand. For training and infrastructure changes, verify that a fixed script matches before and after the PR on loss, grad norm, throughput, and memory with new flags off, and show seed-locked loss parity against the unfused reference when applicable. For kernel PRs, include BF16 tolerance checks (MXFP8 will be added once supported), before-and-after speed numbers against the reference, and deterministic execution (or an opt-in determinism flag with a table showing its speed cost). Say explicitly if a PR is CPU-only.
 4. Which bug or regression each new or updated test catches.
 
 ## How we write xllm
@@ -61,17 +61,17 @@ Expect reviewers to block a merge on these issues:
 
 - Configs or unsupported combinations that fail at runtime instead of startup.
 - Unintended changes to defaults, checkpoint formats, module contracts, or closed-form parameter and FLOP accounting.
-- Fused-vs-unfused forward or gradient parity regressions beyond the suite's tolerance that aren't recorded in the test suite's mismatch registry with area-owner sign-off (format: `KNOWN_MISMATCH: <layer/kernel> - <max_diff/rtol>, <reason>, <owner>`).
+- Fused-vs-unfused forward or gradient parity regressions beyond the suite's tolerance that aren't recorded in `KNOWN_MISMATCH` in `tests/test_fused_block_grads.py` (a `{case_name: reason}` dict used as a strict `xfail` reason; include the max diff and signing owner in the reason string, e.g. `"dense ortho residual": "fused blocks ignore residual_func='ortho' (max_diff 3e-2, owner: @x)"`).
 - Collective mismatches, unhandled signals, or async I/O and logging paths that can hang ranks or kill a healthy training run on an auxiliary error.
 
 Other issues may still block a merge at a reviewer's discretion. For style preferences, naming suggestions, or minor cleanups that don't need to hold up a merge, prefix the comment with `Nit:` so the author knows they can merge without another review round if they prefer. Exact reverts (avoid re-litigating the original change when reviewer time is scarce), deletions of stale tests, and trivial 2-line dependency or formatting fixes usually only need a quick sanity check. When a PR has clean slicing, clear invariants, or solid tests, leave a short note saying so.
 
 ## Ownership and getting unstuck
 
-Route reviews through `CODEOWNERS` as the single source of truth. Core models, kernels, distributed code, and large refactors need an area owner. Metrics, data, and doc changes go to their respective owners, with both owners checking shared config changes. If a path has no owner or `CODEOWNERS` looks stale, ask in the team channel rather than guessing.
+Reviewers are assigned by a maintainer on each PR. Core models, kernels, distributed code, and large refactors need an area owner. Metrics, data, and doc changes go to their respective owners, with both owners checking shared config changes. If you're unsure who owns an area, ask in the team channel rather than guessing.
 
-If a change genuinely cannot be sliced below ~300 lines (for example, a mechanical rename or a cohesive kernel drop), get agreement from an area owner in the issue or PR thread before asking for full review. Intentional fused-vs-unfused differences belong in the test suite's mismatch registry with area-owner sign-off.
+If a change genuinely cannot be sliced below ~300 lines (for example, a mechanical rename or a cohesive kernel drop), get agreement from an area owner in the issue or PR thread before asking for full review. Intentional fused-vs-unfused differences belong in `KNOWN_MISMATCH` in `tests/test_fused_block_grads.py` with area-owner sign-off.
 
 If a PR stalls on a disagreement or sits unreviewed for more than two business days, bring it up in the team channel so we can settle it directly instead of letting comments pile up.
 
-Last verified: 2026-12-08
+Last verified: 2026-12-20
