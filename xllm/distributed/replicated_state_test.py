@@ -423,10 +423,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     initialize_logger()
-    slurm_vals = init_torch_distributed(timeout=600)
-    global_rank = int(slurm_vals[0])
-    world_size = int(slurm_vals[2])
-    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(slurm_vals[5])))
+    _is_slurm, global_rank, world_size = init_torch_distributed(timeout=600)
+    local_world_size = int(
+        os.environ.get("LOCAL_WORLD_SIZE")
+        or os.environ.get("SLURM_GPUS_ON_NODE")
+        or str(torch.cuda.device_count())
+    )
     nnodes = max(1, world_size // max(1, local_world_size))
     is_master = global_rank == 0
 
