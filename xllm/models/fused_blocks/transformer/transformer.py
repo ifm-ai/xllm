@@ -10,6 +10,7 @@ from xllm.modules.fused_ops import (
     memory_efficient_dropout_fwd,
     memory_efficient_dropout_bwd,
 )
+from xllm.models.fused_blocks.residual import FusedResidual
 from xllm.models.fused_blocks.utils import (
     layer_or_rmsnorm_fwd,
     layer_or_rmsnorm_bwd,
@@ -37,7 +38,7 @@ class TransformerBlockFunction(torch.autograd.Function):
     def forward(
         ctx: Any,
         layer_id: int,
-        x: torch.Tensor,  # (bsz, slen, d/MP)
+        streams: torch.Tensor,
         freqs_cis: Optional[torch.Tensor],  # (slen, d)
         bos_mask: Optional[torch.Tensor],
         segments: Optional[Any],
@@ -73,8 +74,6 @@ class TransformerBlockFunction(torch.autograd.Function):
         rmsnorm_eps: float,
         apply_rmsnorm: bool,
         gather_before_norm: bool,
-        residual_func: str,
-        residual_heads: Optional[int],
         attn_stability_control: int,
         deterministic: bool,
         recompute_q: bool,
@@ -82,10 +81,19 @@ class TransformerBlockFunction(torch.autograd.Function):
         recompute_attention: bool,
         recompute_fc1_out: bool,
         recompute_fc3_out: bool,
+        attn_res: FusedResidual,
+        attn_res_w: Optional[torch.Tensor],
+        attn_res_bias: Optional[torch.Tensor],
+        attn_res_scale: Optional[torch.Tensor],
+        ffn_res: FusedResidual,
+        ffn_res_w: Optional[torch.Tensor],
+        ffn_res_bias: Optional[torch.Tensor],
+        ffn_res_scale: Optional[torch.Tensor],
+        residual_state: Any,
     ) -> Tuple[torch.Tensor, None, None]:
 
+        x, attn_res_ctx = attn_res.read_fwd(streams, attn_res_w, attn_res_bias, attn_res_scale, residual_state)
         bsz, seq_len, _ = x.size()
-        residual = x
 
         x_ = x
         handle_ffn_norm_w = None
@@ -132,8 +140,8 @@ class TransformerBlockFunction(torch.autograd.Function):
             seg1, seg2, max_seqlen_q, max_seqlen_k, total_seqlen_k = None, None, None, None, None
 
         # residual
-        xo = torch.add(xh, residual, out=xh)
-        residual = xo
+        streams, attn_res_saved = attn_res.write_fwd(xh, attn_res_ctx)
+        xo, ffn_res_ctx = ffn_res.read_fwd(streams, ffn_res_w, ffn_res_bias, ffn_res_scale, residual_state)
 
         xo_ = xo
         if gather_before_norm:
@@ -158,10 +166,9 @@ class TransformerBlockFunction(torch.autograd.Function):
         out, _ = reduce_scatter(out, parallel_region='model', async_op=False)
         out, out_rng_state = memory_efficient_dropout_fwd(out, dropout, True)
         # residual
-        out = torch.add(out, residual)
+        out, ffn_res_saved = ffn_res.write_fwd(out, ffn_res_ctx)
 
         ctx.save_for_backward(
-            x,  # (bsz, slen, d/MP)
             freqs_cis,  # (slen, s)
             bos_mask,  # (bsz, slen)
             seg1,
@@ -187,9 +194,10 @@ class TransformerBlockFunction(torch.autograd.Function):
             attn_readers if not recompute_attention else None,  # (bsz, slen, n_kv_heads, head_dim)
             attn_lse if not recompute_attention else None,  # (bsz, h/MP, slen, slen)
             flash_rng_state,
-            xo,  # (bsz, slen, d/MP)
             h1 if not recompute_fc1_out else None,  # (bsz*slen, v/MP)
             h3 if not recompute_fc3_out else None,  # (bsz*slen, v/MP)
+            *attn_res_saved,
+            *ffn_res_saved,
         )
         ctx.local_heads = local_heads
         ctx.local_kv_heads = local_kv_heads
@@ -209,8 +217,10 @@ class TransformerBlockFunction(torch.autograd.Function):
         ctx.apply_rmsnorm = apply_rmsnorm
         ctx.gather_before_norm = gather_before_norm
         ctx.causal_attn_backend = causal_attn_backend
-        ctx.residual_func = residual_func
-        ctx.residual_heads = residual_heads
+        ctx.attn_res = attn_res
+        ctx.ffn_res = ffn_res
+        ctx.residual_state = residual_state
+        ctx.num_attn_res_saved = len(attn_res_saved)
         ctx.deterministic = deterministic
         ctx.attn_stability_control = attn_stability_control
         ctx.max_seqlen_q = max_seqlen_q
@@ -231,7 +241,6 @@ class TransformerBlockFunction(torch.autograd.Function):
         assert cache is None and aux_loss_grad is None
 
         (
-            x,  # (bsz, slen, d/MP)
             freqs_cis,  # (slen, s)
             bos_mask,  # (bsz, slen)
             seg1,
@@ -257,9 +266,9 @@ class TransformerBlockFunction(torch.autograd.Function):
             attn_readers,  # (bsz, slen, n_kv_heads, head_dim)
             attn_lse,  # (bsz, h/MP, slen, slen)
             flash_rng_state,
-            xo,  # (bsz, slen, d/MP)
             h1,  # (bsz*slen, v/MP)
             h3,  # (bsz*slen, v/MP)
+            *res_saved,
         ) = ctx.saved_tensors
 
         local_heads = ctx.local_heads
@@ -280,8 +289,10 @@ class TransformerBlockFunction(torch.autograd.Function):
         attn_act_func = ctx.attn_act_func
         apply_attn_gate = ctx.apply_attn_gate
         attn_gate_func = ctx.attn_gate_func
-        residual_func = ctx.residual_func
-        residual_heads = ctx.residual_heads
+        attn_res = ctx.attn_res
+        ffn_res = ctx.ffn_res
+        residual_state = ctx.residual_state
+        attn_res_saved, ffn_res_saved = res_saved[:ctx.num_attn_res_saved], res_saved[ctx.num_attn_res_saved:]
         attn_stability_control = ctx.attn_stability_control
         deterministic = ctx.deterministic
         max_seqlen_q = ctx.max_seqlen_q
@@ -296,8 +307,10 @@ class TransformerBlockFunction(torch.autograd.Function):
         out_rng_state = ctx.out_rng_state
 
         attn_scale = 1.0 / math.sqrt(head_dim)
+        xo, ffn_res_ctx = ffn_res.recover(ffn_res_saved, residual_state)
+        x, attn_res_ctx = attn_res.recover(attn_res_saved, residual_state)
+        out_grad, ffn_res_ctx = ffn_res.write_bwd(out_grad, ffn_res_ctx)
         bsz, seq_len, _ = xo.size()
-        residual_grad = out_grad
 
         if gather_before_norm:
             xo_, _ = all_gather(xo, parallel_region='model', async_op=False)
@@ -358,8 +371,12 @@ class TransformerBlockFunction(torch.autograd.Function):
             xo_, xo_mean, xo_invvar, ffn_norm_w, ffn_norm_b, norm_local_groups, apply_rmsnorm, gather_before_norm
         )
 
-        residual_grad = torch.add(xo_grad, residual_grad, out=xo_grad)
-        xh_grad = residual_grad
+        del xo, xo_, xf, out_grad
+        # residual
+        streams_grad, ffn_res_w_grad, ffn_res_bias_grad, ffn_res_scale_grad = ffn_res.read_bwd(xo_grad, ffn_res_ctx)
+        del xo_grad, ffn_res_ctx
+        xh_grad, attn_res_ctx = attn_res.write_bwd(streams_grad, attn_res_ctx)
+        del streams_grad
         xh_grad = memory_efficient_dropout_bwd(xh_grad, dropout, xh_rng_state)
         xh_grad, handle_xh = all_gather(xh_grad, parallel_region='model', async_op=True)
 
@@ -430,7 +447,7 @@ class TransformerBlockFunction(torch.autograd.Function):
         )
 
         # residual connection
-        x_grad = torch.add(x_grad, residual_grad, out=x_grad)
+        x_grad, attn_res_w_grad, attn_res_bias_grad, attn_res_scale_grad = attn_res.read_bwd(x_grad, attn_res_ctx)
 
         return (
             None,  # layer_id
@@ -470,8 +487,6 @@ class TransformerBlockFunction(torch.autograd.Function):
             None,  # rmsnorm_eps
             None,  # apply_rmsnorm
             None,  # gather_before_norm
-            None,  # residual_func
-            None,  # residual_heads
             None,  # attn_stability_control
             None,  # deterministic
             None,  # recompute_q
@@ -479,6 +494,15 @@ class TransformerBlockFunction(torch.autograd.Function):
             None,  # recompute_attention
             None,  # recompute_fc1_out
             None,  # recompute_fc3_out
+            None,  # attn_res
+            attn_res_w_grad,
+            attn_res_bias_grad,
+            attn_res_scale_grad,
+            None,  # ffn_res
+            ffn_res_w_grad,
+            ffn_res_bias_grad,
+            ffn_res_scale_grad,
+            None,  # residual_state
         )
 
 

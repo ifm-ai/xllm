@@ -9,6 +9,7 @@ from xllm.modules import (
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
 from xllm.models.fused_blocks import GCABlockFunction
+from xllm.models.fused_blocks.residual import build_fused_residual
 from xllm.models.blocks.mha_ffn import ffn_num_params
 
 
@@ -87,6 +88,8 @@ class GekkoBlock(nn.Module):
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
         )
+        if self.fused_block:
+            self.attn_res, self.ffn_res = build_fused_residual(cfg, layer_id)
 
     def forward(
         self,
@@ -160,8 +163,6 @@ class GekkoBlock(nn.Module):
                 self.nffn.norm.eps,
                 self.rmsnorm_eps,
                 self.apply_rmsnorm,
-                self.residual_func,
-                self.residual_heads,
                 attn_stability_control,
                 deterministic,
                 self.recompute_q,
@@ -170,6 +171,15 @@ class GekkoBlock(nn.Module):
                 self.recompute_awk,
                 self.recompute_fc1_out,
                 self.recompute_fc3_out,
+                self.attn_res,
+                self.gca.res_read.weight,
+                self.gca.res_read.bias,
+                self.gca.res_read.scale,
+                self.ffn_res,
+                self.nffn.res_read.weight,
+                self.nffn.res_read.bias,
+                self.nffn.res_read.scale,
+                None,  # residual_state
             )
 
         streams, cache = self.gca(
