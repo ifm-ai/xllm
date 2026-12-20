@@ -195,7 +195,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             init_method=init_fn
         )
         self.kv_cema = MultiHeadComplexEMA(
-            kdim + vdim, ndim, cema_backend, cema_residual
+            kdim + vdim, ndim, cema_backend, False
         )
 
         # qk-norm
@@ -392,15 +392,15 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         xv = fused_permute_y(sorted_indices, xv, routing_scores, bsz, seq_len, self.topk, self.permutation_backend)
 
         # CEMA on KV
-        xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
-        xv = rearrange(xv, 'b l (k v) -> b l k v', k=self.local_kv_heads)
-        kv = rearrange(torch.cat([xk, xv], dim=-1), 'b l k d -> b l (k d)')
+        xk_ = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
+        xv_ = rearrange(xv, 'b l (k v) -> b l k v', k=self.local_kv_heads)
+        kv = rearrange(torch.cat([xk_, xv_], dim=-1), 'b l k d -> b l (k d)')
         kv, hkv = self.kv_cema(kv, hkv, bos_mask_curr)
         # unpack KV
         kv = rearrange(kv, 'b l (k d) -> b l k d', k=self.local_kv_heads)
-        xk, xv = torch.split(kv, [self.head_dim, self.v_head_dim], dim=-1)
-        xk = rearrange(xk, 'b l k s -> b l (k s)')
-        xv = rearrange(xv, 'b l k v -> b l (k v)')
+        xk_, xv_ = torch.split(kv, [self.head_dim, self.v_head_dim], dim=-1)
+        xk = rearrange(xk_, 'b l k s -> b l (k s)')
+        xv = rearrange(xv_, 'b l k v -> b l (k v)') + xv
 
         # B x L x D/TP
         mx = self.cema_norm(cema + res)
