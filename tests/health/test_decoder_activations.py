@@ -188,7 +188,7 @@ def test_every_decoder_block_is_listed():
 
 @pytest.mark.parametrize("name", sorted(BLOCKS))
 def test_every_decoder_block_records_what_its_mixer_returned(name, monkeypatch):
-    """The unfused forward records the mixer's output as post_attention, before the channel runs.
+    """The unfused forward records the mixer's output as its own layer's post_attention, before the channel runs.
 
     The sublayers are stubbed, so this runs on CPU for the Mega blocks too, whose kernels need CUDA.
     """
@@ -197,18 +197,21 @@ def test_every_decoder_block_records_what_its_mixer_returned(name, monkeypatch):
         monkeypatch.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
     if not dist.is_initialized():
         monkeypatch.setattr(dist, "broadcast", lambda *args, **kwargs: None)
-    block = getattr(blocks, name)(ModelConf(**conf, **BLOCK_CONF), layer_id=0).eval()
+    block = getattr(blocks, name)(ModelConf(**conf, **BLOCK_CONF), layer_id=2).eval()  # the last of three layers
     mixed = torch.full((1, 4, 16), 2.0)
     monkeypatch.setattr(getattr(block, mixer), "forward", lambda *a, **k: _returns(mixed, mixer_returns))
     monkeypatch.setattr(getattr(block, channel), "forward", lambda y, *a, **k: _returns(y * 3.0, channel_returns))
-    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1)
+    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=3)
     collector.begin_step(1)
+    for earlier in (0, 1):  # the layers before it have recorded both points
+        collector.record_activation(earlier, torch.zeros(1), "post_attention")
+        collector.record_activation(earlier, torch.zeros(1))
 
     out = block(torch.zeros(1, 4, 16), None)[0]
-    collector.record_activation(0, out)  # the model's layer loop records the block output
+    collector.record_activation(2, out)  # the model's layer loop records the block output
     collector.end_forward()
     logged = {}
     collector.flush(SimpleNamespace(log=lambda metrics, step: logged.update(metrics)), 1)
 
-    assert stats(logged, "activation_stats/layer_000/post_attention") == [2.0, 2.0, 2.0]
-    assert stats(logged, "activation_stats/layer_000/post_ffn") == [6.0, 6.0, 6.0]
+    assert stats(logged, "activation_stats/layer_002/post_attention") == [2.0, 2.0, 2.0]
+    assert stats(logged, "activation_stats/layer_002/post_ffn") == [6.0, 6.0, 6.0]
