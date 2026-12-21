@@ -206,7 +206,7 @@ def test_untrained_gains_are_one():
 
     metrics = gain_metrics(model)
 
-    assert all(value == pytest.approx(1.0) for value in metrics.values())
+    assert metrics and all(value == pytest.approx(1.0) for value in metrics.values())
 
 
 @pytest.mark.parametrize("overrides", [{}, {"qknorm": True}, MOE | MOVA])
@@ -247,7 +247,7 @@ def test_sharded_gains_log_the_same_values(build):
 
     metrics = logged_gains(norm_gain_modules(shard(model, "fsdp2")))
 
-    assert metrics == pytest.approx(unsharded, rel=1e-6)
+    assert unsharded and metrics == pytest.approx(unsharded, rel=1e-6)
 
 
 def test_a_rank_with_no_elements_of_a_gain_contributes_nothing():
@@ -260,6 +260,7 @@ def test_a_rank_with_no_elements_of_a_gain_contributes_nothing():
     # Neutral extrema and an empty count, so the other gains are untouched and the step still logs.
     assert math.isnan(logged["norm_gains/layer_000/attention/norm/rms"])
     assert logged["norm_gains/layer_000/attention/norm/min"] == float("inf")
+    assert logged["norm_gains/layer_000/attention/norm/max"] == float("-inf")
     assert logged["norm_gains/layer_000/nffn/norm/rms"] == pytest.approx(1.0)
 
 
@@ -277,6 +278,22 @@ def test_a_second_record_in_one_step_is_an_error():
 
     with pytest.raises(RuntimeError, match="Duplicate norm gain records"):
         collector.record_norm_gains()
+
+
+def test_a_step_retried_after_an_overflow_records_its_gains_again():
+    norms = norm_gain_modules(tiny_transformer(1))
+    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1, norm_gains=norms)
+    collector.begin_step(1)
+    collector.record_norm_gains()  # the loss scale overflows here: train.py restarts the step without a flush
+    collector.begin_step(1)
+    collector.record_activation(0, torch.ones(2))
+    collector.record_norm_gains()
+    collector.end_forward()
+    logged = {}
+
+    collector.flush(SimpleNamespace(log=lambda metrics, step: logged.update(metrics)), 1)
+
+    assert logged["norm_gains/final_norm/rms"] == pytest.approx(1.0)
 
 
 def test_a_step_that_never_records_gains_is_skipped(caplog):

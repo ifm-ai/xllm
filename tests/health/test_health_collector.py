@@ -321,9 +321,11 @@ def _rank(rank, world_size, rendezvous, out_dir):
             )
         }
         model = shard(model, "fsdp2")
+        lone = SimpleNamespace(weight=torch.tensor([-0.5, 1.0] if rank == 0 else []))  # rank 1 holds none of this gain
+        result["full_gains"] |= {"norm_gains/lone/rms": math.sqrt(4.25 / 2), "norm_gains/lone/min": 0.5, "norm_gains/lone/max": 2.0}
         collector = HealthMetricCollector(
             enabled=True, freq=1, num_layers=1, enable_logits_stats=True, enable_weight_norms=True,
-            norm_gains=norm_gain_modules(model), router_stats_layers={"moe": [0]},
+            norm_gains=norm_gain_modules(model) | {"lone": lone}, router_stats_layers={"moe": [0]},
         )
         activations = {1: ([1.0, 3.0], [-5.0, 9.0, 10.0]), 2: ([1.0], None), 3: ([1.0], [1.0])}  # step -> per-rank
         logits = {1: ((6.0, 3, -1.0, 4.0), (2.0, 1, 0.0, 9.0))}  # step -> per-rank (sum, count, min, max)
