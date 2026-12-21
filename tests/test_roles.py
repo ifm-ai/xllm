@@ -1,4 +1,4 @@
-"""Per-role AdamW values with Muon (AdamWConf's role fields, xllm/optim/roles.py). CPU.
+"""Per-role AdamW values, with Muon or standalone AdamW (AdamWConf's role fields, xllm/optim/roles.py). CPU.
 
     PYTHONPATH=. pytest -q tests/test_roles.py
 
@@ -9,11 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
 
 import xllm.optim.muon as muon
 from xllm.config import AdamWConf, AdamWRoleConf, ModelConf, MuonConf, OptimConf
-from xllm.optim import restore_optimizer_config
+from xllm.optim import build_optimizer, restore_optimizer_config
 from xllm.optim import roles as roles_lib
+from xllm.optim.muon_spec import register_muon
+from xllm.utils import get_sharded_optimizer_state, set_sharded_optimizer_state
 from tests.test_muon_missing_grad import LocalMesh, cpu_transport  # noqa: F401 (fixture)
 
 MODEL = dict(model_dim=64, num_layers=2, num_heads=4, ffn_hidden_dim=128, vocab_size=32, init_mode="gaussian",
@@ -38,13 +41,12 @@ WANT = {  # group: (lr, eps, weight_decay)
 
 def build(arch):
     torch.manual_seed(0)
-    if arch == "gekko":
-        from xllm.models.gekko import Gekko as cls
-        cfg = ModelConf(**(MODEL | dict(arch="gekko", init_mode="he")))
-    elif arch == "hybrid":
+    if arch in ("gekko", "hybrid"):
         from xllm.models.hybrid import HybridModel as cls
-        cfg = ModelConf(**(MODEL | dict(arch="hybrid", init_mode="he", full_attn_layer_list="1",
-                                        apply_conv_in_causal_attn=True, apply_attn_gate=True, qknorm=True)))
+        options = dict(arch="hybrid", efficient_attention_layer="gekko", init_mode="he")
+        if arch == "hybrid":
+            options.update(full_attn_layer_list="1", apply_conv_in_causal_attn=True, apply_attn_gate=True, qknorm=True)
+        cfg = ModelConf(**(MODEL | options))
     else:
         from xllm.models.transformer import Transformer as cls
         cfg = ModelConf(**MODEL)
@@ -67,10 +69,10 @@ def groups(opt):
     return {g.get("role", g["algorithm"]): g for g in opt.param_groups}
 
 
-def assert_values(opt, lr_key="lr"):
+def assert_values(opt, lr_key="lr", want=WANT):
     g = groups(opt)
-    assert set(g) == set(WANT)
-    for name, (lr, eps, wd) in WANT.items():
+    assert set(g) == set(want)
+    for name, (lr, eps, wd) in want.items():
         assert math.isclose(g[name][lr_key], lr, rel_tol=1e-12), (name, g[name][lr_key])
         assert math.isclose(g[name]["eps"], eps, rel_tol=1e-12), (name, g[name]["eps"])
         assert g[name]["weight_decay"] == wd, (name, g[name]["weight_decay"])
@@ -88,6 +90,14 @@ def test_only_muon_matrices_have_no_role(arch):
     assert untagged == {n for n, p in model.named_parameters() if id(p) in muon_ids}
 
 
+@pytest.mark.parametrize("bias", [False, True])
+def test_causal_conv_uses_hidden_vector(bias):
+    from xllm.modules.causal_conv import CausalConv1d
+
+    conv = CausalConv1d(16, 4, bias=bias)
+    assert roles_lib.param_roles(conv) == {id(p): "hidden_vector" for p in conv.parameters()}
+
+
 def test_roles_are_the_adamw_config_fields():
     """ROLES and AdamWConf's role fields must not drift apart; Muon is not among them."""
     assert roles_lib.ROLES == tuple(AdamWConf().roles())
@@ -97,7 +107,6 @@ def test_roles_are_the_adamw_config_fields():
 def test_a_muon_weight_with_a_role_is_rejected(cpu_transport):
     """register_muon and register_role are written separately, so they can disagree: a tagged weight handed to
     Muon would silently step at optim.muon's values instead of its role's."""
-    from xllm.optim.muon_spec import register_muon
     model = sharded("transformer")
     tags = roles_lib.param_roles(model)
     readout = next(m for m in model.modules()
@@ -142,12 +151,6 @@ def test_invalid_values(role, match):
         AdamWConf(**role)
 
 
-def test_roles_require_muon():
-    with pytest.raises(AssertionError, match="optim.optimizer=muon"):
-        OptimConf(optimizer="adamw", adamw=AdamWConf(embed=AdamWRoleConf(lr=1e-2)))
-    OptimConf(optimizer="adamw", adamw=PLAIN)  # no roles set: fine
-
-
 def test_untagged_adamw_params_use_default_adamw_group(cpu_transport):
     """Untagged AdamW parameters go in one plain adamw group without a role key, at optim.adamw's values."""
     model = sharded("transformer")
@@ -166,3 +169,93 @@ def test_untagged_adamw_params_use_default_adamw_group(cpu_transport):
     assert math.isclose(g["adamw"]["initial_lr"], CFG.adamw.lr, rel_tol=1e-12)
     assert math.isclose(g["adamw"]["eps"], CFG.adamw.epsilon, rel_tol=1e-12)
     assert g["adamw"]["weight_decay"] == CFG.adamw.weight_decay
+
+
+# Standalone AdamW, and the roles no model registers yet: a small module that registers its own.
+ADAMW = OptimConf(optimizer="adamw", warmup=0, adamw=AdamWConf(
+    lr=2e-3, epsilon=1e-8, weight_decay=0.1,
+    embed=AdamWRoleConf(lr=6.4e-2, weight_decay=0.0),
+    affine_vector=AdamWRoleConf(lr=1.6e-2, epsilon=2.5e-9),
+    bias_vector=AdamWRoleConf(weight_decay=0.02),
+    hidden_vector=AdamWRoleConf(weight_decay=0.0)))
+ADAMW_PLAIN = OptimConf(optimizer="adamw", adamw=PLAIN)
+ADAMW_WANT = {  # as WANT
+    "embed": (6.4e-2, 1e-8, 0.0),
+    "affine_vector": (1.6e-2, 2.5e-9, 0.1),
+    "bias_vector": (2e-3, 1e-8, 0.02),
+    "hidden_vector": (2e-3, 1e-8, 0.0),
+    "adamw": (2e-3, 1e-8, 0.1),  # the matrices
+}
+
+
+class Tiny(nn.Module):
+    def __init__(self):
+        super().__init__()
+        for name, shape in dict(embed=(8, 4), w1=(4, 4), scale=(4,), bias=(4,), kernel=(4, 3), w2=(4, 4)).items():
+            setattr(self, name, nn.Parameter(torch.randn(shape)))
+        for name in ("w1", "w2"):
+            register_muon(self, name)
+        for name, role in dict(embed="embed", scale="affine_vector", bias="bias_vector", kernel="hidden_vector").items():
+            roles_lib.register_role(self, name, role)
+
+
+def test_standalone_adamw_groups():
+    """One group per role, and the default group with the matrices; a resume applies the configured values again."""
+    model = Tiny()
+    opt, _ = build_optimizer(model, ADAMW, 10, "fp32")
+    assert [[id(p) for p in g["params"]] for g in opt.param_groups] == [
+        [id(p) for p in params] for params in ([model.embed], [model.scale], [model.bias], [model.kernel], [model.w1, model.w2])]
+    assert_values(opt, want=ADAMW_WANT)
+    for group in opt.param_groups:
+        group.update(initial_lr=1.0, eps=1.0, weight_decay=1.0)
+    restore_optimizer_config(opt, ADAMW)
+    assert_values(opt, "initial_lr", ADAMW_WANT)
+
+
+def test_standalone_adamw_without_roles_is_unchanged():
+    """One plain group, and a resume keeps the checkpoint's values."""
+    opt, _ = build_optimizer(Tiny(), ADAMW_PLAIN, 10, "fp32")
+    assert len(opt.param_groups) == 1 and "role" not in opt.param_groups[0]
+    opt.param_groups[0]["eps"] = 1.0
+    restore_optimizer_config(opt, ADAMW_PLAIN)
+    assert opt.param_groups[0]["eps"] == 1.0
+
+
+def test_resume_with_roles():
+    """The groups and the moments round-trip through a DCP state dict."""
+    model = Tiny()
+    old, _ = build_optimizer(model, ADAMW, 10, "fp32")
+    for p in model.parameters():
+        p.grad = torch.randn_like(p)
+    old.step()
+    new, _ = build_optimizer(model, ADAMW, 10, "fp32")
+    set_sharded_optimizer_state(model, new, get_sharded_optimizer_state(model, old, dcp=True), dcp=True)
+    assert_values(new, want=ADAMW_WANT)
+    for p in model.parameters():
+        assert torch.equal(new.state[p]["exp_avg"], old.state[p]["exp_avg"])
+
+
+def test_warnings(caplog):
+    """A role that is set but has no parameter, and a parameter without a role (the matrices are not one)."""
+    model = Tiny()
+    build_optimizer(model, ADAMW, 10, "fp32")
+    assert "does nothing" not in caplog.text and "have no role" not in caplog.text
+    model.extra = nn.Parameter(torch.zeros(4))
+    cfg = OptimConf(optimizer="adamw", adamw=AdamWConf(readout=AdamWRoleConf(weight_decay=0.0)))
+    build_optimizer(model, cfg, 10, "fp32")
+    assert "--optim.adamw.readout.* is set but no parameter has this role" in caplog.text
+    assert "final_norm" not in caplog.text  # unset and empty: nothing to say
+    assert "1 AdamW parameters have no role" in caplog.text and "extra" in caplog.text
+
+
+def test_roles_require_fsdp2():
+    """FSDP1 flattens the parameters, so the roles' tags would not find them."""
+    from xllm.config import DataLoaderConfig, SlurmConf, TokenizerConf, TrainerConf, ValidConf
+
+    def trainer(optim, ddp_backend):
+        return TrainerConf(slurm=SlurmConf(), model=ModelConf(**MODEL, ddp_backend=ddp_backend), optim=optim,
+                           valid=ValidConf(), tokenizer=TokenizerConf(), dataloader=DataLoaderConfig())
+    with pytest.raises(AssertionError, match="require FSDP2"):
+        trainer(ADAMW, "fsdp1")
+    trainer(ADAMW, "fsdp2")
+    trainer(ADAMW_PLAIN, "fsdp1")

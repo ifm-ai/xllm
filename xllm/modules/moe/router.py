@@ -8,6 +8,7 @@ import torch.nn.init as init
 from torch.nn.parameter import Parameter
 
 from xllm.distributed import (
+    get_context_parallel_world_size,
     get_model_parallel_group,
     get_model_parallel_rank,
     get_model_parallel_world_size,
@@ -169,7 +170,8 @@ class TopKRouting(torch.autograd.Function):
                 raise ValueError(f"Unknown score function: {score_func}.")
 
         # reduce tokens/expert for router bias updating
-        if router_bias is not None:
+        defer_bias_sync = router_bias is not None and get_context_parallel_world_size() > 1
+        if router_bias is not None and not defer_bias_sync:
             group = get_hybrid_shard_data_parallel_group()
             tokens_per_expert, handle_bias = all_reduce(
                 tokens_per_expert, get_hybrid_shard_data_parallel_world_size(), group, async_op=True
@@ -204,11 +206,31 @@ class TopKRouting(torch.autograd.Function):
 
         # update router bias
         if router_bias is not None:
-            if handle_bias is not None:
-                handle_bias.wait()
-            average_tokens = tokens_per_expert.sum() / n_experts
-            bias_update = torch.sign(average_tokens - tokens_per_expert)
-            router_bias.add_(bias_update, alpha=bias_update_rate)
+            if defer_bias_sync:
+                tpe_copy = tokens_per_expert.detach().clone()
+
+                def _sync_and_update_router_bias(
+                    tpe: torch.Tensor = tpe_copy,
+                    bias: torch.Tensor = router_bias,
+                    num_exp: int = n_experts,
+                    rate: float = bias_update_rate,
+                ) -> None:
+                    with torch.no_grad():
+                        group = get_hybrid_shard_data_parallel_group()
+                        tpe, _ = all_reduce(
+                            tpe, get_hybrid_shard_data_parallel_world_size(), group, async_op=False
+                        )
+                        average_tokens = tpe.sum() / num_exp
+                        bias_update = torch.sign(average_tokens - tpe)
+                        bias.add_(bias_update, alpha=rate)
+
+                torch.autograd.Variable._execution_engine.queue_callback(_sync_and_update_router_bias)
+            else:
+                if handle_bias is not None:
+                    handle_bias.wait()
+                average_tokens = tokens_per_expert.sum() / n_experts
+                bias_update = torch.sign(average_tokens - tokens_per_expert)
+                router_bias.add_(bias_update, alpha=bias_update_rate)
 
         return x_grad, w_grad, None, None, None, None, None, None, None
 

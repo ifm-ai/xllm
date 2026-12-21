@@ -48,6 +48,7 @@ class DataLoaderConfig(Config):
     packing_type: str = "simple"  # Sequence packing strategy: simple = concatenation, bestfit = find best sequence to pack into to reduce truncations
     skip_long_docs: bool = False  # True skips overlong non-text docs; otherwise they are split into seq_len chunks
     max_consecutive_skips: int = 10000  # Fail a source that repeatedly produces no tokenized sample
+    drop_datasets: str = ""  # Comma-separated dataset paths, as written in the checkpoint's --data, to discard on resume
 
 
 @dataclass
@@ -97,11 +98,14 @@ class AdamWConf(Config):
     beta2: float = 0.95
     epsilon: float = 1e-8
     weight_decay: float = 0.1  # decoupled weight decay
-    # Per-role values (optim.optimizer=muon). Modules tag their parameters with a role (register_role,
+    # Per-role values (optim.optimizer=muon or adamw). Modules tag their parameters with a role (register_role,
     # xllm/optim/roles.py); AdamW then steps one param group per role, each at the values above unless the role
-    # replaces them. All unset: one AdamW group, as before. The Muon matrices are optim.muon's, not a role.
+    # replaces them. All unset: one AdamW group, as before. The matrices have no role: they take optim.muon's values
+    # with Muon, the values above with standalone AdamW.
     # Scaling rules (muP, Complete(d)P) are the launcher's: it sets these, model.embed_multiplier and the init stds.
     embed: AdamWRoleConf = field(default_factory=AdamWRoleConf)
+    affine_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # norm scales; no module registers it yet
+    bias_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # additive biases; no module registers it yet
     hidden_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # norm gains, biases, gekko's conv kernels in the blocks
     final_norm: AdamWRoleConf = field(default_factory=AdamWRoleConf)
     readout: AdamWRoleConf = field(default_factory=AdamWRoleConf)
@@ -134,6 +138,7 @@ class MuonConf(Config):
     momentum: float = 0.95
     nesterov: bool = False  # Nesterov momentum (Keller Jordan Muon, Moonlight)
     adjust_lr: str = "rms_norm"  # update scale: spectral_norm sqrt(fan_out / fan_in), rms_norm 0.2 sqrt(max(fan_out, fan_in)), or none (1)
+    per_head: bool = True  # orthogonalize attention weights per head; false applies each spec's fan_out_override
     scale_shape: str = "block"  # shape whose fans give adjust_lr's scale: block (each Newton-Schulz block, e.g. one head) or whole (the whole weight)
     weight_decay: float = 0.1  # decoupled weight decay
 
@@ -159,8 +164,6 @@ class OptimConf(Config):
 
     def __post_init__(self):
         assert self.optimizer in ['adamw', 'muon']
-        assert not self.adamw.roles_set() or self.optimizer == "muon", \
-            "per-role AdamW values (--optim.adamw.<role>.*) require optim.optimizer=muon"
         assert self.scheduler in ['linear', 'cosine', 'constant', 'wsd']
         assert self.warmup >= 0
         if self.scheduler == 'wsd':
@@ -549,10 +552,17 @@ class TrainerConf(Config):
         if self.optim.optimizer == "muon":
             assert self.model.ddp_backend == "fsdp2", "Muon requires FSDP2."
             assert self.dcp_for_optimizer, "Muon requires dcp_for_optimizer (sharded momentum)."
+        if self.optim.adamw.roles_set():  # FSDP1 flattens the parameters, so the roles' tags no longer find them
+            assert self.model.ddp_backend == "fsdp2", "per-role AdamW values (--optim.adamw.<role>.*) require FSDP2."
 
         # MoE
         if self.model.num_experts > 0:
             assert self.model.num_experts % self.model_parallel_size == 0, f"{self.model.num_experts}/{self.model_parallel_size}"
+            # Shared-expert hidden activation is replicated across TP ranks, but train.py seeds CUDA RNG per global rank,
+            # so each TP rank draws a different dropout mask before fc2's backward all-reduce (silently wrong gradients).
+            assert not (
+                self.model.num_shared_experts > 0 and self.model.hidden_dropout > 0 and self.model_parallel_size > 1
+            ), "hidden_dropout > 0 with shared experts is not supported when model_parallel_size > 1"
         if self.moe_router_load_balancing_type is not None:
             assert self.moe_router_load_balancing_type in ['dot', 'entropy']
             assert self.moe_aux_loss_coeff >= 0.0
