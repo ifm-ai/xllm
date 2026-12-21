@@ -62,16 +62,12 @@ _GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS = (
 
 # Residual-stream points each decoder layer records, in packing order, and the metric name each
 # gets. A point is the stream after that sublayer has been added back into it, x + attn(x), not
-# the sublayer's own output. Only "post_ffn", the layer output, is required; any other point is
-# presence-driven, like kq: every layer records it or no layer does. On MoE and MoVA layers
-# "post_ffn" is after the MoE.
+# the sublayer's own output. On MoE and MoVA layers "post_ffn" is after the MoE.
 #
-# Every decoder block has to record every point, in its unfused forward and in its fused
-# autograd.Function alike. A model built only from blocks that do not record a point logs no keys
-# for it, silently; a model mixing blocks that do and do not records it for some layers only,
-# which skips all health metrics on every sampled step, with a warning.
+# Every point is required: every decoder block records each one, in its unfused forward and in
+# its fused autograd.Function alike. A layer that misses one skips all health metrics on every
+# sampled step, with a warning.
 _ACTIVATION_POINTS = ("post_attention", "post_ffn")
-_REQUIRED_ACTIVATION_POINT = "post_ffn"
 _MatrixParameterPaths = Tuple[Tuple[str, str], ...]
 _MatrixNormBlock = Tuple[Tuple[str, ...], torch.Tensor, Optional[str]]
 
@@ -814,12 +810,9 @@ class HealthMetricCollector:
         problems = []
         if step != self.step:
             problems.append(f"Recorded step {self.step} but flushed at step {step}")
-        activation_points = []
         for point in _ACTIVATION_POINTS:
             recorded = sorted(self.decoder_layer_activation_records.get(point, {}))
-            if recorded == layers:
-                activation_points.append(point)
-            elif recorded or point == _REQUIRED_ACTIVATION_POINT:
+            if recorded != layers:
                 problems.append(
                     f"Expected {self.num_layers} activation records ({point}) at step {self.step}, "
                     f"got layers {recorded} at step {step}"
@@ -891,7 +884,7 @@ class HealthMetricCollector:
         entries = []
         for layer_idx in layers:
             layer = f"layer_{layer_idx:03d}"
-            for point in activation_points:
+            for point in _ACTIVATION_POINTS:
                 entries.append((
                     f"activation_stats/{layer}/{point}",
                     ("mean", "min", "max"),

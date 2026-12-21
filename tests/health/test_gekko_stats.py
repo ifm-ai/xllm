@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.health.helpers import stats
+from tests.health.helpers import record_layer, stats
 from xllm.config import ModelConf
 from xllm.distributed import FullyShardedDataParallel
 from xllm.metrics.health import HealthMetricCollector
@@ -26,7 +26,7 @@ def _collector(num_layers=1, **flags):
 
 def _flush(collector):
     for layer_idx in range(collector.num_layers):
-        collector.record_activation(layer_idx, torch.ones(1))
+        record_layer(collector, layer_idx, torch.ones(1))
     collector.end_forward()
     logged = []
     collector.flush(SimpleNamespace(log=lambda metrics, step: logged.append(metrics)), 1)
@@ -211,7 +211,7 @@ def _shard_block(block, backend, monkeypatch):
 def _weight_norms(model):
     collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1, enable_weight_norms=True)
     collector.begin_step(1)
-    collector.record_activation(0, torch.ones(1))
+    record_layer(collector, 0, torch.ones(1))
     collector.end_forward()
     collector.record_matrix_norms(model)
     logged = {}

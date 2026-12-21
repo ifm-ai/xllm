@@ -9,7 +9,7 @@ import xllm.models.fused_blocks.cross_entropy as cross_entropy
 import xllm.models.fused_blocks.gekko.gca as gekko_fused
 import xllm.models.fused_blocks.transformer.transformer as transformer_fused
 from tests.health.helpers import (
-    MASK, TARGETS, TOKENS, logged_metrics, make_layers_identity, set_embeddings, stats, tiny_transformer,
+    MASK, TARGETS, TOKENS, logged_metrics, make_layers_identity, record_layer, set_embeddings, stats, tiny_transformer,
 )
 from xllm.metrics.health import HealthMetricCollector
 
@@ -34,7 +34,7 @@ def _collector_run(fn, enable_logits_stats=True):
             fn()
     finally:
         collector.end_forward()
-    collector.record_activation(0, torch.ones(1))
+    record_layer(collector, 0, torch.ones(1))
     logged = {}
     collector.flush(SimpleNamespace(log=lambda metrics, step: logged.update(metrics)), 1)
     return logged
