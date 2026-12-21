@@ -206,8 +206,10 @@ class ModelConf(Config):
     expert_inter_dim: int = 0  # Hidden dimension of the FFN in a single expert.
     moe_latent_split: Optional[int] = None  # LatentMoE: routed experts run in a model_dim/split latent space, with split times the experts and top-k
     moe_router_score_func: str = 'sigmoid'  # sigmoid or softmax
-    moe_router_bias: bool = False  # Whether to include the router bias, only affects top-k selection.
+    moe_router_bias_update: Optional[str] = None  # Router bias update methods.
     moe_router_bias_update_rate: Optional[float] = None  # Update rate for the router bias during backprop
+    moe_router_bias_smebu_scaling_factor: Optional[float] = None  # SMEBU scaling factor
+    moe_router_bias_smebu_momentum: Optional[float] = None  # SMEBU momentum
     moe_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected experts. None means no scaling
     moe_expert_backend: str = 'torch'  # sequential, nested, torch, or te
     moe_permutation_backend: str = 'triton'  # Token permutation and unpermutation backend: torch or triton
@@ -316,8 +318,12 @@ class ModelConf(Config):
             assert self.num_dense_layers is None or self.num_dense_layers <= self.num_layers
             assert self.expert_inter_dim > 0
             assert self.moe_router_score_func in ['softmax', 'sigmoid']
-            if self.moe_router_bias:
+            if self.moe_router_bias_update is not None:
+                assert self.moe_router_bias_update in ["sign", "sign_ctr", "smebu", "qb"]
                 assert self.moe_router_bias_update_rate > 0.0, f"Invalid MoE router bias update rate: {self.moe_router_bias_update_rate}"
+                if self.moe_router_bias_update == "smebu":
+                    assert self.moe_router_scaling_factor is not None
+                    assert self.moe_router_bias_smebu_momentum is not None
         else:
             assert self.num_dense_layers is None
 

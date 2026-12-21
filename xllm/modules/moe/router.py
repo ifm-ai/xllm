@@ -40,6 +40,31 @@ def calc_probs(scores: torch.Tensor, score_func: str):
     return probs, denom
 
 
+def update_router_bias(
+    router_bias: torch.Tensor, tokens_per_expert: torch.Tensor, n_experts: int,
+    update: str, update_rate: float, router_bias_momentum: torch.Tensor,
+    smebu_scaling_factor: float, smebu_momentum: float
+):
+    if update in ["sign", "sign_ctr"]:
+        average_tokens = tokens_per_expert.sum() / n_experts
+        bias_update = torch.sign(average_tokens - tokens_per_expert)
+        router_bias.add_(bias_update, alpha=update_rate)
+        if update == "sign_ctr":
+            bias_mean = router_bias.mean()
+            router_bias.sub_(bias_mean)
+    elif update == "smebu":
+        average_tokens = tokens_per_expert.sum() / n_experts
+        violation = (average_tokens - tokens_per_expert) / average_tokens
+        violation = torch.tanh(violation * smebu_scaling_factor)
+        bias_update = (violation - violation.mean()) * update_rate
+        torch.lerp(bias_update, router_bias_momentum, smebu_momentum, out=router_bias_momentum)
+        router_bias.add_(router_bias_momentum)
+    elif update == "qb":
+        pass
+    else:
+        raise ValueError(f"Unknown update method: {update}")
+
+
 class TopKRouting(torch.autograd.Function):
 
     @staticmethod
@@ -50,10 +75,14 @@ class TopKRouting(torch.autograd.Function):
         n_experts: int,
         topk: int,
         score_func: str,
-        router_bias: Optional[torch.Tensor],
-        bias_update_rate: Optional[float],
         scaling_factor: Optional[float],
-        load_balancing_type: Optional[str] = None
+        router_bias: Optional[torch.Tensor],
+        bias_update: Optional[str],
+        bias_update_rate: Optional[float],
+        router_bias_momentum: Optional[torch.Tensor],
+        smebu_scaling_factor: Optional[float],
+        smebu_momentum: Optional[float],
+        load_balancing_type: Optional[str]
     ):  # type: ignore
 
         world_size = get_model_parallel_world_size()
@@ -101,12 +130,17 @@ class TopKRouting(torch.autograd.Function):
             else:
                 raise ValueError(f"Unknown load balancing type: {load_balancing_type}.")
 
-        ctx.save_for_backward(x, weight, original_scores, indices, router_bias, tokens_per_expert)
+        ctx.save_for_backward(
+            x, weight, original_scores, indices, router_bias, router_bias_momentum, tokens_per_expert
+        )
         ctx.n_experts = n_experts
         ctx.topk = topk
         ctx.score_func = score_func
+        ctx.bias_update = bias_update
         ctx.bias_update_rate = bias_update_rate
         ctx.scaling_factor = scaling_factor
+        ctx.smebu_scaling_factor = smebu_scaling_factor
+        ctx.smebu_momentum = smebu_momentum
         ctx.load_balancing_type = load_balancing_type
 
         return scores, indices, tokens_per_expert, aux_loss
@@ -119,12 +153,15 @@ class TopKRouting(torch.autograd.Function):
         tokens_per_expert_grad,
         aux_loss_grad,
     ):  # type: ignore
-        x, weight, original_scores, indices, router_bias, tokens_per_expert = ctx.saved_tensors
+        x, weight, original_scores, indices, router_bias, router_bias_momentum, tokens_per_expert = ctx.saved_tensors
         n_experts = ctx.n_experts
         topk = ctx.topk
         score_func = ctx.score_func
+        bias_update = ctx.bias_update
         bias_update_rate = ctx.bias_update_rate
         scaling_factor = ctx.scaling_factor
+        smebu_scaling_factor = ctx.smebu_scaling_factor
+        smebu_momentum = ctx.smebu_momentum
         load_balancing_type = ctx.load_balancing_type
 
         bsz, seq_len, _ = x.shape
@@ -213,26 +250,30 @@ class TopKRouting(torch.autograd.Function):
                     tpe: torch.Tensor = tpe_copy,
                     bias: torch.Tensor = router_bias,
                     num_exp: int = n_experts,
+                    update: str = bias_update,
                     rate: float = bias_update_rate,
+                    bias_m: torch.Tensor = router_bias_momentum,
+                    smebu_f: float = smebu_scaling_factor,
+                    smebu_m: float = smebu_momentum
                 ) -> None:
                     with torch.no_grad():
                         group = get_hybrid_shard_data_parallel_group()
                         tpe, _ = all_reduce(
                             tpe, get_hybrid_shard_data_parallel_world_size(), group, async_op=False
                         )
-                        average_tokens = tpe.sum() / num_exp
-                        bias_update = torch.sign(average_tokens - tpe)
-                        bias.add_(bias_update, alpha=rate)
+                        update_router_bias(bias, tpe, num_exp, update, rate, bias_m, smebu_f, smebu_m)
 
                 torch.autograd.Variable._execution_engine.queue_callback(_sync_and_update_router_bias)
             else:
                 if handle_bias is not None:
                     handle_bias.wait()
-                average_tokens = tokens_per_expert.sum() / n_experts
-                bias_update = torch.sign(average_tokens - tokens_per_expert)
-                router_bias.add_(bias_update, alpha=bias_update_rate)
 
-        return x_grad, w_grad, None, None, None, None, None, None, None
+                update_router_bias(
+                    router_bias, tokens_per_expert, n_experts, bias_update, bias_update_rate,
+                    router_bias_momentum, smebu_scaling_factor, smebu_momentum
+                )
+
+        return x_grad, w_grad, None, None, None, None, None, None, None, None, None, None, None
 
 
 topk_routing = TopKRouting.apply
@@ -255,10 +296,12 @@ class TopKRouter(torch.nn.Module):
         in_features: int,
         num_experts: int,
         topk: int,
-        bias: bool = True,
-        bias_update_rate: Optional[float] = None,
         score_func: str = 'sigmoid',
         scaling_factor: Optional[float] = None,
+        bias_update: Optional[str] = None,
+        bias_update_rate: Optional[float] = None,
+        smebu_scaling_factor: Optional[float] = None,
+        smebu_momentum: Optional[float] = None,
         init_method: Callable[[torch.Tensor], torch.Tensor] = init.xavier_normal_,
     ) -> None:
         super(TopKRouter, self).__init__()
@@ -276,12 +319,19 @@ class TopKRouter(torch.nn.Module):
 
         self.input_size_per_partition = divide_and_check_no_remainder(in_features, world_size)
         self.weight = Parameter(torch.empty(self.num_experts, self.input_size_per_partition))
-        if bias:
+        if bias_update is not None:
             assert bias_update_rate is not None and bias_update_rate > 0.0, f"Invalid bias update rate: {bias_update_rate}"
             self.register_buffer('bias', torch.zeros(self.num_experts))
         else:
             self.register_buffer("bias", None)
+        if bias_update == "smebu":
+            self.register_buffer('bias_momentum', torch.zeros(self.num_experts))
+        else:
+            self.register_buffer('bias_momentum', None)
+        self.bias_update = bias_update
         self.bias_update_rate = bias_update_rate
+        self.smebu_scaling_factor = smebu_scaling_factor
+        self.smebu_momentum = smebu_momentum
 
         # Initialize weight.
         master_weight = torch.empty(num_experts, in_features, dtype=self.weight.dtype, requires_grad=False)
@@ -298,13 +348,18 @@ class TopKRouter(torch.nn.Module):
         self, x: torch.Tensor, load_balancing_type: Optional[str] = None
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         scores, indices, tokens_per_expert, aux_loss = topk_routing(
-            x, self.weight, self.num_experts, self.topk, self.score_func,
-            self.bias, self.bias_update_rate, self.scaling_factor, load_balancing_type
+            x, self.weight, self.num_experts, self.topk, self.score_func, self.scaling_factor,
+            self.bias, self.bias_update_rate, self.bias_momentum, self.smebu_scaling_factor,
+            self.smebu_momentum, load_balancing_type
         )
         return scores, indices, tokens_per_expert, aux_loss
 
     def extra_repr(self) -> str:
-        return 'in_features={} ({}), n_experts={}, topk={}, score_func={}, bias={}, scaling_factor={}'.format(
+        extra_str = 'in_features={} ({}), n_experts={}, topk={}, score_func={} ({}), bias={}'.format(
             self.in_features, self.input_size_per_partition, self.num_experts, self.topk,
-            self.score_func, self.bias is not None, self.scaling_factor,
+            self.score_func, self.scaling_factor, self.bias_update,
         )
+        if self.bias_update == "smebu":
+            extra_str = extra_str + f", smebu=({self.smebu_scaling_factor}, {self.smebu_momentum})"
+
+        return extra_str
