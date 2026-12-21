@@ -31,7 +31,7 @@ ROPE_BASE=500000
 LR_SCHD=wsd
 
 AUX="dot"
-MGMM='te'
+MGMM='torch'
 PERM='triton'
 
 SAVE=</path/to/dump_dir>

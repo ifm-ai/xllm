@@ -198,7 +198,7 @@ class ModelConf(Config):
     # MoE & MoVA
     num_values: int = 0  # Num of value projections available for routing to in MoVA. 0 means MoVA off. Requires using MoE as well when using MoVA.
     num_activated_values: int = 0  # Num of activated value projections per token (top-k) in MoVA
-    mova_backend: str = 'torch'  # sequential, nested, torch, or te
+    mova_backend: str = 'torch'  # sequential, nested, or torch
     num_experts: int = 0  # Num of experts to be routed in each MoE layer (not counting shared experts). 0 means using dense FFN
     num_activated_experts: int = 0  # Num of activated experts per token (top-k)
     num_shared_experts: int = 0  # Num of shared experts for each token, in addition to routed experts
@@ -208,7 +208,7 @@ class ModelConf(Config):
     moe_router_bias: bool = False  # Whether to include the router bias, only affects top-k selection.
     moe_router_bias_update_rate: Optional[float] = None  # Update rate for the router bias during backprop
     moe_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected experts. None means no scaling
-    moe_expert_backend: str = 'torch'  # sequential, nested, torch, or te
+    moe_expert_backend: str = 'torch'  # sequential, nested, or torch
     moe_permutation_backend: str = 'triton'  # Token permutation and unpermutation backend: torch or triton
     # CEMA
     cema_ndim: int = 16
@@ -289,8 +289,8 @@ class ModelConf(Config):
 
         assert self.causal_attn_backend in [None, "swift", "flash", 'xattn']
         assert self.sca_backend in ["swift", "flash", 'xattn']
-        assert self.mova_backend in ['sequential', 'nested', 'torch', 'te']
-        assert self.moe_expert_backend in ['sequential', 'nested', 'torch', 'te']
+        assert self.mova_backend in ['sequential', 'nested', 'torch']
+        assert self.moe_expert_backend in ['sequential', 'nested', 'torch']
         assert self.moe_permutation_backend in ['torch', 'triton']
         assert self.timenorm_backend in ['cub', 'lookback']
         assert self.causal_conv_backend in ['fla', 'triton']

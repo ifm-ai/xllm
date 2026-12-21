@@ -5,7 +5,7 @@ layer's backward. A layer's backward must not change it in place, or the layers 
 ones) get a scaled gradient. Each layer's router gradients from the summed loss are compared with the sum of
 the gradients from each layer's aux loss backpropagated alone, and with the unfused path on the same weights.
 
-Needs a GPU (te expert and value backends, flash attention): pytest tests/moe/test_fused_mova_aux_grad.py
+Needs a GPU (torch grouped_mm expert and value backends, flash attention): pytest tests/moe/test_fused_mova_aux_grad.py
 """
 import pytest
 import torch
@@ -39,7 +39,7 @@ def mova_stack():
         num_experts=16, num_activated_experts=4, num_shared_experts=1, expert_inter_dim=128,
         moe_router_score_func='sigmoid', moe_router_bias=True, moe_router_bias_update_rate=1e-3,
         moe_router_scaling_factor=2.5, apply_rmsnorm=True, layernorm_num_groups=2, rmsnorm_eps=1e-6,
-        causal_attn_backend='flash', fused_block=True, moe_expert_backend='te', mova_backend='te',
+        causal_attn_backend='flash', fused_block=True, moe_expert_backend='torch', mova_backend='torch',
         moe_permutation_backend='triton', init_mode='gaussian', init_std=0.02, recompute_q=True, recompute_v=True,
         recompute_fc1_out=True, recompute_fc3_out=True, recompute_router=False,
     )

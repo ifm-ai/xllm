@@ -113,14 +113,6 @@ def test(bsz: int, n_experts: int, d_in: int, d_out: int, transpose: bool, dtype
         torch.testing.assert_close(inp2_grad_pt, inp2_grad, rtol=rtol, atol=atol)
         print(f"B={bsz}, N={n_experts}, d=({d_in}, {d_out}), transpose={transpose}, dtype={dtype}: pass pytorch bwd test")
 
-        y_te = pytorch_mgmm_fwd(inp1, inp2, group_sizes, transpose, 'te')
-        inp1_grad_te, inp2_grad_te = pytorch_mgmm_bwd(y_grad, inp2, inp1, group_sizes, transpose, 'te')
-        torch.testing.assert_close(y_te, y_manual.to(pt_dtype), rtol=rtol, atol=atol)
-        print(f"B={bsz}, N={n_experts}, d=({d_in}, {d_out}), transpose={transpose}, dtype={dtype}: pass te fwd test")
-        torch.testing.assert_close(inp1_grad_te, inp1_grad, rtol=rtol, atol=atol)
-        torch.testing.assert_close(inp2_grad_te, inp2_grad, rtol=rtol, atol=atol)
-        print(f"B={bsz}, N={n_experts}, d=({d_in}, {d_out}), transpose={transpose}, dtype={dtype}: pass te bwd test")
-
 
 def main(seed: int, dtype: str):
     print(f"Initializing random seed to {seed}")
