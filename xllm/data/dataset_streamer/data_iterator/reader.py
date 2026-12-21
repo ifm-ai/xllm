@@ -106,8 +106,14 @@ class JSONLReader(Reader):
         }
 
     def open(self):
-        assert self.fpath.endswith(".jsonl") and os.path.isfile(self.fpath), f"Invalid jsonl file: {self.fpath}"
-        self.f = open(self.fpath, "rb")
+        assert self.fpath.endswith((".jsonl", ".jsonl.zst")) and os.path.isfile(self.fpath), f"Invalid jsonl file: {self.fpath}"
+        if self.fpath.endswith(".zst"):
+            # imported here: only compressed data needs zstandard
+            from xllm.data.dataset_streamer.data_iterator.seekable_zstd import SeekableZstdFile
+
+            self.f = SeekableZstdFile(self.fpath)
+        else:
+            self.f = open(self.fpath, "rb")
 
     def close(self):
         if self.f is not None:
