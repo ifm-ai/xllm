@@ -10,6 +10,7 @@ from .multihead_attention import MultiheadAttention
 from .causal_attention import repeat_kv
 from .moe import (
     NormalizedMoE,
+    NormalizedLatentMoE,
     MoVAttention,
     MovingAverageGatedMoVAttention,
     GatedChunkMoVAttention
@@ -26,6 +27,7 @@ __all__ = [
     "MovingAverageGatedMoVAttention",
     "NormalizedFeedForwardNetwork",
     "NormalizedMoE",
+    "NormalizedLatentMoE",
     "RotaryEmbedding",
     "apply_rotary_embeddings",
     "TimestepNorm",

@@ -204,6 +204,7 @@ class ModelConf(Config):
     num_shared_experts: int = 0  # Num of shared experts for each token, in addition to routed experts
     num_dense_layers: Optional[int] = None  # Number of initial dense layers. If None, defaults to 0 when MoE is enabled, otherwise to all layers.
     expert_inter_dim: int = 0  # Hidden dimension of the FFN in a single expert.
+    moe_latent_split: Optional[int] = None  # LatentMoE: routed experts run in a model_dim/split latent space, with split times the experts and top-k
     moe_router_score_func: str = 'sigmoid'  # sigmoid or softmax
     moe_router_bias: bool = False  # Whether to include the router bias, only affects top-k selection.
     moe_router_bias_update_rate: Optional[float] = None  # Update rate for the router bias during backprop
@@ -319,6 +320,12 @@ class ModelConf(Config):
                 assert self.moe_router_bias_update_rate > 0.0, f"Invalid MoE router bias update rate: {self.moe_router_bias_update_rate}"
         else:
             assert self.num_dense_layers is None
+
+        if self.moe_latent_split is not None:
+            assert self.num_experts > 0, "LatentMoE requires routed experts."
+            assert isinstance(self.moe_latent_split, int) and self.moe_latent_split > 1
+            assert self.model_dim % self.moe_latent_split == 0
+            assert (self.model_dim // self.moe_latent_split) % self.layernorm_num_groups == 0
 
         assert self.timenorm_num_groups <= 256
 

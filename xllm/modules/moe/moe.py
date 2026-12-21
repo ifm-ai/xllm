@@ -225,8 +225,3 @@ class NormalizedMoE(nn.Module):
             self.model_dim, self.inter_dim, self.n_experts, self.topk,
             self.n_shared_experts, self.init_mode, self.init_std
         )
-
-
-def moe_layer_ids(model: nn.Module) -> list[int]:
-    """Decoder layers that hold an MoE, read from the built (possibly FSDP-wrapped) model."""
-    return sorted(module.layer_id for module in model.modules() if isinstance(module, NormalizedMoE))
