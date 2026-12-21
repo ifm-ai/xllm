@@ -172,9 +172,6 @@ class MovingAverageGatedAttention(nn.Module):
             parallel_output=True,
             init_method=init_fn
         )
-        self.v_cema = MultiHeadComplexEMA(
-            vdim, ndim, cema_backend, True
-        )
 
         # qk-norm
         self.query_norm = GroupRMSNorm(
@@ -287,11 +284,6 @@ class MovingAverageGatedAttention(nn.Module):
         register_role(self.cema, 'theta', "hidden_vector")
         register_role(self.cema, 'gamma', "affine_vector")
 
-        register_role(self.v_cema, 'alpha', "hidden_vector")
-        register_role(self.v_cema, 'delta', "hidden_vector")
-        register_role(self.v_cema, 'theta', "hidden_vector")
-        register_role(self.v_cema, 'gamma', "affine_vector")
-
     def _receive_prev_count(self, x, bos_mask):
         bsz, seq_len, _ = x.size()
         context_rank = get_context_parallel_rank()
@@ -306,7 +298,7 @@ class MovingAverageGatedAttention(nn.Module):
         bsz, seq_len, _ = x.size()
         n_groups = self.timenorm.groups_per_partition
         ndim = self.cema.ndim
-        cdim = self.local_kv_heads * self.v_head_dim + self.local_mdim
+        cdim = self.local_mdim
         csize = self.chunk_size
         sdim = self.local_kv_heads * (self.head_dim * 3 + self.v_head_dim)
         adim = self.local_kv_heads * (self.head_dim * self.v_head_dim + self.head_dim + (self.head_dim if self.awm_forget_gate else 0))
@@ -318,10 +310,10 @@ class MovingAverageGatedAttention(nn.Module):
         return prev_tensor
 
     def _pack_prev_tensors(
-        self, prev_mean, prev_var, hx, hv, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
+        self, prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
     ):
         # B x D x N x 2 -> B x (D*N*2)
-        tensors = [prev_mean, prev_var, _c2r(hx).flatten(1), _c2r(hv).flatten(1)]
+        tensors = [prev_mean, prev_var, _c2r(hx).flatten(1)]
         k1 = prev_sk.flatten(1)
         k2 = prev_aqk.flatten(1)
         k3 = prev_akk.flatten(1)
@@ -344,20 +336,18 @@ class MovingAverageGatedAttention(nn.Module):
         vdim = self.v_head_dim
         ndim = self.cema.ndim
         cdim_x = self.local_mdim
-        cdim_v = n_kv_heads * vdim
         csize = self.chunk_size
         ksize = csize * n_kv_heads * kdim
         vsize = csize * n_kv_heads * vdim
         agsize = n_kv_heads * kdim if self.awm_forget_gate else 0
         msize = n_kv_heads * kdim * vdim
         lntsize = n_kv_heads * kdim
-        prev_mean, prev_var, hx, hv, prev_sk, prev_aqk, prev_akk, prev_v, mem, lnt, prev_ag = torch.split(
-            prev_tensor, [n_groups, n_groups, 2 * cdim_x * ndim, 2 * cdim_v * ndim,
+        prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, mem, lnt, prev_ag = torch.split(
+            prev_tensor, [n_groups, n_groups, 2 * cdim_x * ndim,
                           ksize, ksize, ksize, vsize, msize, lntsize, agsize],
             dim=-1
         )
         hx = _r2c(hx.view(bsz, cdim_x, ndim, 2))
-        hv = _r2c(hv.view(bsz, cdim_v, ndim, 2))
         prev_sk = prev_sk.view(bsz, csize, n_kv_heads, kdim).to(x)
         prev_aqk = prev_aqk.view(bsz, n_kv_heads, csize, kdim).to(x)
         prev_akk = prev_akk.view(bsz, n_kv_heads, csize, kdim).to(x)
@@ -365,7 +355,7 @@ class MovingAverageGatedAttention(nn.Module):
         mem = mem.view(bsz, n_kv_heads, kdim, vdim)
         lnt = lnt.view(bsz, n_kv_heads, kdim)
         prev_ag = prev_ag.view(bsz, n_kv_heads, kdim) if self.awm_forget_gate else None
-        return prev_mean, prev_var, hx, hv, prev_sk, prev_aqk, prev_akk, prev_v, mem, lnt, prev_ag
+        return prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, mem, lnt, prev_ag
 
     def forward(
         self,
@@ -388,21 +378,21 @@ class MovingAverageGatedAttention(nn.Module):
         if cache is not None:
             cache_sca, cache_awk, cache_norm, cache_cema = cache
             prev_count, prev_mean, prev_var = cache_norm
-            hx, hv = cache_cema
+            hx, _ = cache_cema
             prev_sk, prev_v, kv_count = cache_sca
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = cache_awk
         elif should_recv_from_prev():
             prev_count = self._receive_prev_count(res, bos_mask)
             prev_tensor = self._receive_prev_tensors(res)
             (
-                prev_mean, prev_var, hx, hv, prev_sk, prev_aqk, prev_akk,
+                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk,
                 prev_v, memory, log_norm_term, prev_ag
             ) = self._unpack_prev_tensors(res, prev_tensor)
             kv_count = None
             cache_sca, cache_awk, cache_norm, cache_cema = None, None, None, None
         else:
             prev_count, prev_mean, prev_var = None, None, None
-            hx, hv = None, None
+            hx = None
             prev_sk, prev_v, kv_count = None, None, None
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = None, None, None, None, None
             cache_sca, cache_awk, cache_norm, cache_cema = None, None, None, None
@@ -423,7 +413,6 @@ class MovingAverageGatedAttention(nn.Module):
 
         # calc V w. CEMA
         xv = F.silu(self.wv(x))
-        xv, hv = self.v_cema(xv, hv, bos_mask_curr)
 
         # B x L x D/TP
         mx = self.cema_norm(cema + res)
@@ -469,7 +458,7 @@ class MovingAverageGatedAttention(nn.Module):
 
         if cache is not None:
             cache_norm = (prev_count.detach(), prev_mean.detach(), prev_var.detach())
-            cache_cema = (hx.detach(), hv.detach())
+            cache_cema = (hx.detach(), None)
             prev_sk = prev_sk.detach()
             prev_v = prev_v.detach()
             prev_aqk = prev_aqk.detach()
@@ -489,7 +478,7 @@ class MovingAverageGatedAttention(nn.Module):
             if bos_mask is not None:
                 send_to_next_context_parallel_region(prev_count)
             prev_tensor = self._pack_prev_tensors(
-                prev_mean, prev_var, hx, hv, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
+                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
             )
             prev_tensor = send_to_next_context_parallel_region(prev_tensor)
             attn = attn + finite_zero_anchor(prev_tensor, attn)

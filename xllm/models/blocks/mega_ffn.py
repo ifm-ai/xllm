@@ -160,7 +160,7 @@ def mega_num_params(
 ):
     # MEGA
     mega_params = model_dim * (n_heads + n_kv_heads) * (head_dim + v_head_dim)
-    cdim = n_kv_heads * v_head_dim + model_dim
+    cdim = model_dim
     cema_params = cdim * cema_ndim * 4 + cdim
     # AWM forget gate
     if fgate:

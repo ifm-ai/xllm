@@ -195,9 +195,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             parallel_output=True,
             init_method=init_fn
         )
-        self.v_cema = MultiHeadComplexEMA(
-            vdim, ndim, cema_backend, True
-        )
 
         # qk-norm
         self.query_norm = GroupRMSNorm(
@@ -312,11 +309,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         register_role(self.cema, 'theta', "hidden_vector")
         register_role(self.cema, 'gamma', "affine_vector")
 
-        register_role(self.v_cema, 'alpha', "hidden_vector")
-        register_role(self.v_cema, 'delta', "hidden_vector")
-        register_role(self.v_cema, 'theta', "hidden_vector")
-        register_role(self.v_cema, 'gamma', "affine_vector")
-
     def forward(
         self,
         streams: Tensor,
@@ -339,21 +331,21 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         if cache is not None:
             cache_sca, cache_awk, cache_norm, cache_cema = cache
             prev_count, prev_mean, prev_var = cache_norm
-            hx, hv = cache_cema
+            hx, _ = cache_cema
             prev_sk, prev_v, kv_count = cache_sca
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = cache_awk
         elif should_recv_from_prev():
             prev_count = self._receive_prev_count(res, bos_mask)
             prev_tensor = self._receive_prev_tensors(res)
             (
-                prev_mean, prev_var, hx, hv, prev_sk, prev_aqk, prev_akk,
+                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk,
                 prev_v, memory, log_norm_term, prev_ag
             ) = self._unpack_prev_tensors(res, prev_tensor)
             kv_count = None
             cache_sca, cache_awk, cache_norm, cache_cema = None, None, None, None
         else:
             prev_count, prev_mean, prev_var = None, None, None
-            hx, hv = None, None
+            hx = None
             prev_sk, prev_v, kv_count = None, None, None
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = None, None, None, None, None
             cache_sca, cache_awk, cache_norm, cache_cema = None, None, None, None
@@ -389,9 +381,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         xv = F.silu(self.wv(permuted_sx, group_sizes))
         # permute xv
         xv = fused_permute_y(sorted_indices, xv, routing_scores, bsz, seq_len, self.topk, self.permutation_backend)
-
-        # v_cema
-        xv, hv = self.v_cema(xv, hv, bos_mask_curr)
 
         # B x L x D/TP
         mx = self.cema_norm(cema + res)
@@ -437,7 +426,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
 
         if cache is not None:
             cache_norm = (prev_count.detach(), prev_mean.detach(), prev_var.detach())
-            cache_cema = (hx.detach(), hv.detach())
+            cache_cema = (hx.detach(), None)
             prev_sk = prev_sk.detach()
             prev_v = prev_v.detach()
             prev_aqk = prev_aqk.detach()
@@ -457,7 +446,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             if bos_mask is not None:
                 send_to_next_context_parallel_region(prev_count)
             prev_tensor = self._pack_prev_tensors(
-                prev_mean, prev_var, hx, hv, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
+                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
             )
             prev_tensor = send_to_next_context_parallel_region(prev_tensor)
             attn = attn + finite_zero_anchor(prev_tensor, attn)
