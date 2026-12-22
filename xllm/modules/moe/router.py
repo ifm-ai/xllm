@@ -16,6 +16,7 @@ from xllm.distributed import (
     get_hybrid_shard_data_parallel_world_size
 )
 from xllm.distributed.utils import divide_and_check_no_remainder
+from xllm.optim.roles import register_role
 
 
 def all_reduce(x: torch.Tensor, world_size: int, group: torch.distributed.ProcessGroup, async_op: bool = False):
@@ -276,6 +277,7 @@ class TopKRouter(torch.nn.Module):
 
         self.input_size_per_partition = divide_and_check_no_remainder(in_features, world_size)
         self.weight = Parameter(torch.empty(self.num_experts, self.input_size_per_partition))
+        register_role(self, "weight", "router")
         if bias:
             assert bias_update_rate is not None and bias_update_rate > 0.0, f"Invalid bias update rate: {bias_update_rate}"
             self.register_buffer('bias', torch.zeros(self.num_experts))

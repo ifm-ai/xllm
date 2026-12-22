@@ -98,6 +98,38 @@ def test_causal_conv_uses_hidden_vector(bias):
     assert roles_lib.param_roles(conv) == {id(p): "hidden_vector" for p in conv.parameters()}
 
 
+@pytest.mark.parametrize("bias", [False, True])
+def test_topk_router_uses_router_role(bias, monkeypatch):
+    from xllm.modules.moe import router as router_mod
+
+    monkeypatch.setattr(router_mod, "get_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(router_mod, "get_model_parallel_world_size", lambda: 1)
+    router = router_mod.TopKRouter(
+        in_features=16,
+        num_experts=4,
+        topk=2,
+        bias=bias,
+        bias_update_rate=1e-3 if bias else None,
+    )
+    assert roles_lib.param_roles(router) == {id(router.weight): "router"}
+    cfg = OptimConf(
+        optimizer="adamw",
+        warmup=0,
+        adamw=AdamWConf(
+            lr=2e-3,
+            epsilon=1e-8,
+            weight_decay=0.1,
+            router=AdamWRoleConf(lr=1e-3, epsilon=4e-9, weight_decay=0.0),
+        ),
+    )
+    opt, _ = build_optimizer(router, cfg, 10, "fp32")
+    want = {"router": (1e-3, 4e-9, 0.0)}
+    assert_values(opt, want=want)
+    opt.param_groups[0].update(initial_lr=1.0, eps=1.0, weight_decay=1.0)
+    restore_optimizer_config(opt, cfg)
+    assert_values(opt, "initial_lr", want)
+
+
 def test_roles_are_the_adamw_config_fields():
     """ROLES and AdamWConf's role fields must not drift apart; Muon is not among them."""
     assert roles_lib.ROLES == tuple(AdamWConf().roles())
@@ -145,6 +177,7 @@ def test_without_roles_the_groups_are_unchanged(cpu_transport):
     (dict(readout=AdamWRoleConf(lr=-1.0)), "optim.adamw.readout.lr must be finite and >= 0"),
     (dict(embed=AdamWRoleConf(epsilon=0.0)), "optim.adamw.embed.epsilon must be finite and > 0"),
     (dict(final_norm=AdamWRoleConf(weight_decay=float("nan"))), "optim.adamw.final_norm.weight_decay"),
+    (dict(router=AdamWRoleConf(lr=-1.0)), "optim.adamw.router.lr must be finite and >= 0"),
 ])
 def test_invalid_values(role, match):
     with pytest.raises(ValueError, match=match):
