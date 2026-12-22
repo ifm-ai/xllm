@@ -225,4 +225,4 @@ class TimestepDecayNorm(nn.Module):
                'num_groups={num_groups} ({groups_per_partition}), ' \
                'betas=({beta1}, {beta2}), eps={eps}, backend={backend}, ' \
                'memory_efficient={memory_efficient}, ' \
-               'surprise_gain_control={surprise_gain_control}'.format(**self.__dict__)
+               'sgc={surprise_gain_control}'.format(**self.__dict__)
