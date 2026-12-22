@@ -97,6 +97,9 @@ def reload_config_and_tokenizer(ckpt_dir: Path, tokenizer_path: Optional[str] = 
     model_dict = dict(cfg["model"])
     if model_dict.pop("scale_emb", False):  # older checkpoints: scale_emb multiplied the embedding by sqrt(model_dim)
         model_dict["embed_multiplier"] = math.sqrt(model_dict["model_dim"])
+    for key in ("moe_expert_backend", "mova_backend"):
+        if model_dict.get(key) == "te":  # older checkpoints saved before vendored TE grouped GEMM was removed
+            model_dict[key] = "torch"
     model_cfg: ModelConf = ModelConf.from_dict(model_dict)
     model_cfg.fused_block = False
     model_cfg.init_mode = 'none'

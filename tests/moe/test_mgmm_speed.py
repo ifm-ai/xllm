@@ -69,7 +69,6 @@ def test(bsz: int, n_experts: int, d_in: int, d_out: int, transpose: bool, dtype
     test_mgmm(inp1, inp2, y_grad, group_sizes, transpose, 'sequential', epochs)
     test_mgmm(inp1, inp2, y_grad, group_sizes, transpose, 'torch', epochs)
     # test_mgmm(inp1, inp2, y_grad, group_sizes, transpose, 'nested', epochs)
-    test_mgmm(inp1, inp2, y_grad, group_sizes, transpose, 'te', epochs)
 
 
 def main(seed: int, dtype: str):

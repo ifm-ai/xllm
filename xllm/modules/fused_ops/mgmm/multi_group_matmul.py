@@ -7,7 +7,6 @@ from torch.autograd.function import FunctionCtx
 from .sequential_mgmm import _sequential_multi_group_matmul
 from .nested_mgmm import _nested_multi_group_matmul
 from .torch_mgmm import _torch_multi_group_matmul
-from .te_mgmm import _te_multi_group_matmul
 
 
 class MultiGroupMatMulFunc(torch.autograd.Function):
@@ -77,8 +76,6 @@ def _multi_group_matmul(inp1, inp2, inp3, group_sizes: List[int], transpose: boo
         return _nested_multi_group_matmul(inp1, inp2, inp3, group_sizes, transpose)
     elif backend == 'torch':
         return _torch_multi_group_matmul(inp1, inp2, inp3, group_sizes, transpose)
-    elif backend == 'te':
-        return _te_multi_group_matmul(inp1, inp2, inp3, group_sizes, transpose)
     else:
         raise ValueError(f"Unknown backend: {backend}.")
 

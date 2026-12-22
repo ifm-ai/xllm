@@ -46,21 +46,10 @@ CSRCS = [
     os.path.join(PATH, "xllm/csrc/ops/timestep_decay_norm_cub_kernel.cu"),
     os.path.join(PATH, "xllm/csrc/ops/timestep_decay_norm_lookback.cc"),
     os.path.join(PATH, "xllm/csrc/ops/timestep_decay_norm_lookback_kernel.cu"),
-    os.path.join(PATH, "xllm/csrc/transformer_engine/extensions/gemm.cpp"),
-    os.path.join(PATH, "xllm/csrc/transformer_engine/common.cpp"),
-    os.path.join(PATH, "xllm/csrc/transformer_engine/util.cpp"),
-    os.path.join(PATH, "xllm/csrc/transformer_engine/common/util/cuda_runtime.cpp"),
-    os.path.join(PATH, "xllm/csrc/transformer_engine/common/util/cuda_driver.cpp"),
-    os.path.join(PATH, "xllm/csrc/transformer_engine/common/transformer_engine.cpp"),
-    os.path.join(PATH, "xllm/csrc/transformer_engine/common/gemm/cublaslt_gemm.cu"),
-    os.path.join(PATH, "xllm/csrc/transformer_engine/common/util/multi_stream.cpp"),
-    os.path.join(PATH, "xllm/csrc/transformer_engine/common/swizzle/swizzle.cu"),
-    os.path.join(PATH, "xllm/csrc/transformer_engine/common/common.cu")
 ]
 
 INCLUDE_DIRS = [
     os.path.join(PATH, "xllm/csrc"),
-    os.path.join(PATH, "xllm/csrc/transformer_engine"),
 ]
 
 CXX_FLAGS = [
@@ -82,8 +71,6 @@ def main():
         version="1.2.0",
         license_files=[
             "LICENSE",
-            "xllm/csrc/transformer_engine/LICENSE",
-            "xllm/csrc/transformer_engine/NOTICE",
         ],
         ext_modules=[
             CUDAExtension("xllm_extension",

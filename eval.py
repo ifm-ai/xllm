@@ -15,6 +15,7 @@ from xllm.logger import initialize_logger
 from xllm.metrics.metric_logger import MetricLogger
 from xllm.configuration import Config, cfg_from_cli
 from xllm.reloading import reload_model
+from xllm.modules.fused_ops.mgmm.torch_mgmm import enable_cublaslt_grouped_gemm
 from xllm.distributed.slurm import is_master, get_global_rank
 from xllm.utils import setup_env, log_host, get_default_inference_half, mkdir
 
@@ -81,6 +82,7 @@ def main(eval_cfg: EvalConf):
     logger.info(model)
 
     torch.backends.cuda.matmul.allow_tf32 = True
+    enable_cublaslt_grouped_gemm()
 
     scores = execute_evals(
         model=model,

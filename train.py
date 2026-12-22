@@ -64,6 +64,7 @@ from xllm.metrics.metric_logger import MetricLogger, build_mlogger
 from xllm.metrics.health import HealthMetricCollector
 from xllm.modules.moe.moe import moe_layer_ids
 from xllm.modules.moe import mova_layer_ids
+from xllm.modules.fused_ops.mgmm.torch_mgmm import enable_cublaslt_grouped_gemm
 from xllm.configuration import cfg_from_cli
 try:
     import wandb
@@ -231,9 +232,10 @@ def main(cfg: TrainerConf):
                        "provenance": collect_provenance(cfg),
                    })
 
-    # random seed & enable tf32
+    # random seed & enable tf32 / cuBLASLt grouped GEMM
     manual_seed(cfg)
     torch.backends.cuda.matmul.allow_tf32 = True
+    enable_cublaslt_grouped_gemm()
 
     # setup batch size
     set_batch_size(cfg)
