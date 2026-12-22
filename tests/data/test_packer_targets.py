@@ -133,8 +133,8 @@ def _best_fit_lookups(seq_len, seed):
 
 
 def test_best_fit_finds_the_smallest_fitting_space_for_any_seq_len():
-    # seq_len + 1 leaves: a power of two seq_len worked before, others picked larger spaces than needed
-    for seq_len in (5, 200, 300, 1000, 1024, 6144):
+    # seq_len + 1 leaves: 7 and 1023 fill the leaf level exactly, 1024 needs one leaf more than a power of two
+    for seq_len in (5, 7, 200, 300, 1000, 1023, 1024, 6144):
         for seed in range(3):
             for found, expected in _best_fit_lookups(seq_len, seed):
                 assert found == expected, (seq_len, seed)
