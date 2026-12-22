@@ -127,9 +127,11 @@ class Expert(nn.Module):
     def forward(self, x: torch.Tensor, group_sizes: Union[Sequence[int], torch.Tensor]) -> torch.Tensor:
         """Run routed experts forward.
 
-        ``group_sizes`` may be a Python ``Sequence[int]`` (capture-time constant under CUDA Graph)
-        or a 1D integer CUDA / contiguous pinned CPU ``Tensor`` (read dynamically on replay;
-        pinned CPU sources must remain alive for the lifetime of any captured graph).
+        ``group_sizes`` may be a Python ``Sequence[int]`` or a 1D integer ``Tensor``.
+        Under CUDA Graph capture, live dynamic routing with CUDA or contiguous pinned CPU tensors
+        is supported on the SM90 MXFP8 path (pinned CPU sources must remain alive for the lifetime
+        of any captured graph); the fallback ``mgmm`` backends only accept capture-time-constant
+        Python sequences and reject tensor ``group_sizes`` during active capture.
         """
         if x.size(0) == 0:
             return _NoRows.apply(x, self.weight1, self.weight2, self.weight3)
@@ -150,7 +152,17 @@ class Expert(nn.Module):
             if self.backend == "mxfp8_sm90"
             else self.backend
         )
-        gs_list = group_sizes.tolist() if isinstance(group_sizes, torch.Tensor) else list(group_sizes)
+        if isinstance(group_sizes, torch.Tensor):
+            if x.is_cuda:
+                with torch.cuda.device(x.device):
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            "CUDA Graph capture with tensor `group_sizes` is only supported on the SM90 MXFP8 "
+                            f"path; fallback mgmm backend ({mgmm_backend!r}) requires a Python Sequence[int]."
+                        )
+            gs_list = group_sizes.tolist()
+        else:
+            gs_list = list(group_sizes)
         w1 = rearrange(self.weight1, '(n s) d -> n s d', n=self.n_local_experts)
         w2 = rearrange(self.weight2, '(n s) d -> n s d', n=self.n_local_experts)
         w3 = rearrange(self.weight3, '(n s) d -> n s d', n=self.n_local_experts)

@@ -676,6 +676,11 @@ class GroupRowParallelLinear(torch.nn.Module):
         return gather_from_model_parallel_region(self.weight.data, dim=1)
 
     def forward(self, input_: torch.Tensor, group_sizes: Union[Sequence[int], torch.Tensor]) -> torch.Tensor:  # type:ignore
+        """Run grouped row-parallel linear forward.
+
+        Live tensor ``group_sizes`` under CUDA Graph capture is supported on the SM90 MXFP8 path;
+        the fallback ``mgmm`` path requires a Python ``Sequence[int]`` and rejects tensors during capture.
+        """
         # Set up backprop all-reduce.
         if self.input_is_parallel:
             input_parallel = input_
@@ -706,7 +711,17 @@ class GroupRowParallelLinear(torch.nn.Module):
                 fallback_backend = "torch" if input_parallel.is_cuda else "sequential"
             else:
                 fallback_backend = self.backend
-            gs_list = group_sizes.tolist() if isinstance(group_sizes, torch.Tensor) else list(group_sizes)
+            if isinstance(group_sizes, torch.Tensor):
+                if input_parallel.is_cuda:
+                    with torch.cuda.device(input_parallel.device):
+                        if torch.cuda.is_current_stream_capturing():
+                            raise RuntimeError(
+                                "CUDA Graph capture with tensor `group_sizes` is only supported on the SM90 MXFP8 "
+                                f"path; fallback mgmm backend ({fallback_backend!r}) requires a Python Sequence[int]."
+                            )
+                gs_list = group_sizes.tolist()
+            else:
+                gs_list = list(group_sizes)
             w = rearrange(self.weight, '(n v) d -> n v d', n=self.num_groups)
             output_parallel = mgmm(input_parallel, w, gs_list, True, fallback_backend)
         if self.parallel_output:

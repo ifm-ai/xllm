@@ -522,7 +522,6 @@ def main(cfg: TrainerConf):
 
             rescale_grads(model, scale=step_scale)
             optimizer.step()
-            clear_sm90_act_qd_cache()
             scheduler.step()
             optimizer.zero_grad()
         finally:
