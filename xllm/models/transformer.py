@@ -7,7 +7,6 @@ from torch.utils.checkpoint import checkpoint
 
 from xllm.configuration import ConfStore
 from xllm.data.dataset_streamer.tokenizer import Tokenizer
-from xllm.modules.fused_ops import memory_efficient_dropout
 from xllm.modules.rotary_positional_embedding import RotaryEmbedding
 from xllm.modules.residual import build_residual_read, build_residual_write
 from xllm.modules.model_parallel import ParallelEmbedding
@@ -258,21 +257,24 @@ ConfStore["k2-horizon-moe-36B-a4B"] = ModelConf(arch='transformer', num_layers=4
                                                 num_heads=32, num_kv_heads=8, head_dim=128, rope_head_dim=128, rope_base=500000,
                                                 apply_attn_gate=True, attn_gate_func='softplus', ffn_hidden_dim=6144, swiglu=True,
                                                 num_experts=128, num_activated_experts=8, num_shared_experts=1, expert_inter_dim=768,
-                                                moe_router_score_func='sigmoid', moe_router_bias=True, moe_router_bias_update_rate=1e-3,
-                                                moe_router_scaling_factor=2.5, apply_rmsnorm=True, layernorm_num_groups=2, rmsnorm_eps=1e-6)
+                                                moe_router_type="topk", moe_router_score_func='sigmoid', moe_router_bias_update="sign",
+                                                moe_router_bias_update_rate=1e-3, moe_router_scaling_factor=2.5,
+                                                apply_rmsnorm=True, layernorm_num_groups=2, rmsnorm_eps=1e-6)
 
 ConfStore["k2-horizon-mova-36B-a4B"] = ModelConf(arch='transformer', num_layers=48, num_dense_layers=3, model_dim=2560,
                                                  num_heads=32, num_kv_heads=8, head_dim=128, rope_head_dim=128, rope_base=500000,
                                                  apply_attn_gate=True, attn_gate_func='softplus', ffn_hidden_dim=6144, swiglu=True,
-                                                 num_values=64, num_activated_values=4,
+                                                 num_values=64, num_activated_values=4, mova_router_type="topk",
                                                  num_experts=100, num_activated_experts=8, num_shared_experts=1, expert_inter_dim=768,
-                                                 moe_router_score_func='sigmoid', moe_router_bias=True, moe_router_bias_update_rate=1e-3,
-                                                 moe_router_scaling_factor=2.5, apply_rmsnorm=True, layernorm_num_groups=2, rmsnorm_eps=1e-6)
+                                                 moe_router_type="topk", moe_router_score_func='sigmoid', moe_router_bias_update="sign",
+                                                 moe_router_bias_update_rate=1e-3, moe_router_scaling_factor=2.5,
+                                                 apply_rmsnorm=True, layernorm_num_groups=2, rmsnorm_eps=1e-6)
 
 
 ConfStore["k2-horizon-375B-a23B"] = ModelConf(arch='transformer', num_layers=61, num_dense_layers=3, model_dim=6144,
                                               num_heads=48, num_kv_heads=8, head_dim=128, rope_head_dim=64, rope_base=500000,
                                               apply_attn_gate=False, ffn_hidden_dim=16384, swiglu=True,
                                               num_experts=192, num_activated_experts=8, num_shared_experts=1, expert_inter_dim=1792,
-                                              moe_router_score_func='sigmoid', moe_router_bias=True, moe_router_bias_update_rate=1e-3,
-                                              moe_router_scaling_factor=2.5, apply_rmsnorm=True, layernorm_num_groups=1, rmsnorm_eps=1e-6)
+                                              moe_router_type="topk", moe_router_score_func='sigmoid', moe_router_bias_update="sign",
+                                              moe_router_bias_update_rate=1e-3, moe_router_scaling_factor=2.5,
+                                              apply_rmsnorm=True, layernorm_num_groups=1, rmsnorm_eps=1e-6)
