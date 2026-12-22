@@ -149,7 +149,10 @@ def check_model_blocks():
     wo / FFN whole; experts one per expert, shared experts whole; MoVA's wv one per value and KV head."""
     import dataclasses
     from xllm.configuration import ConfStore
-    from xllm.models.blocks import GCABlock, GekkoBlock, GekkoMoEBlock, GekkoMoVABlock
+    from xllm.models.blocks import (
+        GekkoBlock, GekkoMoEBlock, GekkoMoVABlock,
+        HareBlock, HareMoEBlock, HareMoVABlock,
+    )
     from xllm.models.transformer import TransformerBlock, TransformerMoEBlock
 
     def expected(parent, attr, shape):
@@ -168,12 +171,14 @@ def check_model_blocks():
     # softdelta: since 3570f08 its forward raises NotImplementedError and it has no second key (wk not doubled)
     # and no forget logit (no wr unless apply_attn_gate), so it registers the same weights as softmax
     cases = [("k2-horizon-0.9B", TransformerBlock, {}, 7), ("k2-horizon-0.9B", TransformerBlock, {"attn_act_func": "softdelta"}, 7),
-             ("gekko-0.9B", GCABlock, {}, 8), ("gekko-0.9B", GCABlock, {"attn_act_func": "softdelta"}, 8),
-             ("gekko-4B", GCABlock, {}, 8), ("k2-horizon-moe-36B-a4B", TransformerMoEBlock, {}, 11),
-             ("gekko-0.9B", GekkoBlock, {}, 8), ("gekko-0.9B", GekkoMoEBlock, gekko_moe, 11),
-             ("gekko-0.9B", GekkoMoVABlock, gekko_moe | dict(num_values=4, num_activated_values=2), 11),
+             ("hybrid-gekko-0.9B", GekkoBlock, {}, 8), ("hybrid-gekko-0.9B", GekkoBlock, {"attn_act_func": "softdelta"}, 8),
+             ("hybrid-gekko-4B", GekkoBlock, {}, 8), ("k2-horizon-moe-36B-a4B", TransformerMoEBlock, {}, 11),
+             ("hybrid-gekko-0.9B", GekkoMoEBlock, gekko_moe, 11),
+             ("hybrid-gekko-0.9B", GekkoMoVABlock, gekko_moe | dict(num_values=4, num_activated_values=2), 11),
+             ("hybrid-hare-0.9B", HareBlock, {}, 8), ("hybrid-hare-0.9B", HareMoEBlock, gekko_moe, 11),
+             ("hybrid-hare-0.9B", HareMoVABlock, gekko_moe | dict(num_values=4, num_activated_values=2), 11),
              # v_head_dim != head_dim: wv's blocks must use v_head_dim (wrong on main before d0a7fbd)
-             ("gekko-0.9B", GekkoMoVABlock, gekko_moe | dict(num_values=4, num_activated_values=2, v_head_dim=128),
+             ("hybrid-hare-0.9B", HareMoVABlock, gekko_moe | dict(num_values=4, num_activated_values=2, v_head_dim=128),
               11)]
     for name, cls, overrides, n_registered in cases:
         block = cls(dataclasses.replace(ConfStore[name], **overrides), layer_id=0)
