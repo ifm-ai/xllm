@@ -434,20 +434,22 @@ class GatedChunkMoVAttention(GatedChunkAttention):
         # B x L x D
         mx = gather_copy_model_parallel_region(x)
 
-        # B x L x Q/TP
-        xq, conv_state_q = self.q_conv(
-            self.wq(mx), conv_state_q, bos_mask_curr, output_final_state, deterministic
-        )
-        # B x L x K/TP
-        xk, conv_state_k = self.k_conv(
-            self.wk(mx), conv_state_k, bos_mask_curr, output_final_state, deterministic
-        )
+        from .mxfp8_sm90 import sm90_act_qd_dedup_scope
+        with sm90_act_qd_dedup_scope(mx):
+            # B x L x Q/TP
+            xq, conv_state_q = self.q_conv(
+                self.wq(mx), conv_state_q, bos_mask_curr, output_final_state, deterministic
+            )
+            # B x L x K/TP
+            xk, conv_state_k = self.k_conv(
+                self.wk(mx), conv_state_k, bos_mask_curr, output_final_state, deterministic
+            )
 
-        # qk-norm
-        sq = self.query_norm(xq)
-        sk = self.key_norm(xk)
+            # qk-norm
+            sq = self.query_norm(xq)
+            sk = self.key_norm(xk)
 
-        r = self.wr(mx)
+            r = self.wr(mx)
         if self.attn_gate_fn == "silu":
             r = F.silu(r)
         elif self.attn_gate_fn == "softplus":

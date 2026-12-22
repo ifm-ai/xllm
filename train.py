@@ -442,6 +442,7 @@ def main(cfg: TrainerConf):
 
         last_nw += y.nelement()
 
+        step_scale = state.scale
         try:
             if enable_health:
                 health_collector.begin_step(state.step + 1)
@@ -470,20 +471,20 @@ def main(cfg: TrainerConf):
                 train_loss = train_loss + cfg.moe_aux_loss_coeff * aux_loss
 
             if cfg.loss_rescaling:
-                train_loss = state.scale * train_loss
+                train_loss = step_scale * train_loss
 
             train_loss.backward()
             if enable_health:
-                health_collector.record_matrix_norms(model, gradient_scale=state.scale)
+                health_collector.record_matrix_norms(model, gradient_scale=step_scale)
 
             # grad clip
             s_clip = timer()
             timings.forward_backward += s_clip - s_fwd_bwd
 
-            clip_max_norm = cfg.optim.clip * state.scale
+            clip_max_norm = cfg.optim.clip * step_scale
             grad_norm = clip_grad_norm_(fsdp_module=model, max_norm=clip_max_norm)
 
-            # update scale / status
+            # update scale / status (new scale takes effect on the next step)
             overflow = False
             if cfg.loss_rescaling:
                 # detect inf and nan
@@ -501,13 +502,12 @@ def main(cfg: TrainerConf):
                     state.scale *= 2
                     state.scale_updates += 1
             else:
-                assert state.scale == 1.0
+                assert step_scale == 1.0
 
             if overflow:
                 logger.warning('Overflow detected, setting loss scale to: ' + str(state.scale))
                 # drop the overflowed gradients: the next backward would add to them
                 optimizer.zero_grad()
-                clear_sm90_act_qd_cache()
                 continue
 
             # update step
@@ -520,14 +520,13 @@ def main(cfg: TrainerConf):
             s_optimize = timer()
             timings.grad_clip += s_optimize - s_clip
 
-            rescale_grads(model, scale=state.scale)
+            rescale_grads(model, scale=step_scale)
             optimizer.step()
             clear_sm90_act_qd_cache()
             scheduler.step()
             optimizer.zero_grad()
-        except Exception:
+        finally:
             clear_sm90_act_qd_cache()
-            raise
 
         # logging
         s_logging = timer()
@@ -561,7 +560,7 @@ def main(cfg: TrainerConf):
                 "max_aux_loss": reduce_scalar(aux_loss, op='max'),
             })
         optim_metrics.update({
-            "g_norm": grad_norm / state.scale,
+            "g_norm": grad_norm / step_scale,
             "clip_cumulative": state.clip_cumulative,
             "n_tokens": n_tokens,
         })

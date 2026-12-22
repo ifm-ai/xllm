@@ -173,6 +173,12 @@ class FullyShardedDataParallel(FSDP):
 
         assert self.data_parallel_world_size % self.world_size == 0
 
+        from .wrap import _bind_fsdp_owner_refs
+
+        for submod in self.modules():
+            if isinstance(submod, FSDP):
+                _bind_fsdp_owner_refs(submod)
+
     def extra_repr(self) -> str:
         replicas = self.data_parallel_world_size // self.world_size
         repr = (

@@ -347,54 +347,56 @@ class MultiheadAttention(nn.Module):
         if not self.norm.gather_input:
             x = gather_copy_model_parallel_region(x)
 
-        # B x L x D
-        xq = self.wq(x)
-        xk = self.wk(x)
-        xv = self.wv(x)
+        from xllm.modules.moe.mxfp8_sm90 import sm90_act_qd_dedup_scope
+        with sm90_act_qd_dedup_scope(x):
+            # B x L x D
+            xq = self.wq(x)
+            xk = self.wk(x)
+            xv = self.wv(x)
 
-        # causal convs on QKV
-        if self.causal_conv:
-            if bos_mask is not None:
-                curr = bos_mask.shape[1] - seq_len
-                bos_mask_curr = bos_mask[:, curr:]
+            # causal convs on QKV
+            if self.causal_conv:
+                if bos_mask is not None:
+                    curr = bos_mask.shape[1] - seq_len
+                    bos_mask_curr = bos_mask[:, curr:]
+                else:
+                    bos_mask_curr = None
+
+                output_final_state = cache_conv is not None or should_send_to_next()
+                # B x L x Q/TP
+                xq, conv_state_q = self.q_conv(
+                    xq, conv_state_q, bos_mask_curr, output_final_state, deterministic
+                )
+                # B x L x K/TP
+                xk, conv_state_k = self.k_conv(
+                    xk, conv_state_k, bos_mask_curr, output_final_state, deterministic
+                )
+                # B x L x V/TP
+                xv, conv_state_v = self.v_conv(
+                    xv, conv_state_v, bos_mask_curr, output_final_state, deterministic
+                )
+
+                if cache is not None:
+                    cache_conv = (conv_state_q.detach(), conv_state_k.detach(), conv_state_v.detach())
+                elif should_send_to_next():
+                    prev_tensor = self._pack_prev_tensors(conv_state_q, conv_state_k, conv_state_v)
+                    prev_tensor = send_to_next_context_parallel_region(prev_tensor)
+                    xv = xv + finite_zero_anchor(prev_tensor, xv)
+
+            if self.qknorm:
+                xq = self.query_norm(xq)
+                xk = self.key_norm(xk)
+
+            if self.apply_attn_gate:
+                r = self.wr(x)
+                if self.attn_gate_fn == "silu":
+                    r = F.silu(r)
+                elif self.attn_gate_fn == "softplus":
+                    r = F.softplus(r, beta=math.log(2))
+                else:
+                    raise ValueError(f"Unknown attention gate function {self.attn_gate_fn}")
             else:
-                bos_mask_curr = None
-
-            output_final_state = cache_conv is not None or should_send_to_next()
-            # B x L x Q/TP
-            xq, conv_state_q = self.q_conv(
-                xq, conv_state_q, bos_mask_curr, output_final_state, deterministic
-            )
-            # B x L x K/TP
-            xk, conv_state_k = self.k_conv(
-                xk, conv_state_k, bos_mask_curr, output_final_state, deterministic
-            )
-            # B x L x V/TP
-            xv, conv_state_v = self.v_conv(
-                xv, conv_state_v, bos_mask_curr, output_final_state, deterministic
-            )
-
-            if cache is not None:
-                cache_conv = (conv_state_q.detach(), conv_state_k.detach(), conv_state_v.detach())
-            elif should_send_to_next():
-                prev_tensor = self._pack_prev_tensors(conv_state_q, conv_state_k, conv_state_v)
-                prev_tensor = send_to_next_context_parallel_region(prev_tensor)
-                xv = xv + finite_zero_anchor(prev_tensor, xv)
-
-        if self.qknorm:
-            xq = self.query_norm(xq)
-            xk = self.key_norm(xk)
-
-        if self.apply_attn_gate:
-            r = self.wr(x)
-            if self.attn_gate_fn == "silu":
-                r = F.silu(r)
-            elif self.attn_gate_fn == "softplus":
-                r = F.softplus(r, beta=math.log(2))
-            else:
-                raise ValueError(f"Unknown attention gate function {self.attn_gate_fn}")
-        else:
-            r = None
+                r = None
 
         # B x L x (H*S)
         attn, cache_attn = self.causal_attention(

@@ -21,7 +21,7 @@ from xllm.modules.moe import mxfp8_sm90 as sm90
 
 
 def _is_supported_cuda_gpu() -> bool:
-    return torch.cuda.is_available() and int(torch.cuda.get_device_capability()[0]) >= 8
+    return torch.cuda.is_available() and tuple(torch.cuda.get_device_capability()) >= (8, 9)
 
 
 def _parity_metrics(a: torch.Tensor, b: torch.Tensor) -> Tuple[float, float, float]:
@@ -386,10 +386,21 @@ def test_sm90_gating_opt_out_and_allow_any_cuda(monkeypatch):
         assert sm90.sm90_mxfp8_available(allow_any_cuda=True) is True
         assert mp_layers.mxfp8_fake_quant_linear_available() is True
 
-    # Mock pre-Ampere (CC == 7.0) -> unsupported
-    monkeypatch.setattr(sm90, "_cuda_compute_capability", lambda device=None: (7, 0))
+    # Mock Ada (CC == 8.9): native fp8e4nv supported -> allow_any_cuda=True, quack (SM90+) gated off
+    monkeypatch.setattr(sm90, "_cuda_compute_capability", lambda device=None: (8, 9))
     assert sm90.sm90_mxfp8_available() is False
-    assert sm90.sm90_mxfp8_available(allow_any_cuda=True) is False
+    if sm90.triton is not None:
+        assert sm90.sm90_mxfp8_available(allow_any_cuda=True) is True
+        assert mp_layers.mxfp8_fake_quant_linear_available() is True
+    assert sm90._can_use_quack_sm90_bf16() is False
+
+    # Mock Ampere SM80/SM86 and pre-Ampere SM70 -> unsupported (no native fp8e4nv conversion)
+    for bad_cap in ((8, 0), (8, 6), (7, 0)):
+        monkeypatch.setattr(sm90, "_cuda_compute_capability", lambda device=None, c=bad_cap: c)
+        assert sm90.sm90_mxfp8_available() is False
+        assert sm90.sm90_mxfp8_available(allow_any_cuda=True) is False
+        assert mp_layers.mxfp8_fake_quant_linear_available() is False
+        assert sm90._can_use_quack_sm90_bf16() is False
 
     # WGMMA backend selector
     monkeypatch.setenv("XLLM_SM90_MXFP8_GEMM_BACKEND", "wgmma")
@@ -909,14 +920,39 @@ def test_b300_golden_silicon_parity_cuda():
     vw1 = vg["w1"].to(dev).requires_grad_(True)
     vy = sm90.sm90_mxfp8_tanh_gelu_mlp_fn(vx, vw0, vw1)
     vy.backward(vg["dy"].to(dev))
-    for lbl, got, ref in (
-        ("y", vy, vg["y"].to(dev)),
-        ("dx", vx.grad, vg["dx"].to(dev)),
-        ("dw0", vw0.grad, vg["dw0"].to(dev)),
-        ("dw1", vw1.grad, vg["dw1"].to(dev)),
+    # Cross-check against B300 golden fixture (captured with BF16 post/dpre intermediates in
+    # mxfp8_vision.py; FP32-direct bwd quant avoids double-rounding flips on E4M3 midpoints /
+    # power-of-2 scale thresholds, so dx/dw0 allow max_rel < 0.05 vs legacy BF16 fixture while
+    # maintaining strict cos > 0.9999, and we additionally assert cos > 0.99999 & rel < 0.02 vs FP32 ref).
+    for lbl, got, ref, rel_lim in (
+        ("y", vy, vg["y"].to(dev), 0.02),
+        ("dx", vx.grad, vg["dx"].to(dev), 0.05),
+        ("dw0", vw0.grad, vg["dw0"].to(dev), 0.05),
+        ("dw1", vw1.grad, vg["dw1"].to(dev), 0.02),
     ):
         max_abs, max_rel, cos = _parity_metrics(got, ref)
-        assert cos > 0.9999 and max_rel < 0.02, f"vision_mlp.{lbl}: max_abs={max_abs} rel={max_rel} cos={cos}"
+        assert cos > 0.9999 and max_rel < rel_lim, f"vision_mlp.{lbl}: max_abs={max_abs} rel={max_rel} cos={cos}"
+    # Exact FP32-direct reference parity on the same vision_mlp fixture tensors
+    w0_q = _qd_weight_ref(vg["w0"].unsqueeze(0), True, -1).squeeze(0)
+    w1_q = _qd_weight_ref(vg["w1"].unsqueeze(0), True, -1).squeeze(0)
+    pre_ref = (_qd_1x32_row_ref(vg["x"]) @ w0_q.t()).to(torch.bfloat16)
+    pre_f = pre_ref.float().detach().requires_grad_(True)
+    post_f = F.gelu(pre_f, approximate="tanh")
+    y_ref_v = (_qd_1x32_row_ref(post_f.detach()) @ w1_q.t()).to(torch.bfloat16)
+    dpost_ref = (_qd_1x32_row_ref(vg["dy"]) @ w1_q).to(torch.bfloat16)
+    post_f.backward(dpost_ref.float())
+    dpre_f = pre_f.grad.detach()
+    dx_ref_v = (_qd_1x32_row_ref(dpre_f) @ w0_q).to(torch.bfloat16)
+    dw1_ref_v = (_qd_1x32_col_ref(vg["dy"]).t() @ _qd_1x32_col_ref(post_f.detach())).to(torch.bfloat16)
+    dw0_ref_v = (_qd_1x32_col_ref(dpre_f).t() @ _qd_1x32_col_ref(vg["x"])).to(torch.bfloat16)
+    for lbl, got, ref in (
+        ("y", vy, y_ref_v.to(dev)),
+        ("dx", vx.grad, dx_ref_v.to(dev)),
+        ("dw0", vw0.grad, dw0_ref_v.to(dev)),
+        ("dw1", vw1.grad, dw1_ref_v.to(dev)),
+    ):
+        max_abs, max_rel, cos = _parity_metrics(got, ref)
+        assert cos > 0.99999 and max_rel < 0.02, f"vision_mlp_fp32ref.{lbl}: max_abs={max_abs} rel={max_rel} cos={cos}"
 
     # 6. edge_cases
     ec = g["edge_cases"]

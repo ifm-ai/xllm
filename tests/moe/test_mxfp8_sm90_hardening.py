@@ -38,7 +38,7 @@ from xllm.modules.moe import mxfp8_sm90 as sm90
 
 
 def _is_supported_cuda_gpu() -> bool:
-    return torch.cuda.is_available() and int(torch.cuda.get_device_capability()[0]) >= 8
+    return torch.cuda.is_available() and tuple(torch.cuda.get_device_capability()) >= (8, 9)
 
 
 def _find_free_port() -> int:
@@ -50,15 +50,14 @@ def _find_free_port() -> int:
 def _ref_e8m0_rceil_u8(max_abs_f32: torch.Tensor) -> torch.Tensor:
     m = max_abs_f32.to(torch.float32)
     nf = ~torch.isfinite(m)
-    is_zero = m == 0.0
     safe_m = torch.where(nf, torch.zeros_like(m), m)
     ratio_i32 = (safe_m / 448.0).contiguous().view(torch.int32)
-    exp_b = (ratio_i32 >> 23) & 0xFF
-    has_frac = (ratio_i32 & 0x7FFFFF) != 0
-    sb = exp_b + has_frac.to(torch.int32)
-    pos_fin = (~nf) & (~is_zero)
-    sb = torch.where(pos_fin & (sb < 1), torch.ones_like(sb), sb)
-    sc = torch.clamp(sb, max=255).to(torch.uint8)
+    sb = torch.where(
+        ratio_i32 <= 0x00400000,
+        torch.zeros_like(ratio_i32),
+        (ratio_i32 + 0x007FFFFF) >> 23,
+    )
+    sc = torch.clamp(sb, max=254).to(torch.uint8)
     return torch.where(nf, torch.full_like(sc, 255), sc)
 
 
@@ -74,9 +73,13 @@ def _ref_qd_blocks(blocks: torch.Tensor, reduce_dims: tuple[int, ...]):
     sc_u8 = torch.where(has_nf, torch.full_like(sc_u8, 255), sc_u8)
 
     s_i32 = sc_u8.to(torch.int32)
-    eff = torch.where(s_i32 == 0, torch.ones_like(s_i32), s_i32)
-    scale_q = (eff << 23).view(torch.float32)
-    scaled = torch.clamp(f / scale_q, min=-448.0, max=448.0)
+    inv_bits = torch.where(
+        s_i32 == 255,
+        torch.zeros_like(s_i32),
+        torch.where(s_i32 == 254, torch.full_like(s_i32, 0x00400000), (254 - s_i32) << 23),
+    )
+    inv_scale = inv_bits.view(torch.float32)
+    scaled = torch.clamp(f * inv_scale, min=-448.0, max=448.0)
     scaled = torch.where(nf, torch.full_like(scaled, float("nan")), scaled)
     q_u8 = scaled.to(torch.float8_e4m3fn).view(torch.uint8)
     q_u8 = torch.where(nf, torch.full_like(q_u8, 0x7F), q_u8)
@@ -203,11 +206,44 @@ def test_should_cache_mxfp8_weight_real_fsdp2_cuda():
             h.remove()
             assert seen == {"block": expected_cache, "child": expected_cache}
 
-        # Direct fully_shard without wrap(): child has DTensor parameter outside forward -> fail closed!
+        # Direct fully_shard without wrap(): child fails closed BOTH outside AND inside forward!
         direct_block = nn.Sequential(nn.Linear(64, 64, bias=False).cuda().bfloat16())
         fully_shard(direct_block, mesh=mesh, reshard_after_forward=True)
         assert sm90.should_cache_mxfp8_weight(direct_block, True) is False
         assert sm90.should_cache_mxfp8_weight(direct_block[0], True) is False
+        seen_direct = {}
+        h_dir = direct_block[0].register_forward_hook(
+            lambda _m, _i, _o: seen_direct.update(child=sm90.should_cache_mxfp8_weight(direct_block[0], True))
+        )
+        _ = direct_block(torch.randn(32, 64, device="cuda", dtype=torch.bfloat16))
+        h_dir.remove()
+        assert seen_direct == {"child": False}
+
+        # Raw FSDP1 (both use_orig_params=False and True): child fails closed BOTH outside AND inside forward!
+        from torch.distributed.fsdp import FullyShardedDataParallel as RawFSDP1, ShardingStrategy
+        for use_orig in (False, True):
+            raw_m = nn.Sequential(nn.Linear(64, 64, bias=False).cuda().bfloat16())
+            raw_fsdp = RawFSDP1(raw_m, use_orig_params=use_orig, sharding_strategy=ShardingStrategy.FULL_SHARD)
+            raw_child = raw_fsdp._fsdp_wrapped_module[0]
+            assert sm90.should_cache_mxfp8_weight(raw_child, True) is False
+            seen_f1 = {}
+            h_f1 = raw_child.register_forward_hook(
+                lambda _m, _i, _o: seen_f1.update(child=sm90.should_cache_mxfp8_weight(raw_child, True))
+            )
+            _ = raw_fsdp(torch.randn(32, 64, device="cuda", dtype=torch.bfloat16))
+            h_f1.remove()
+            assert seen_f1 == {"child": False}
+
+            # With owner bound: FULL_SHARD -> False, SHARD_GRAD_OP -> True, cpu_offload -> False
+            _bind_fsdp_owner_refs(raw_fsdp)
+            raw_fsdp.sharding_strategy = ShardingStrategy.FULL_SHARD
+            assert sm90.should_cache_mxfp8_weight(raw_fsdp, True) is False
+            assert sm90.should_cache_mxfp8_weight(raw_child, True) is False
+            raw_fsdp.sharding_strategy = ShardingStrategy.SHARD_GRAD_OP
+            assert sm90.should_cache_mxfp8_weight(raw_fsdp, True) is True
+            assert sm90.should_cache_mxfp8_weight(raw_child, True) is True
+            raw_fsdp.cpu_offload = SimpleNamespace(offload_params=True)
+            assert sm90.should_cache_mxfp8_weight(raw_child, True) is False
     finally:
         if inited_here and dist.is_initialized():
             dist.destroy_process_group()
@@ -268,18 +304,8 @@ def test_train_py_clears_sm90_act_qd_cache_at_all_boundaries():
                 found_opt_clear = True
     assert found_opt_clear
 
-    # 3. Cleared on overflow skip before continue
-    found_overflow_clear = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "overflow":
-            has_clear = any(isinstance(st, ast.Expr) and _is_clear_call(st.value) for st in node.body)
-            has_continue = any(isinstance(st, ast.Continue) for st in node.body)
-            if has_clear and has_continue:
-                found_overflow_clear = True
-    assert found_overflow_clear
-
-    # 4. Cleared on step exception before re-raising
-    found_exc_clear = False
+    # 3 & 4. Step try..finally clears cache on overflow continue, Exception, and KeyboardInterrupt/BaseException
+    found_step_finally_clear = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Try):
             has_opt_step = any(
@@ -292,12 +318,9 @@ def test_train_py_clears_sm90_act_qd_cache_at_all_boundaries():
                 for n in ast.walk(stmt)
             )
             if has_opt_step:
-                for handler in node.handlers:
-                    has_clear = any(isinstance(st, ast.Expr) and _is_clear_call(st.value) for st in handler.body)
-                    has_reraise = any(isinstance(st, ast.Raise) and st.exc is None for st in handler.body)
-                    if has_clear and has_reraise:
-                        found_exc_clear = True
-    assert found_exc_clear
+                if any(isinstance(st, ast.Expr) and _is_clear_call(st.value) for st in node.finalbody):
+                    found_step_finally_clear = True
+    assert found_step_finally_clear
 
     # 5. Cleared in finally of sync eval
     found_eval_clear = False
@@ -320,81 +343,133 @@ def test_train_py_clears_sm90_act_qd_cache_at_all_boundaries():
     idx_bwd = train_src.index("train_loss.backward()")
     assert "clear_sm90_act_qd_cache" not in train_src[idx_fwd:idx_bwd]
 
+    # 7. Loss scale is snapshotted before backward and used consistently for unscaling & g_norm logging
+    assert "step_scale = state.scale" in train_src
+    assert "rescale_grads(model, scale=step_scale)" in train_src
+    assert '"g_norm": grad_norm / step_scale' in train_src
+    assert "rescale_grads(model, scale=state.scale)" not in train_src
+
 
 # =============================================================================
 # 3. _SM90_ACT_QD_CACHE Hardening (Storage Reuse, Offset, Lock, Inference, Atexit)
 # =============================================================================
 
 
-@pytest.mark.skipif(not _is_supported_cuda_gpu(), reason="requires CUDA GPU with CC >= 8")
+@pytest.mark.skipif(not _is_supported_cuda_gpu(), reason="requires CUDA GPU with CC >= 8.9")
 def test_act_qd_cache_dedup_aliasing_step_clear_and_lock_cuda(monkeypatch):
     dev = torch.device("cuda:0")
     sm90.clear_sm90_act_qd_cache()
 
-    # Sibling projections share cache within step
     calls = 0
     orig_qd = sm90.quant_dequant_1x32_row_bf16
 
-    def _spy(t):
+    def _spy(t, **kw):
         nonlocal calls
         calls += 1
-        return orig_qd(t)
+        return orig_qd(t, **kw)
 
     monkeypatch.setattr(sm90, "quant_dequant_1x32_row_bf16", _spy)
     x = torch.randn((64, 64), device=dev, dtype=torch.bfloat16)
-    out1 = sm90._quant_dequant_e1_row_dedup(x, owner_hint=x)
-    out2 = sm90._quant_dequant_e1_row_dedup(x, owner_hint=x)
-    assert calls == 1 and out1.data_ptr() == out2.data_ptr()
 
-    # Different storage_offset slice must NOT alias
+    # Outside dedup scope: ZERO caching (prevents stale CUDA Graph replay hits)
+    _ = sm90._quant_dequant_e1_row_dedup(x, owner_hint=x)
+    _ = sm90._quant_dequant_e1_row_dedup(x, owner_hint=x)
+    assert calls == 2
+
+    # Inside sm90_act_qd_dedup_scope(x): sibling projections share one quant-dequant, then clear on exit!
+    calls = 0
+    with sm90.sm90_act_qd_dedup_scope(x):
+        out1 = sm90._quant_dequant_e1_row_dedup(x, owner_hint=x)
+        out2 = sm90._quant_dequant_e1_row_dedup(x, owner_hint=x)
+        assert calls == 1 and out1.data_ptr() == out2.data_ptr()
+        # Unrelated tensor inside scope(x) is not cached
+        y_other = torch.randn((64, 64), device=dev, dtype=torch.bfloat16)
+        _ = sm90._quant_dequant_e1_row_dedup(y_other, owner_hint=y_other)
+        _ = sm90._quant_dequant_e1_row_dedup(y_other, owner_hint=y_other)
+        assert calls == 3
+    assert len(sm90._SM90_ACT_QD_ACTIVE_SCOPES) == 0
+
+    # Different storage_offset slices inside scope must NOT alias
     big = torch.randn((128, 64), device=dev, dtype=torch.bfloat16)
     s0 = big[:64]
     s1 = big[64:]
     calls = 0
-    o0 = sm90._quant_dequant_e1_row_dedup(s0, owner_hint=s0)
-    o1 = sm90._quant_dequant_e1_row_dedup(s1, owner_hint=s1)
+    with sm90.sm90_act_qd_dedup_scope(big):
+        o0 = sm90._quant_dequant_e1_row_dedup(s0, owner_hint=s0)
+        o1 = sm90._quant_dequant_e1_row_dedup(s1, owner_hint=s1)
     assert calls == 2 and not torch.equal(o0, o1)
 
-    # Storage resize_(0) -> resize_(N) + step-boundary clear_sm90_act_qd_cache() prevents stale hit
+    # CUDA Graph replay mutating static output buffer (without bumping _version) MUST NOT return stale cache!
+    src = torch.ones((64, 64), device=dev, dtype=torch.bfloat16)
+    graph_out = torch.empty_like(src)
+    w_eye = torch.eye(64, device=dev, dtype=torch.bfloat16)
+    g_rep = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_rep):
+        graph_out.copy_(src)
+    g_rep.replay()
+    torch.cuda.synchronize()
+    y_r1 = sm90.sm90_mxfp8_linear_fn(graph_out, w_eye, use_32x32_weights=True)
+    with sm90.sm90_act_qd_dedup_scope(graph_out):
+        y_r1s = sm90.sm90_mxfp8_linear_fn(graph_out, w_eye, use_32x32_weights=True)
+    assert torch.equal(y_r1, y_r1s)
+    src.fill_(3.0)
+    g_rep.replay()
+    torch.cuda.synchronize()
+    y_r2 = sm90.sm90_mxfp8_linear_fn(graph_out, w_eye, use_32x32_weights=True)
+    with sm90.sm90_act_qd_dedup_scope(graph_out):
+        y_r2s = sm90.sm90_mxfp8_linear_fn(graph_out, w_eye, use_32x32_weights=True)
+    assert abs(float(y_r1.float().mean()) - 1.0) < 1e-3
+    assert abs(float(y_r2.float().mean()) - 3.0) < 1e-3
+    assert torch.equal(y_r2, y_r2s)
+
+    # Storage resize_(0) -> resize_(N) + clear_sm90_act_qd_cache() inside scope prevents stale hit
     buf = torch.ones((64, 64), device=dev, dtype=torch.bfloat16)
-    v1 = sm90._quant_dequant_e1_row_dedup(buf, owner_hint=buf).clone()
-    buf.untyped_storage().resize_(0)
-    buf.untyped_storage().resize_(64 * 64 * 2)
-    raw = torch.empty(0, device=dev, dtype=torch.bfloat16).set_(buf.untyped_storage(), 0, (64, 64), (64, 1))
-    raw.fill_(2.0)
-    sm90.clear_sm90_act_qd_cache()
-    v2 = sm90._quant_dequant_e1_row_dedup(buf, owner_hint=buf).clone()
+    with sm90.sm90_act_qd_dedup_scope():
+        v1 = sm90._quant_dequant_e1_row_dedup(buf, owner_hint=buf).clone()
+        buf.untyped_storage().resize_(0)
+        buf.untyped_storage().resize_(64 * 64 * 2)
+        raw = torch.empty(0, device=dev, dtype=torch.bfloat16).set_(buf.untyped_storage(), 0, (64, 64), (64, 1))
+        raw.fill_(2.0)
+        sm90.clear_sm90_act_qd_cache()
+        v2 = sm90._quant_dequant_e1_row_dedup(buf, owner_hint=buf).clone()
     assert abs(float(v1.float().mean()) - 1.0) < 1e-3
     assert abs(float(v2.float().mean()) - 2.0) < 1e-3
 
-    # Inference mode bypasses cache cleanly
-    sm90.clear_sm90_act_qd_cache()
+    # Inference mode bypasses cache cleanly (both inference tensors AND normal tensors used inside inference_mode)
+    calls = 0
+    x_norm = torch.randn((64, 64), device=dev, dtype=torch.bfloat16)
     with torch.inference_mode():
         xi = torch.randn((64, 64), device=dev, dtype=torch.bfloat16)
-        _ = sm90._quant_dequant_e1_row_dedup(xi, owner_hint=xi)
-    assert len(sm90._SM90_ACT_QD_CACHE) == 0
+        with sm90.sm90_act_qd_dedup_scope():
+            _ = sm90._quant_dequant_e1_row_dedup(xi, owner_hint=xi)
+            _ = sm90._quant_dequant_e1_row_dedup(xi, owner_hint=xi)
+            _ = sm90._quant_dequant_e1_row_dedup(x_norm, owner_hint=x_norm)
+            _ = sm90._quant_dequant_e1_row_dedup(x_norm, owner_hint=x_norm)
+    assert calls == 4
 
-    # Concurrent eviction under lock must not raise
+    # Concurrent clear/eviction race guarded by generation counter + lock
     errors = []
 
-    def _evict_loop():
+    def _clear_loop():
         try:
             for sid in range(1, 200):
                 sm90._evict_sm90_act_qd_slot(0, sid)
+                sm90.clear_sm90_act_qd_cache()
         except Exception as exc:
             errors.append(exc)
 
-    th = threading.Thread(target=_evict_loop)
+    th = threading.Thread(target=_clear_loop)
     th.start()
-    for _ in range(100):
-        tmp = torch.randn((32, 64), device=dev, dtype=torch.bfloat16)
-        _ = sm90._quant_dequant_e1_row_dedup(tmp, owner_hint=tmp)
+    with sm90.sm90_act_qd_dedup_scope():
+        for _ in range(100):
+            tmp = torch.randn((32, 64), device=dev, dtype=torch.bfloat16)
+            _ = sm90._quant_dequant_e1_row_dedup(tmp, owner_hint=tmp)
     th.join()
     assert not errors
 
-    # Exit cleanup clears cache
+    # Exit cleanup clears everything
     sm90._cleanup_sm90_act_qd_cache_at_exit()
-    assert len(sm90._SM90_ACT_QD_CACHE) == 0
+    assert len(sm90._SM90_ACT_QD_CACHE) == 0 and len(sm90._SM90_ACT_QD_ACTIVE_SCOPES) == 0
 
 
 # =============================================================================
@@ -639,7 +714,7 @@ def test_exhaustive_65536_bf16_and_ocp_e8m0_and_adversarial_cuda():
         assert torch.isfinite(xm.grad).all() and torch.isfinite(w0.grad).all() and torch.isfinite(w1.grad).all()
 
     # Empty experts / E=0 guard / CPU MXFP8Weight32x32 dequant with tile_scales=None
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         sm90.quantize_varlen_m_packed_sm90(x_pos, torch.tensor([0], device=dev, dtype=torch.int32))
     w_cpu = torch.randn((2, 64, 64), dtype=torch.bfloat16)
     w32_cpu = sm90.quantize_mxfp8_weight_32x32(w_cpu)
@@ -696,3 +771,336 @@ def test_varlen_k_small_operand_segment_boundary_cuda():
     torch.cuda.synchronize()
     assert torch.equal(out_add[1], init[1])
     assert torch.allclose(out_add[0].float(), (init[0] + out_a[0]).float(), atol=1e-1, rtol=2e-2)
+
+
+# =============================================================================
+# 6. Round-1 Review Regressions (P1 #3..#13 + P2 Nits)
+# =============================================================================
+
+
+@pytest.mark.skipif(not _is_supported_cuda_gpu(), reason="requires CUDA GPU with CC >= 8.9")
+def test_tanh_gelu_bwd_fp32_direct_quant_parity_cuda():
+    """P1 #3: preact = 16^2 + 4^2 + 1^2 = 273 quantizes to 288 in fwd AND bwd (not BF16 272 -> 256)."""
+    dev = torch.device("cuda:0")
+    x = torch.zeros((1, 32), device=dev, dtype=torch.float32, requires_grad=True)
+    w0 = torch.zeros((32, 32), device=dev, dtype=torch.float32, requires_grad=True)
+    w1 = torch.zeros((32, 32), device=dev, dtype=torch.float32, requires_grad=True)
+    with torch.no_grad():
+        x[0, 0] = 16.0
+        x[0, 1] = 4.0
+        x[0, 2] = 1.0
+        w0[0, 0] = 16.0
+        w0[0, 1] = 4.0
+        w0[0, 2] = 1.0
+        w1[0, 0] = 1.0
+    y = sm90.sm90_mxfp8_tanh_gelu_mlp_fn(x, w0, w1, cache_mxfp8_weights=True)
+    assert y[0, 0].item() == 288.0
+    dy = torch.zeros_like(y)
+    dy[0, 0] = 1.0
+    y.backward(dy)
+    assert w1.grad[0, 0].item() == 288.0
+
+
+@pytest.mark.skipif(not _is_supported_cuda_gpu(), reason="requires CUDA GPU with CC >= 8.9")
+@pytest.mark.parametrize("backend", ["quack", "torch"])
+def test_gemm_fp32_and_fp16_single_round_precision_cuda(backend, monkeypatch):
+    """P1 #4: FP32 16^2+1^2=257 and FP16 256^2-4*8=65504 never round through BF16 before out_dtype."""
+    monkeypatch.setenv("XLLM_SM90_MXFP8_GROUPED_BACKEND", backend)
+    dev = torch.device("cuda:0")
+
+    # Dense linear FP32 & FP16
+    for dt, vals_a, vals_b, expected in (
+        (torch.float32, (16.0, 1.0), (16.0, 1.0), 257.0),
+        (torch.float16, (256.0, -4.0), (256.0, 8.0), 65504.0),
+    ):
+        x = torch.zeros((1, 32), device=dev, dtype=dt)
+        w = torch.zeros((32, 32), device=dev, dtype=dt)
+        x[0, 0], x[0, 1] = vals_a
+        w[0, 0], w[0, 1] = vals_b
+        y = sm90.sm90_mxfp8_linear_fn(x, w, use_32x32_weights=True)
+        assert y.dtype == dt and y[0, 0].item() == expected
+
+        # Grouped varlen_m (E=1 and E=2 with empty second expert!)
+        for gs in ([1], [1, 0]):
+            w_g = torch.zeros((len(gs), 32, 32), device=dev, dtype=dt)
+            w_g[0, 0, 0], w_g[0, 0, 1] = vals_b
+            yg = sm90.sm90_mxfp8_grouped_linear_fn(x, w_g, gs, use_32x32_weights=True)
+            assert yg.dtype == dt and yg[0, 0].item() == expected
+
+            # Grouped varlen_k wgrad_hp (E=1 and E=2 with empty second expert!)
+            lhs = torch.zeros((2, 32), device=dev, dtype=dt)
+            rhs = torch.zeros((2, 32), device=dev, dtype=dt)
+            lhs[0, 0], lhs[1, 0] = vals_a
+            rhs[0, 0], rhs[1, 0] = vals_b
+            cu_k = torch.tensor(([0, 2] if len(gs) == 1 else [0, 2, 2]), device=dev, dtype=torch.int32)
+            dw = sm90.sm90_mxfp8_grouped_gemm_wgrad_hp(lhs, rhs, cu_k, out_dtype=dt)
+            assert dw.dtype == dt and dw[0, 0, 0].item() == expected
+            if len(gs) == 2:
+                assert (dw[1] == 0).all()
+
+
+@pytest.mark.skipif(not _is_supported_cuda_gpu(), reason="requires CUDA GPU with CC >= 8.9")
+def test_varlen_cu_seqlens_and_scale_buffer_validation_and_int32_blk_overflow_cuda():
+    """P1 #6, #7, #8: validate cu_seqlens, scale extents, device agreement, zero_empty_groups, and INT32_MAX blks."""
+    dev = torch.device("cuda:0")
+    x = torch.randn((32, 32), device=dev, dtype=torch.bfloat16)
+    cu_ok = torch.tensor([0, 32], device=dev, dtype=torch.int32)
+    q_m, sf_m = sm90.quantize_varlen_m_packed_sm90(x, cu_ok)
+    q_k, sf_k = sm90.quantize_varlen_k_packed_sm90(x, cu_ok)
+
+    # P1 #6: bad CPU cu_seqlens rejected cleanly across all exported varlen APIs
+    for bad_cu in (
+        torch.tensor([1, 32], dtype=torch.int32),             # non-zero start
+        torch.tensor([0, 20, 10, 32], dtype=torch.int32),     # non-monotonic
+        torch.tensor([0, 64], dtype=torch.int32),             # oversized endpoint
+        torch.tensor([0, 16], dtype=torch.int32),             # undersized endpoint
+        torch.tensor([0, (1 << 31) + 5], dtype=torch.int64),  # > INT32_MAX
+        torch.tensor([0.0, 32.0], dtype=torch.float32),       # float dtype
+        torch.tensor([[0, 32]], dtype=torch.int32),           # 2D rank
+    ):
+        with pytest.raises(ValueError):
+            sm90.quant_dequant_varlen_k_bf16(x, bad_cu)
+        with pytest.raises(ValueError):
+            sm90.quantize_varlen_m_packed_sm90(x, bad_cu)
+        with pytest.raises(ValueError):
+            sm90.quantize_varlen_k_packed_sm90(x, bad_cu)
+        with pytest.raises(ValueError):
+            sm90.dequant_varlen_m_bf16(q_m, sf_m, bad_cu)
+        with pytest.raises(ValueError):
+            sm90.dequant_varlen_k_bf16(q_k, sf_k, bad_cu)
+
+    # P1 #6: wgrad_hp rejects mismatched lhs/rhs row counts
+    with pytest.raises(ValueError):
+        sm90.sm90_mxfp8_grouped_gemm_wgrad_hp(
+            torch.randn((32, 32), device=dev, dtype=torch.bfloat16),
+            torch.randn((16, 32), device=dev, dtype=torch.bfloat16),
+            cu_ok,
+        )
+
+    # P1 #7: undersized tile_scales / packed SF / wrong batch / device mismatch / bad zero_empty_groups
+    w64 = torch.randn((64, 64), device=dev, dtype=torch.bfloat16)
+    w32 = sm90.quantize_mxfp8_weight_32x32(w64)
+    with pytest.raises(ValueError):
+        sm90.dequant_weight_32x32_bf16(w32.qdata, torch.zeros((1, 1), dtype=torch.uint8, device=dev))
+    with pytest.raises(ValueError):
+        sm90.dequant_weight_32x32_bf16(w32.qdata, w32.tile_scales.cpu())
+    with pytest.raises(ValueError):
+        sm90.dequant_varlen_m_bf16(q_m, torch.zeros((2, 1, 1, 32, 4, 4), dtype=torch.uint8, device=dev), cu_ok)
+    with pytest.raises(ValueError):
+        sm90.dequant_varlen_m_bf16(
+            q_m, torch.zeros((1, 1, 1, 32, 4, 4), dtype=torch.uint8, device=dev), torch.tensor([0, 16, 32], dtype=torch.int32)
+        )
+    with pytest.raises(ValueError):
+        sm90.dequant_varlen_k_bf16(q_k, torch.zeros((1, 1, 0, 32, 4, 4), dtype=torch.uint8, device=dev), cu_ok)
+    with pytest.raises(ValueError):
+        sm90.zero_empty_groups_triton(torch.zeros((4, 32, 32), device=dev), torch.tensor([0, 1, 2], device=dev, dtype=torch.int32))
+    with pytest.raises(ValueError):
+        sm90.zero_empty_groups_triton(torch.zeros((2, 32, 32), device=dev), torch.tensor([0.0, 1.0, 2.0], device=dev))
+
+    # P1 #8: INT32_MAX group length does not overflow block-count calculation
+    cu_max = torch.tensor([0, (1 << 31) - 1, (1 << 31) - 1], dtype=torch.int32, device=dev)
+    cu_blks = sm90._compute_varlen_k_cu_blks_i32(cu_max)
+    assert cu_blks.tolist() == [0, 1 << 26, 1 << 26]
+
+
+@pytest.mark.skipif(not _is_supported_cuda_gpu(), reason="requires CUDA GPU with CC >= 8.9")
+def test_packed_dequant_fp8_neg_view_and_pinned_neg_view_live_replay_cuda():
+    """P1 #9 (FP8 _neg_view in packed dequant) & P1 #10 (pinned CPU _neg_view live CUDA Graph replay)."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(51)
+
+    # P1 #9: contiguous FP8 torch._neg_view(qdata) across all packed dequantizers + CPU MXFP8Weight32x32
+    w = torch.randn((2, 64, 64), device=dev, dtype=torch.bfloat16)
+    w32 = sm90.quantize_mxfp8_weight_32x32(w)
+    q_neg = torch._neg_view(w32.qdata)
+    assert q_neg.is_neg() and q_neg.is_contiguous()
+    pos_32 = sm90.dequant_weight_32x32_bf16(w32.qdata, w32.tile_scales)
+    neg_32 = sm90.dequant_weight_32x32_bf16(q_neg, w32.tile_scales)
+    assert torch.equal(neg_32, -pos_32)
+
+    sf_fp = w32.fprop_scale()
+    sf_dg = w32.dgrad_scale()
+    assert torch.equal(sm90.dequant_dense_3d_bf16(q_neg, sf_fp, quant_dim=-1), -pos_32)
+    assert torch.equal(sm90.dequant_dense_3d_bf16(q_neg, sf_dg, quant_dim=-2), -pos_32)
+
+    # CPU MXFP8Weight32x32.dequantize with FP8 _neg_view
+    w32_cpu = sm90.quantize_mxfp8_weight_32x32(w.cpu())
+    w32_cpu_neg = sm90.MXFP8Weight32x32(qdata=torch._neg_view(w32_cpu.qdata), tile_scales=w32_cpu.tile_scales)
+    assert torch.equal(w32_cpu_neg.dequantize(), -w32_cpu.dequantize())
+
+    x = torch.randn((64, 64), device=dev, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 32, 64], device=dev, dtype=torch.int32)
+    qm, sfm = sm90.quantize_varlen_m_packed_sm90(x, cu)
+    assert torch.equal(sm90.dequant_varlen_m_bf16(torch._neg_view(qm), sfm, cu), -sm90.dequant_varlen_m_bf16(qm, sfm, cu))
+    qk, sfk = sm90.quantize_varlen_k_packed_sm90(x, cu)
+    assert torch.equal(sm90.dequant_varlen_k_bf16(torch._neg_view(qk), sfk, cu), -sm90.dequant_varlen_k_bf16(qk, sfk, cu))
+
+    # P1 #10: pinned CPU _neg_view for BOTH group_sizes AND cu_seqlens must track live source mutations across replay!
+    gs_base = torch.tensor([-32, 0, -64, -32], dtype=torch.int32, pin_memory=True)
+    gs_neg = torch._neg_view(gs_base)
+    assert gs_base.is_pinned() and gs_neg.is_contiguous() and gs_neg.is_neg()
+
+    xe = torch.randn((128, 64), device=dev, dtype=torch.bfloat16)
+    w_gl = torch.randn((4, 64, 64), device=dev, dtype=torch.bfloat16) * 0.1
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        _ = sm90.sm90_mxfp8_grouped_linear_fn(xe, w_gl, gs_neg, use_32x32_weights=True)
+    torch.cuda.current_stream().wait_stream(s)
+    g_gs = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_gs, stream=s):
+        y_gs = sm90.sm90_mxfp8_grouped_linear_fn(xe, w_gl, gs_neg, use_32x32_weights=True)
+    gs_base.copy_(torch.tensor([-16, -48, 0, -64], dtype=torch.int32))
+    g_gs.replay()
+    torch.cuda.synchronize()
+    y_gs_ref = sm90.sm90_mxfp8_grouped_linear_fn(xe, w_gl, [16, 48, 0, 64], use_32x32_weights=True)
+    assert torch.equal(y_gs, y_gs_ref)
+
+    cu_base = torch.tensor([0, -32, -32, -96, -128], dtype=torch.int32, pin_memory=True)
+    cu_neg = torch._neg_view(cu_base)
+    with torch.cuda.stream(s):
+        _ = sm90._cu_to_i32(cu_neg, dev, expected_total_rows=128)
+    torch.cuda.current_stream().wait_stream(s)
+    g_cu = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_cu, stream=s):
+        cu_live = sm90._cu_to_i32(cu_neg, dev, expected_total_rows=128)
+    cu_base.copy_(torch.tensor([0, -16, -64, -64, -128], dtype=torch.int32))
+    g_cu.replay()
+    torch.cuda.synchronize()
+    assert cu_live.tolist() == [0, 16, 64, 64, 128]
+
+
+@pytest.mark.skipif(not _is_supported_cuda_gpu(), reason="requires CUDA GPU with CC >= 8.9")
+def test_e8m0_full_range_0x00_and_exponent_boundary_dot_products_and_grid_batch_cuda():
+    """P1 #11 (E8M0 0x00), P1 #12 (2^128 * 0.5 = 2^127 & 2^128 * 0 = 0), P2 #3 ((M,0)), P2 #4 (e=65536)."""
+    dev = torch.device("cuda:0")
+
+    # P1 #11: amax = 448 * 2^-127 must select scale 0x00 (2^-127) and q = 448.0 (NOT 0x01 and 224.0!)
+    v_exact = 448.0 * (2.0**-127)
+    v_above = 448.0 * (2.0**-127) * 1.01
+    v_sub = 2.0**-136  # 2^-9 * 2^-127 (smallest E4M3 subnormal at scale 0x00)
+    sc_py = sm90._compute_e8m0_scale_rceil(torch.tensor([0.0, v_sub, v_exact, v_above], dtype=torch.float32))
+    assert sc_py.tolist() == [0, 0, 0, 1]
+
+    x_lo = torch.zeros((4, 32), device=dev, dtype=torch.float32)
+    x_lo[0, 0] = 0.0
+    x_lo[1, 0] = v_sub
+    x_lo[2, 0] = v_exact
+    x_lo[3, 0] = v_above
+    cu_lo = torch.tensor([0, 4], device=dev, dtype=torch.int32)
+    q_lo, sf_lo = sm90.quantize_varlen_m_packed_sm90(x_lo, cu_lo)
+    sf_unpacked = sm90.unpack_sf_128x4(sf_lo.squeeze(0), 4, 1).view(torch.uint8).squeeze(-1).tolist()
+    assert sf_unpacked == [0, 0, 0, 1]
+    assert q_lo[1, 0].float().item() == 2.0**-9
+    assert q_lo[2, 0].float().item() == 448.0
+
+    # 32x32 packed weight also emits 0x00 & q=448.0
+    w_lo = torch.zeros((32, 32), device=dev, dtype=torch.float32)
+    w_lo[0, 0] = v_exact
+    w32_lo = sm90.quantize_mxfp8_weight_32x32(w_lo)
+    assert int(w32_lo.tile_scales.view(torch.uint8)[0, 0].item()) == 0
+    assert w32_lo.qdata[0, 0].float().item() == 448.0
+
+    # P1 #12: finite MXFP8 2^128 (= BF16_MAX quantized to q=256, sf=247) * 0.5 == 2^127 (NOT +Inf!)
+    #         and 2^128 * 0.0 == 0.0 (NOT NaN!), plus subnormal 2^-136 * 2^120 == 2^-16 (NOT 0.0!)
+    bf16_max = torch.finfo(torch.bfloat16).max
+    xa = torch.zeros((2, 32), device=dev, dtype=torch.bfloat16)
+    xa[0, 0] = bf16_max  # quantizes to q=256, sf=247 (2^120) -> 2^128
+    wb = torch.zeros((32, 32), device=dev, dtype=torch.bfloat16)
+    wb[0, 0] = 0.5       # col 0 -> 2^128 * 0.5 = 2^127
+    wb[1, 0] = 0.0       # col 1 -> 2^128 * 0.0 = 0.0
+
+    # Dense linear (32x32 & 1x32)
+    for use_32 in (True, False):
+        yl = sm90.sm90_mxfp8_linear_fn(xa, wb, use_32x32_weights=use_32)
+        assert yl[0, 0].float().item() == 2.0**127
+        assert yl[0, 1].float().item() == 0.0
+
+    # Grouped linear & packed fwd / dgrad / wgrad (both add_to_output=False and True!)
+    wg = wb.unsqueeze(0).repeat(2, 1, 1)
+    ygl = sm90.sm90_mxfp8_grouped_linear_fn(xa, wg, [1, 1], use_32x32_weights=True)
+    assert ygl[0, 0].float().item() == 2.0**127 and ygl[0, 1].float().item() == 0.0
+
+    cu2 = torch.tensor([0, 1, 2], device=dev, dtype=torch.int32)
+    aq, asf = sm90.quantize_varlen_m_packed_sm90(xa, cu2)
+    w32_b = sm90.quantize_mxfp8_weight_32x32(wg)
+    yf = sm90.sm90_mxfp8_grouped_gemm_fwd(aq, asf, w32_b, cu2)
+    assert yf[0, 0].float().item() == 2.0**127 and yf[0, 1].float().item() == 0.0
+
+    # Subnormal underflow protection in packed fwd: (q=2^-9, sf=0 -> 2^-136) * (2^120) = 2^-16
+    xs = torch.zeros((2, 32), device=dev, dtype=torch.float32)
+    xs[0, 0] = 2.0**-136
+    ws = torch.zeros((2, 32, 32), device=dev, dtype=torch.float32)
+    ws[0, 0, 0] = 2.0**120
+    aqs, asfs = sm90.quantize_varlen_m_packed_sm90(xs, cu2)
+    w32_s = sm90.quantize_mxfp8_weight_32x32(ws)
+    yfs = sm90.sm90_mxfp8_grouped_gemm_fwd(aqs, asfs, w32_s, cu2, out_dtype=torch.float32)
+    assert yfs[0, 0].item() == 2.0**-16
+
+    # Packed wgrad & wgrad_hp with add_to_output=True (init buffer must not be polluted by Inf/NaN!)
+    lhs_b = torch.zeros((2, 32), device=dev, dtype=torch.bfloat16)
+    rhs_b = torch.zeros((2, 32), device=dev, dtype=torch.bfloat16)
+    lhs_b[0, 0] = bf16_max
+    rhs_b[0, 0] = 0.5
+    rhs_b[0, 1] = 0.0
+    out_init = torch.full((2, 32, 32), 5.0, device=dev, dtype=torch.bfloat16)
+    sm90.sm90_mxfp8_grouped_gemm_wgrad_hp(lhs_b, rhs_b, cu2, out=out_init, add_to_output=True)
+    assert out_init[0, 0, 0].float().item() == 2.0**127
+    assert out_init[0, 0, 1].float().item() == 5.0
+    assert out_init[1, 0, 0].float().item() == 5.0
+
+    # CUDA Graph dynamic boundary transition: captured on normal input, replayed after mutating to BF16_MAX!
+    xg_dyn = torch.ones((1, 32), device=dev, dtype=torch.bfloat16)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        _ = sm90.sm90_mxfp8_linear_fn(xg_dyn, wb, use_32x32_weights=True)
+    torch.cuda.current_stream().wait_stream(s)
+    g_ovf = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_ovf, stream=s):
+        yg_dyn = sm90.sm90_mxfp8_linear_fn(xg_dyn, wb, use_32x32_weights=True)
+    xg_dyn.zero_()
+    xg_dyn[0, 0] = bf16_max
+    g_ovf.replay()
+    torch.cuda.synchronize()
+    assert yg_dyn[0, 0].float().item() == 2.0**127
+    assert yg_dyn[0, 1].float().item() == 0.0
+
+    # P2 #3: (M > 0, K == 0) preserves leading row count M
+    x_k0 = torch.empty((4, 0), device=dev, dtype=torch.bfloat16)
+    w0_k0 = torch.empty((32, 0), device=dev, dtype=torch.bfloat16)
+    w1_k0 = torch.zeros((64, 32), device=dev, dtype=torch.bfloat16)
+    assert sm90.sm90_mxfp8_linear_fn(x_k0, w0_k0).shape == (4, 32)
+    assert sm90.sm90_mxfp8_tanh_gelu_mlp_fn(x_k0, w0_k0, w1_k0).shape == (4, 64)
+
+    # P2 #4: batch dim e = 65536 (> CUDA maxGridSize[1] = 65535) works cleanly via grid X folding
+    w_big = torch.ones((65536, 32, 32), device=dev, dtype=torch.bfloat16)
+    qd_big = sm90.quant_dequant_32x32_bf16(w_big)
+    assert qd_big.shape == (65536, 32, 32) and qd_big[-1, 0, 0].item() == 1.0
+    w32_big = sm90.quantize_mxfp8_weight_32x32(w_big)
+    deq_big = sm90.dequant_weight_32x32_bf16(w32_big.qdata, w32_big.tile_scales)
+    assert deq_big[-1, 0, 0].item() == 1.0
+    col_big = sm90.quant_dequant_1x32_col_bf16(w_big)
+    assert col_big[-1, 0, 0].item() == 1.0
+
+
+def test_enable_wrap_thread_local_isolation_cpu():
+    """P2 #7: _ConfigAutoWrap uses thread-local state so concurrent threads never collide."""
+    from xllm.distributed.wrap import _ConfigAutoWrap
+
+    results = {}
+    barrier = threading.Barrier(2)
+
+    def _worker(tag: str, val: int):
+        with enable_wrap(tag=tag, val=val):
+            barrier.wait()
+            results[tag] = dict(_ConfigAutoWrap.get_kwargs())
+        results[f"{tag}_after"] = _ConfigAutoWrap.is_in_autowrap_context()
+
+    t1 = threading.Thread(target=_worker, args=("a", 1))
+    t2 = threading.Thread(target=_worker, args=("b", 2))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert results == {"a": {"tag": "a", "val": 1}, "b": {"tag": "b", "val": 2}, "a_after": False, "b_after": False}

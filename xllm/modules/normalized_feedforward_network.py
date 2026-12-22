@@ -127,7 +127,9 @@ class NormalizedFeedForwardNetwork(nn.Module):
 
         # fc1 & fc3
         if self.swiglu:
-            hidden = F.silu(self.fc1(x)) * self.fc3(x)
+            from xllm.modules.moe.mxfp8_sm90 import sm90_act_qd_dedup_scope
+            with sm90_act_qd_dedup_scope(x):
+                hidden = F.silu(self.fc1(x)) * self.fc3(x)
             hidden = memory_efficient_dropout(hidden, self.hidden_dropout, self.training)
         else:
             hidden = F.silu(self.fc1(x))

@@ -405,27 +405,29 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
 
         # B x L x D
         mx = gather_copy_model_parallel_region(x)
-        # B x L x Q/TP
-        xq = self.wq(mx)
-        # B x L x K/TP
-        xk = self.wk(mx)
+        from .mxfp8_sm90 import sm90_act_qd_dedup_scope
+        with sm90_act_qd_dedup_scope(mx):
+            # B x L x Q/TP
+            xq = self.wq(mx)
+            # B x L x K/TP
+            xk = self.wk(mx)
 
-        # CEMA on KV
-        xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
-        xv = rearrange(xv, 'b l (k v) -> b l k v', k=self.local_kv_heads)
-        kv = rearrange(torch.cat([xk, xv], dim=-1), 'b l k d -> b l (k d)')
-        kv, hx = self.cema(kv, hx, bos_mask_curr)
-        # unpack KV
-        kv = rearrange(kv, 'b l (k d) -> b l k d', k=self.local_kv_heads)
-        xk, xv = torch.split(kv, [self.head_dim, self.v_head_dim], dim=-1)
-        xk = rearrange(xk, 'b l k s -> b l (k s)')
-        xv = rearrange(xv, 'b l k v -> b l (k v)')
+            # CEMA on KV
+            xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
+            xv = rearrange(xv, 'b l (k v) -> b l k v', k=self.local_kv_heads)
+            kv = rearrange(torch.cat([xk, xv], dim=-1), 'b l k d -> b l (k d)')
+            kv, hx = self.cema(kv, hx, bos_mask_curr)
+            # unpack KV
+            kv = rearrange(kv, 'b l (k d) -> b l k d', k=self.local_kv_heads)
+            xk, xv = torch.split(kv, [self.head_dim, self.v_head_dim], dim=-1)
+            xk = rearrange(xk, 'b l k s -> b l (k s)')
+            xv = rearrange(xv, 'b l k v -> b l (k v)')
 
-        # qk-norm
-        sq = self.query_norm(xq)
-        sk = self.key_norm(xk)
+            # qk-norm
+            sq = self.query_norm(xq)
+            sk = self.key_norm(xk)
 
-        r = self.wr(mx)
+            r = self.wr(mx)
         if self.attn_gate_fn == "silu":
             r = F.silu(r)
         elif self.attn_gate_fn == "softplus":

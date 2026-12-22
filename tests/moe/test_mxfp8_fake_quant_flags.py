@@ -27,7 +27,7 @@ from xllm.modules.moe.expert import Expert
 
 
 def _is_supported_cuda_gpu() -> bool:
-    return torch.cuda.is_available() and int(torch.cuda.get_device_capability()[0]) >= 8
+    return torch.cuda.is_available() and tuple(torch.cuda.get_device_capability()) >= (8, 9)
 
 
 def _dummy_tokenizer():

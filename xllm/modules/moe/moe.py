@@ -202,8 +202,10 @@ class NormalizedMoE(nn.Module):
 
         # shared experts
         if self.fc1 is not None:
+            from .mxfp8_sm90 import sm90_act_qd_dedup_scope
             # B x L x H*s
-            hidden = F.silu(self.fc1(x)) * self.fc3(x)
+            with sm90_act_qd_dedup_scope(x):
+                hidden = F.silu(self.fc1(x)) * self.fc3(x)
             # B x L x D/TP
             y1 = self.fc2(memory_efficient_dropout(hidden, self.hidden_dropout, self.training))
         else:

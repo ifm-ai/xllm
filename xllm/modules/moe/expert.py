@@ -1,4 +1,4 @@
-from typing import Optional, Callable, List
+from typing import Optional, Callable, List, Sequence, Union
 
 import torch
 from torch import nn
@@ -124,7 +124,13 @@ class Expert(nn.Module):
         from .mxfp8_sm90 import sm90_mxfp8_available
         return bool(sm90_mxfp8_available(x.device, allow_any_cuda=True))
 
-    def forward(self, x: torch.Tensor, group_sizes: List[int]) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, group_sizes: Union[Sequence[int], torch.Tensor]) -> torch.Tensor:
+        """Run routed experts forward.
+
+        ``group_sizes`` may be a Python ``Sequence[int]`` (capture-time constant under CUDA Graph)
+        or a 1D integer CUDA / contiguous pinned CPU ``Tensor`` (read dynamically on replay;
+        pinned CPU sources must remain alive for the lifetime of any captured graph).
+        """
         if x.size(0) == 0:
             return _NoRows.apply(x, self.weight1, self.weight2, self.weight3)
         if self._use_mxfp8_path(x):
@@ -144,13 +150,14 @@ class Expert(nn.Module):
             if self.backend == "mxfp8_sm90"
             else self.backend
         )
+        gs_list = group_sizes.tolist() if isinstance(group_sizes, torch.Tensor) else list(group_sizes)
         w1 = rearrange(self.weight1, '(n s) d -> n s d', n=self.n_local_experts)
         w2 = rearrange(self.weight2, '(n s) d -> n s d', n=self.n_local_experts)
         w3 = rearrange(self.weight3, '(n s) d -> n s d', n=self.n_local_experts)
-        h1 = F.silu(mgmm(x, w1, group_sizes, True, mgmm_backend))
-        h3 = mgmm(x, w3, group_sizes, True, mgmm_backend)
+        h1 = F.silu(mgmm(x, w1, gs_list, True, mgmm_backend))
+        h3 = mgmm(x, w3, gs_list, True, mgmm_backend)
         hidden = memory_efficient_dropout(h1 * h3, self.hidden_dropout, self.training)
-        y = mgmm(hidden, w2, group_sizes, True, mgmm_backend)
+        y = mgmm(hidden, w2, gs_list, True, mgmm_backend)
         return y
 
     def extra_repr(self) -> str:

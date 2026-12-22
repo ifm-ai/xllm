@@ -4,7 +4,7 @@
 # repo: https://github.com/facebookresearch/fairscale
 
 
-from typing import Callable, Optional, List
+from typing import Callable, Optional, List, Sequence, Union
 import os
 
 import torch
@@ -675,7 +675,7 @@ class GroupRowParallelLinear(torch.nn.Module):
     def get_master_weight(self) -> torch.Tensor:
         return gather_from_model_parallel_region(self.weight.data, dim=1)
 
-    def forward(self, input_: torch.Tensor, group_sizes: List[int]) -> torch.Tensor:  # type:ignore
+    def forward(self, input_: torch.Tensor, group_sizes: Union[Sequence[int], torch.Tensor]) -> torch.Tensor:  # type:ignore
         # Set up backprop all-reduce.
         if self.input_is_parallel:
             input_parallel = input_
@@ -706,8 +706,9 @@ class GroupRowParallelLinear(torch.nn.Module):
                 fallback_backend = "torch" if input_parallel.is_cuda else "sequential"
             else:
                 fallback_backend = self.backend
+            gs_list = group_sizes.tolist() if isinstance(group_sizes, torch.Tensor) else list(group_sizes)
             w = rearrange(self.weight, '(n v) d -> n v d', n=self.num_groups)
-            output_parallel = mgmm(input_parallel, w, group_sizes, True, fallback_backend)
+            output_parallel = mgmm(input_parallel, w, gs_list, True, fallback_backend)
         if self.parallel_output:
             # Reduce-scatter across all the partitions.
             output = reduce_scatter_model_parallel_region(output_parallel)
