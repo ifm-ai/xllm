@@ -196,6 +196,8 @@ class ModelConf(Config):
     awm_orthogonal_update: bool = False  # Whether to apply orthogonal update when updating the memory in AWM
     apply_awm_gate: bool = False  # Whether to apply gating to AWM
     # MoE & MoVA
+    mova_router_type: str = "topk"  # Router of the MoVA: topk or dynamic
+    moe_router_type: str = "topk"  # Router of the MoE: topk or dynamic
     num_values: int = 0  # Num of value projections available for routing to in MoVA. 0 means MoVA off. Requires using MoE as well when using MoVA.
     num_activated_values: int = 0  # Num of activated value projections per token (top-k) in MoVA
     mova_backend: str = 'torch'  # sequential, nested, torch, or te
@@ -317,7 +319,11 @@ class ModelConf(Config):
             assert 0 < self.num_activated_experts <= self.num_experts
             assert self.num_dense_layers is None or self.num_dense_layers <= self.num_layers
             assert self.expert_inter_dim > 0
+            assert self.moe_router_type in ['topk', 'dynamic']
+            assert self.mova_router_type in ['topk', 'dynamic']
             assert self.moe_router_score_func in ['softmax', 'sigmoid']
+            if self.moe_router_type == 'dynamic' or self.mova_router_type == 'dynamic':
+                assert self.moe_router_bias_update == 'qb', 'dynamic routing requires QB'
             if self.moe_router_bias_update is not None:
                 assert self.moe_router_bias_update in ["sign", "sign_ctr", "smebu", "qb"]
                 assert self.moe_router_bias_update_rate > 0.0, f"Invalid MoE router bias update rate: {self.moe_router_bias_update_rate}"

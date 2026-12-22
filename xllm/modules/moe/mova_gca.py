@@ -25,7 +25,7 @@ from xllm.modules.model_parallel import (
     GroupRowParallelLinear,
     gather_copy_model_parallel_region,
 )
-from xllm.modules.moe.router import TopKRouter
+from xllm.modules.moe.router import build_router
 from xllm.modules.moe.permute.permute_ops import fused_permute_y
 from xllm.modules.gated_chunk_attention import GatedChunkAttention
 from xllm.modules.context_parallel import (
@@ -80,10 +80,13 @@ class GatedChunkMoVAttention(GatedChunkAttention):
         stream_eps_scale: float = 1.0,
         apply_bias_term: bool = False,
         memory_efficient_norm: bool = False,
+        router_type: str = "topk",
         router_score_func: str = 'sigmoid',
-        router_bias: bool = False,
+        router_bias_update: str = 'sign',
         router_bias_update_rate: Optional[float] = None,
         router_scaling_factor: Optional[float] = None,
+        smebu_scaling_factor: Optional[float] = None,
+        smebu_momentum: Optional[float] = None,
         residual_func: str = 'base',
         residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
@@ -143,14 +146,17 @@ class GatedChunkMoVAttention(GatedChunkAttention):
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
 
         # router
-        self.router = TopKRouter(
+        self.router = build_router(
+            router_type,
             mdim,
             self.n_values,
             self.topk,
-            bias=router_bias,
-            bias_update_rate=router_bias_update_rate,
             score_func=router_score_func,
             scaling_factor=router_scaling_factor,
+            bias_update=router_bias_update,
+            bias_update_rate=router_bias_update_rate,
+            smebu_scaling_factor=smebu_scaling_factor,
+            smebu_momentum=smebu_momentum,
             init_method=init_fn
         )
 
