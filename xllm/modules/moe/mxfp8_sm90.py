@@ -32,7 +32,9 @@ This module is completely self-contained and provides:
 
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass
+import operator
 import os
 import threading
 import weakref
@@ -57,6 +59,7 @@ E4M3_NAN_BYTE = 0x7F
 E8M0_NAN_BYTE = 0xFF
 MBITS_F32 = 23
 F32_MIN_NORMAL = float(torch.finfo(torch.float32).tiny)
+_INT32_MAX = (1 << 31) - 1
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -72,8 +75,32 @@ _WGMMA_BACKEND_HOOKS: Dict[str, Optional[Callable[..., Tensor]]] = {
 
 # 1-slot per-device forward activation quant_dequant dedup cache for E == 1 dense linear
 _SM90_ACT_QD_LOCK = threading.RLock()
-_SM90_ACT_QD_CACHE: Dict[int, Tuple[int, Tuple[Any, ...], Any, Tensor]] = {}
+_SM90_ACT_QD_CACHE: Dict[int, Tuple[int, Tuple[Any, ...], Any, Any, int, int, Tensor]] = {}
 _SM90_ACT_QD_NEXT_ID = 0
+
+
+def _to_contiguous_resolved(t: Tensor) -> Tensor:
+    """Resolve pending lazy negation views and ensure contiguous memory layout."""
+    if t.is_neg():
+        t = t.resolve_neg()
+    return t if t.is_contiguous() else t.contiguous()
+
+
+def _is_cuda_stream_capturing(device: torch.device) -> bool:
+    """Return True if the current CUDA stream for ``device`` is undergoing CUDA Graph capture."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    dev_idx = device.index
+    if dev_idx is not None and dev_idx != torch.cuda.current_device():
+        with torch.cuda.device(dev_idx):
+            return bool(torch.cuda.is_current_stream_capturing())
+    return bool(torch.cuda.is_current_stream_capturing())
+
+
+def _safe_tensor_version(t: Optional[Tensor]) -> int:
+    if t is None or t.is_inference():
+        return -1
+    return int(t._version)
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -228,8 +255,26 @@ def _has_quack_sm90_bf16() -> bool:
 
 
 def _cu_to_i32(cu: Tensor, device: torch.device) -> Tensor:
+    if cu.is_neg():
+        cu = cu.resolve_neg()
     if cu.dtype == torch.int32 and cu.is_contiguous() and cu.device == device:
         return cu
+    if cu.device.type == "cpu" and device.type == "cuda" and _is_cuda_stream_capturing(device):
+        if not cu.is_pinned():
+            raise RuntimeError(
+                "CUDA Graph capture does not accept a pageable CPU `cu_seqlens` tensor "
+                "(pass a persistent CUDA tensor or a contiguous pinned CPU tensor)."
+            )
+        if not cu.is_contiguous():
+            raise RuntimeError(
+                "CUDA Graph capture requires a contiguous pinned CPU `cu_seqlens` tensor."
+            )
+        with torch.cuda.device(device):
+            cu_dev = cu.to(device=device, non_blocking=True)
+            return cu_dev if cu_dev.dtype == torch.int32 else cu_dev.to(dtype=torch.int32)
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            return cu.to(device=device, dtype=torch.int32).contiguous()
     return cu.to(device=device, dtype=torch.int32).contiguous()
 
 
@@ -261,40 +306,324 @@ def mxfp8_dedup_act_quant_enabled(enabled: Optional[bool] = None) -> bool:
     return val.strip().lower() in _TRUTHY
 
 
-def should_cache_mxfp8_weight(module: Optional[torch.nn.Module], enabled: bool) -> bool:
-    """Return True when ``use_mxfp8_weight_cache`` is enabled and ``module`` is not resharded after forward."""
-    if not enabled:
-        return False
-    if module is None:
-        return True
+def _is_fsdp_managed_module(module: torch.nn.Module) -> bool:
+    """Return True if ``module`` is an FSDP1/FSDP2 unit or a child owned by one."""
     try:
         from torch.distributed.fsdp import FSDPModule
 
         if isinstance(module, FSDPModule):
-            state = getattr(module, "_get_fsdp_state", lambda: None)()
-            group = getattr(state, "_fsdp_param_group", None)
-            if group is not None and bool(getattr(group, "reshard_after_forward", False)):
+            return True
+    except Exception:
+        pass
+    try:
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP1
+
+        if isinstance(module, FSDP1):
+            return True
+    except Exception:
+        pass
+    get_state = getattr(module, "_get_fsdp_state", None)
+    if callable(get_state):
+        return True
+    try:
+        from torch.distributed.fsdp._fully_shard._fully_shard import _get_module_fsdp_state
+
+        if _get_module_fsdp_state(module) is not None:
+            return True
+    except Exception:
+        pass
+    if any(
+        attr in module.__dict__
+        for attr in ("_fsdp_owner_ref", "_fsdp_owner", "_owning_fsdp_module")
+    ):
+        return True
+    try:
+        from torch.distributed.tensor import DTensor
+
+        for param in module.parameters(recurse=False):
+            if isinstance(param, DTensor) or isinstance(getattr(param, "data", None), DTensor):
+                return True
+    except Exception:
+        pass
+    try:
+        from torch.distributed.fsdp.flat_param import FlatParameter
+
+        for param in module.parameters(recurse=False):
+            if isinstance(param, FlatParameter):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _inspect_fsdp_reshard_after_forward(module: torch.nn.Module) -> Optional[bool]:
+    """Query the owning FSDP unit's reshard-after-forward policy (``None`` if unknown)."""
+    try:
+        from xllm.distributed.wrap import _get_module_reshard_after_forward
+
+        return _get_module_reshard_after_forward(module)
+    except ImportError:
+        pass
+
+    # Standalone fallback when mxfp8_sm90 is imported without xllm.distributed.
+    missing = object()
+    cur: Optional[torch.nn.Module] = module
+    seen: set[int] = set()
+    owner: Optional[torch.nn.Module] = None
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        is_unit = callable(getattr(cur, "_get_fsdp_state", None))
+        if not is_unit:
+            try:
+                from torch.distributed.fsdp import FSDPModule
+
+                is_unit = isinstance(cur, FSDPModule)
+            except Exception:
+                is_unit = False
+        if not is_unit:
+            try:
+                from torch.distributed.fsdp._fully_shard._fully_shard import _get_module_fsdp_state
+
+                is_unit = _get_module_fsdp_state(cur) is not None
+            except Exception:
+                is_unit = False
+        if not is_unit:
+            try:
+                from torch.distributed.fsdp import FullyShardedDataParallel as FSDP1
+
+                is_unit = isinstance(cur, FSDP1)
+            except Exception:
+                is_unit = False
+        if is_unit:
+            owner = cur
+            break
+        owner_ref = getattr(cur, "_fsdp_owner_ref", None)
+        if callable(owner_ref):
+            cur = owner_ref()
+            continue
+        nxt = getattr(cur, "_fsdp_owner", None) or getattr(cur, "_owning_fsdp_module", None)
+        cur = nxt if isinstance(nxt, torch.nn.Module) else None
+
+    if owner is None:
+        return None
+    get_state = getattr(owner, "_get_fsdp_state", None)
+    state = get_state() if callable(get_state) else None
+    if state is None:
+        try:
+            from torch.distributed.fsdp._fully_shard._fully_shard import _get_module_fsdp_state
+
+            state = _get_module_fsdp_state(owner)
+        except Exception:
+            state = None
+    if state is not None:
+        groups = getattr(state, "_fsdp_param_groups", None)
+        if groups:
+            vals = [getattr(g, "post_forward_mesh_info", missing) for g in groups]
+            if any(v is missing for v in vals):
+                return None
+            return any(v is not None for v in vals)
+        single = getattr(state, "_fsdp_param_group", None)
+        if single is not None:
+            val = getattr(single, "post_forward_mesh_info", missing)
+            if val is missing:
+                return None
+            return val is not None
+        return None
+    try:
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP1, ShardingStrategy
+
+        if isinstance(owner, FSDP1):
+            strategy = getattr(owner, "sharding_strategy", None)
+            if strategy in (ShardingStrategy.FULL_SHARD, ShardingStrategy.HYBRID_SHARD):
+                return True
+            if strategy in (
+                ShardingStrategy.SHARD_GRAD_OP,
+                ShardingStrategy._HYBRID_SHARD_ZERO2,
+                ShardingStrategy.NO_SHARD,
+            ):
                 return False
     except Exception:
         pass
-    return True
+    return None
+
+
+def should_cache_mxfp8_weight(module: Optional[torch.nn.Module], enabled: bool) -> bool:
+    """Return True when ``use_mxfp8_weight_cache`` is enabled and ``module`` is verified resident.
+
+    Plain unsharded modules return ``True`` when ``enabled`` is True. FSDP-managed modules
+    (including unwrapped children owned by an FSDP2 unit) inspect the owning unit's
+    ``post_forward_mesh_info`` and fail closed (``False``) when reshard-after-forward is active,
+    unknown, or raises during inspection.
+    """
+    if not enabled or module is None:
+        return False
+    try:
+        if not _is_fsdp_managed_module(module):
+            return True
+        rf = _inspect_fsdp_reshard_after_forward(module)
+        return rf is False
+    except Exception:
+        return False
+
+
+def _prefix_sum_validated_i32(
+    raw_sizes: Sequence[Any],
+    *,
+    expected_total_rows: Optional[int] = None,
+) -> list[int]:
+    """Validate exact integer, non-negative, int32-representable group sizes and build prefix sums."""
+    cu_vals = [0]
+    acc = 0
+    for idx, raw_v in enumerate(raw_sizes):
+        if isinstance(raw_v, bool):
+            raise ValueError(f"group_sizes[{idx}] must be an integer, got bool {raw_v!r}")
+        try:
+            v = operator.index(raw_v)
+        except TypeError as exc:
+            raise ValueError(
+                f"group_sizes[{idx}] must be an exact integer, got {type(raw_v).__name__} {raw_v!r}"
+            ) from exc
+        if v < 0:
+            raise ValueError(f"group_sizes[{idx}] must be non-negative, got {v}")
+        acc += v
+        if acc > _INT32_MAX:
+            raise ValueError(f"Cumulative group_sizes exceeds int32 max ({_INT32_MAX}): {acc}")
+        cu_vals.append(acc)
+    if expected_total_rows is not None and acc != int(expected_total_rows):
+        raise ValueError(
+            f"Sum of group_sizes ({acc}) does not match packed row count ({int(expected_total_rows)})"
+        )
+    return cu_vals
+
+
+def _cu_vals_to_gpu_i32(cu_vals: list[int], device: torch.device) -> Tensor:
+    """Materialize ``[E + 1]`` int32 ``cu_seqlens`` safely under both eager and CUDA Graph capture."""
+    if device.type != "cuda" or not _is_cuda_stream_capturing(device):
+        with torch.inference_mode(False), torch.no_grad():
+            return torch.tensor(cu_vals, dtype=torch.int32, device=device)
+
+    n = len(cu_vals)
+    with torch.cuda.device(device):
+        if n <= 1:
+            return torch.zeros((n,), dtype=torch.int32, device=device)
+        step = cu_vals[1] - cu_vals[0]
+        if cu_vals[0] == 0 and all((cu_vals[i] - cu_vals[i - 1]) == step for i in range(2, n)):
+            return torch.arange(0, n, dtype=torch.int32, device=device).mul_(step)
+        cu = torch.empty((n,), dtype=torch.int32, device=device)
+        if triton is not None:
+            for base in range(0, n, 32):
+                chunk = cu_vals[base : base + 32]
+                cnt = len(chunk)
+                if cnt < 32:
+                    chunk = chunk + [0] * (32 - cnt)
+                _fill_packed_i32_32_kernel[(1,)](cu, base, cnt, *chunk, num_warps=1)
+        else:
+            for idx, val in enumerate(cu_vals):
+                cu[idx].fill_(val)
+        return cu
+
+
+def _cuda_group_sizes_to_cu_seqlens_checked(
+    gs_dev: Tensor,
+    num_experts: int,
+    device: torch.device,
+    *,
+    expected_total_rows: Optional[int] = None,
+) -> Tensor:
+    """Compute ``[E + 1]`` int32 ``cu_seqlens`` on CUDA with wide int64 bounds validation."""
+    gs_c = _to_contiguous_resolved(gs_dev)
+    if triton is not None:
+        cu_out = torch.empty((num_experts + 1,), dtype=torch.int32, device=device)
+        has_exp = expected_total_rows is not None
+        exp_val = int(expected_total_rows) if has_exp else 0
+        block_e = min(1024, max(16, 1 << (max(1, int(num_experts)) - 1).bit_length()))
+        num_warps = 4 if block_e >= 256 else 1
+        with torch.cuda.device(device):
+            _checked_group_sizes_to_cu_seqlens_i32_kernel[(1,)](
+                gs_c,
+                cu_out,
+                num_experts,
+                exp_val,
+                HAS_EXPECTED=has_exp,
+                BLOCK_E=block_e,
+                num_warps=num_warps,
+            )
+        return cu_out
+    if _is_cuda_stream_capturing(device):
+        raise RuntimeError(
+            "CUDA Graph capture with live CUDA/pinned group_sizes requires the Triton "
+            "on-device group_sizes validation kernel, which is unavailable."
+        )
+    cu_vals = _prefix_sum_validated_i32(
+        gs_c.detach().cpu().tolist(), expected_total_rows=expected_total_rows
+    )
+    with torch.inference_mode(False), torch.no_grad():
+        return torch.tensor(cu_vals, dtype=torch.int32, device=device)
 
 
 def _group_sizes_to_cu_seqlens_i32(
     group_sizes: Union[Sequence[int], Tensor],
     num_experts: int,
     device: torch.device,
+    *,
+    expected_total_rows: Optional[int] = None,
 ) -> Tensor:
-    """Convert ``group_sizes`` (GPU/CPU Tensor or sequence of ints) to ``[E + 1]`` int32 ``cu_seqlens``."""
+    """Convert ``group_sizes`` (GPU/CPU Tensor or sequence of ints) to ``[E + 1]`` int32 ``cu_seqlens``.
+
+    Semantics under CUDA Graph capture:
+      - CUDA tensor: read and validated live on-device on every replay.
+      - Contiguous pinned CPU tensor: asynchronously copied (``non_blocking=True``) and validated
+        on-device on every replay.
+      - Pageable or non-contiguous pinned CPU tensor: rejected with ``RuntimeError`` during capture.
+      - Python ``Sequence[int]``: validated and materialized into a graph-private device buffer
+        via by-value scalar writes (zero unpinned H2D copy).
+    """
     if isinstance(group_sizes, Tensor):
-        assert group_sizes.dim() == 1 and group_sizes.numel() == num_experts, (
-            f"Expected 1D group_sizes of length {num_experts}, got {tuple(group_sizes.shape)}"
+        if group_sizes.dim() != 1 or int(group_sizes.numel()) != num_experts:
+            raise ValueError(
+                f"Expected 1D group_sizes of length {num_experts}, got {tuple(group_sizes.shape)}"
+            )
+        if group_sizes.is_floating_point() or group_sizes.is_complex() or group_sizes.dtype == torch.bool:
+            raise ValueError(f"group_sizes tensor must have integer dtype, got {group_sizes.dtype}")
+        if group_sizes.is_neg():
+            group_sizes = group_sizes.resolve_neg()
+        if group_sizes.device.type == "cpu":
+            if device.type == "cuda" and _is_cuda_stream_capturing(device):
+                if not group_sizes.is_pinned():
+                    raise RuntimeError(
+                        "CUDA Graph capture does not accept a pageable CPU `group_sizes` tensor "
+                        "(pass a persistent CUDA tensor, a contiguous pinned CPU tensor, or a "
+                        "Python Sequence[int] for capture-time-constant group sizes)."
+                    )
+                if not group_sizes.is_contiguous():
+                    raise RuntimeError(
+                        "CUDA Graph capture requires a contiguous pinned CPU `group_sizes` tensor."
+                    )
+                with torch.cuda.device(device):
+                    gs_dev = group_sizes.to(device=device, non_blocking=True)
+                    return _cuda_group_sizes_to_cu_seqlens_checked(
+                        gs_dev, num_experts, device, expected_total_rows=expected_total_rows
+                    )
+            cu_vals = _prefix_sum_validated_i32(
+                group_sizes.tolist(), expected_total_rows=expected_total_rows
+            )
+            with torch.inference_mode(False), torch.no_grad():
+                return torch.tensor(cu_vals, dtype=torch.int32, device=device)
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                gs_dev = group_sizes if group_sizes.device == device else group_sizes.to(device=device)
+                return _cuda_group_sizes_to_cu_seqlens_checked(
+                    gs_dev, num_experts, device, expected_total_rows=expected_total_rows
+                )
+        cu_vals = _prefix_sum_validated_i32(
+            group_sizes.detach().cpu().tolist(), expected_total_rows=expected_total_rows
         )
-        gs = group_sizes.to(device=device, dtype=torch.int32)
-        return F.pad(gs.cumsum(0, dtype=torch.int32), (1, 0))
-    assert len(group_sizes) == num_experts, f"Expected {num_experts} group sizes, got {len(group_sizes)}"
-    gs = torch.tensor(list(group_sizes), dtype=torch.int32, device=device)
-    return F.pad(gs.cumsum(0, dtype=torch.int32), (1, 0))
+        with torch.inference_mode(False), torch.no_grad():
+            return torch.tensor(cu_vals, dtype=torch.int32, device=device)
+    if len(group_sizes) != num_experts:
+        raise ValueError(f"Expected {num_experts} group sizes, got {len(group_sizes)}")
+    cu_vals = _prefix_sum_validated_i32(group_sizes, expected_total_rows=expected_total_rows)
+    return _cu_vals_to_gpu_i32(cu_vals, device)
 
 
 def _interleave_w1_w3(w1: Tensor, w3: Tensor, n: int) -> Tensor:
@@ -303,6 +632,8 @@ def _interleave_w1_w3(w1: Tensor, w3: Tensor, n: int) -> Tensor:
 
 
 def _safe_view_weight_3d(w: Tensor, shape: Tuple[int, ...]) -> Tensor:
+    if w.is_neg():
+        w = w.resolve_neg()
     if w.ndim > 0 and all(s == 0 for s in w.stride()):
         return torch.as_strided(w, shape, (0,) * len(shape))
     return w.contiguous().view(*shape)
@@ -318,11 +649,22 @@ def _unpack_w13_3d(
     assert n > 0, f"num_experts must be > 0 to unpack weights, got {n}"
     if w13 is not None:
         assert w1 is None and w3 is None, "Pass either w13 or (w1, w3), not both"
-        e = w13.shape[0] // (2 * n)
+        assert w13.ndim == 2 and int(w13.shape[0]) % (2 * n) == 0 and int(w13.shape[1]) == dim, (
+            f"Expected 2D w13 of shape (2*{n}*E, {dim}), got {tuple(w13.shape)}"
+        )
+        e = int(w13.shape[0]) // (2 * n)
         return e, _safe_view_weight_3d(w13, (n, 2 * e, dim))
     assert w1 is not None and w3 is not None
-    e = w1.shape[0] // n
-    return e, _interleave_w1_w3(w1, w3, n)
+    assert w1.ndim == 2 and w3.ndim == 2 and w1.shape == w3.shape, (
+        f"Expected matching 2D (w1, w3), got {tuple(w1.shape)} and {tuple(w3.shape)}"
+    )
+    assert int(w1.shape[0]) % n == 0 and int(w1.shape[1]) == dim, (
+        f"Expected 2D w1/w3 of shape ({n}*E, {dim}), got {tuple(w1.shape)}"
+    )
+    e = int(w1.shape[0]) // n
+    w1_c = _to_contiguous_resolved(w1)
+    w3_c = _to_contiguous_resolved(w3)
+    return e, _interleave_w1_w3(w1_c, w3_c, n)
 
 
 def _compute_e8m0_scale_rceil(max_abs: Tensor, target_max: float = F8E4M3_MAX) -> Tensor:
@@ -492,10 +834,18 @@ class MXFP8Weight32x32:
     def dequantize(self, *, out_dtype: torch.dtype = torch.float32) -> Tensor:
         if self.tile_scales is None:
             assert self.fprop_sf_packed is not None
-            return dequant_dense_3d_bf16(self.qdata, self.fprop_sf_packed, quant_dim=-1, out_dtype=out_dtype)
+            if self.qdata.is_cuda and triton is not None:
+                return dequant_dense_3d_bf16(self.qdata, self.fprop_sf_packed, quant_dim=-1, out_dtype=out_dtype)
+            q_f32 = _as_e4m3(self.qdata).to(torch.float32)
+            mn, k = int(q_f32.shape[-2]), int(q_f32.shape[-1])
+            sc_2d = unpack_sf_128x4(self.fprop_sf_packed, mn, _ceil_div(k, MXFP8_BLOCK_SIZE))
+            sc_f32 = _e8m0_u8_to_dequant_fp32(sc_2d.contiguous().view(torch.uint8)).repeat_interleave(
+                MXFP8_BLOCK_SIZE, dim=-1
+            )
+            return (q_f32 * sc_f32).to(out_dtype)
         q_f32 = _as_e4m3(self.qdata).to(torch.float32)
         sc_f32 = (
-            _e8m0_u8_to_dequant_fp32(_as_e8m0(self.tile_scales).view(torch.uint8))
+            _e8m0_u8_to_dequant_fp32(_as_e8m0(self.tile_scales).contiguous().view(torch.uint8))
             .repeat_interleave(MXFP8_BLOCK_SIZE, dim=-2)
             .repeat_interleave(MXFP8_BLOCK_SIZE, dim=-1)
         )
@@ -507,6 +857,86 @@ class MXFP8Weight32x32:
 # =============================================================================
 
 if triton is not None:
+
+    @triton.jit
+    def _fill_packed_i32_32_kernel(
+        OUT_PTR,
+        BASE: tl.int64,
+        COUNT: tl.int32,
+        v0: tl.int32, v1: tl.int32, v2: tl.int32, v3: tl.int32,
+        v4: tl.int32, v5: tl.int32, v6: tl.int32, v7: tl.int32,
+        v8: tl.int32, v9: tl.int32, v10: tl.int32, v11: tl.int32,
+        v12: tl.int32, v13: tl.int32, v14: tl.int32, v15: tl.int32,
+        v16: tl.int32, v17: tl.int32, v18: tl.int32, v19: tl.int32,
+        v20: tl.int32, v21: tl.int32, v22: tl.int32, v23: tl.int32,
+        v24: tl.int32, v25: tl.int32, v26: tl.int32, v27: tl.int32,
+        v28: tl.int32, v29: tl.int32, v30: tl.int32, v31: tl.int32,
+    ):
+        if COUNT > 0: tl.store(OUT_PTR + BASE + 0, v0)
+        if COUNT > 1: tl.store(OUT_PTR + BASE + 1, v1)
+        if COUNT > 2: tl.store(OUT_PTR + BASE + 2, v2)
+        if COUNT > 3: tl.store(OUT_PTR + BASE + 3, v3)
+        if COUNT > 4: tl.store(OUT_PTR + BASE + 4, v4)
+        if COUNT > 5: tl.store(OUT_PTR + BASE + 5, v5)
+        if COUNT > 6: tl.store(OUT_PTR + BASE + 6, v6)
+        if COUNT > 7: tl.store(OUT_PTR + BASE + 7, v7)
+        if COUNT > 8: tl.store(OUT_PTR + BASE + 8, v8)
+        if COUNT > 9: tl.store(OUT_PTR + BASE + 9, v9)
+        if COUNT > 10: tl.store(OUT_PTR + BASE + 10, v10)
+        if COUNT > 11: tl.store(OUT_PTR + BASE + 11, v11)
+        if COUNT > 12: tl.store(OUT_PTR + BASE + 12, v12)
+        if COUNT > 13: tl.store(OUT_PTR + BASE + 13, v13)
+        if COUNT > 14: tl.store(OUT_PTR + BASE + 14, v14)
+        if COUNT > 15: tl.store(OUT_PTR + BASE + 15, v15)
+        if COUNT > 16: tl.store(OUT_PTR + BASE + 16, v16)
+        if COUNT > 17: tl.store(OUT_PTR + BASE + 17, v17)
+        if COUNT > 18: tl.store(OUT_PTR + BASE + 18, v18)
+        if COUNT > 19: tl.store(OUT_PTR + BASE + 19, v19)
+        if COUNT > 20: tl.store(OUT_PTR + BASE + 20, v20)
+        if COUNT > 21: tl.store(OUT_PTR + BASE + 21, v21)
+        if COUNT > 22: tl.store(OUT_PTR + BASE + 22, v22)
+        if COUNT > 23: tl.store(OUT_PTR + BASE + 23, v23)
+        if COUNT > 24: tl.store(OUT_PTR + BASE + 24, v24)
+        if COUNT > 25: tl.store(OUT_PTR + BASE + 25, v25)
+        if COUNT > 26: tl.store(OUT_PTR + BASE + 26, v26)
+        if COUNT > 27: tl.store(OUT_PTR + BASE + 27, v27)
+        if COUNT > 28: tl.store(OUT_PTR + BASE + 28, v28)
+        if COUNT > 29: tl.store(OUT_PTR + BASE + 29, v29)
+        if COUNT > 30: tl.store(OUT_PTR + BASE + 30, v30)
+        if COUNT > 31: tl.store(OUT_PTR + BASE + 31, v31)
+
+    @triton.jit(debug=True)
+    def _checked_group_sizes_to_cu_seqlens_i32_kernel(
+        GS_PTR,
+        CU_PTR,
+        NUM_EXPERTS: tl.int32,
+        EXPECTED_TOTAL: tl.int64,
+        HAS_EXPECTED: tl.constexpr,
+        BLOCK_E: tl.constexpr,
+    ):
+        tl.store(CU_PTR + 0, tl.cast(0, tl.int32))
+        acc = tl.cast(0, tl.int64)
+        offs_base = tl.arange(0, BLOCK_E)
+        for start in range(0, NUM_EXPERTS, BLOCK_E):
+            offs = start + offs_base
+            mask = offs < NUM_EXPERTS
+            vals = tl.load(GS_PTR + offs, mask=mask, other=0).to(tl.int64)
+            tl.device_assert(
+                (~mask) | ((vals >= 0) & (vals <= 2147483647)),
+                "group_sizes entry out of [0, INT32_MAX]",
+            )
+            chunk_prefix = tl.cumsum(vals, axis=0) + acc
+            tl.device_assert(
+                (~mask) | (chunk_prefix <= 2147483647),
+                "cumulative group_sizes exceeds INT32_MAX",
+            )
+            tl.store(CU_PTR + offs + 1, chunk_prefix.to(tl.int32), mask=mask)
+            acc = acc + tl.sum(vals, axis=0)
+        if HAS_EXPECTED:
+            tl.device_assert(
+                acc == EXPECTED_TOTAL,
+                "sum(group_sizes) does not match packed row count",
+            )
 
     @triton.jit
     def _decode_e8m0_to_f32(scale_u32):
@@ -1073,7 +1503,6 @@ if triton is not None:
         # Single coalesced 128B load of interleaved g13 [32, 64] -> split to gate/up [32, 32]
         g13_raw = tl.load(g13_ptr + g_off, mask=mask_g, other=0.0).to(tl.float32)
         gate, up = tl.split(tl.reshape(g13_raw, [32, 32, 2]))
-        dh = tl.load(dh_ptr + h_off, mask=mask_h, other=0.0).to(tl.float32)
 
         sig = tl.sigmoid(gate)
         silu = gate * sig
@@ -1084,27 +1513,37 @@ if triton is not None:
             h_col_hat = yh.to(tl.float8e4nv).to(tl.float32) * sdeq_h[None, :]
             tl.store(h_col_hat_ptr + h_off, h_col_hat.to(tl.bfloat16), mask=mask_h)
 
-        d_up = dh * silu
-        d_gate = dh * up * (sig * (1.0 + gate * (1.0 - sig)))
+        if NEED_DG13_COL or NEED_DG13_ROW:
+            dh = tl.load(dh_ptr + h_off, mask=mask_h, other=0.0).to(tl.float32)
+            d_up = dh * silu
+            d_silu = sig * (1.0 + gate * (1.0 - sig))
+            prod_du = dh * up
+            d_gate_normal = prod_du * d_silu
+            # Guard extreme finite inputs where dh * up spuriously overflows to +/-Inf
+            # while dh * (up * d_silu) remains finite (e.g., large negative gate, large dh & up).
+            prod_ovf = (prod_du.to(tl.uint32, bitcast=True) & 0x7F800000) == 0x7F800000
+            dh_fin = (dh.to(tl.uint32, bitcast=True) & 0x7F800000) != 0x7F800000
+            up_fin = (up.to(tl.uint32, bitcast=True) & 0x7F800000) != 0x7F800000
+            d_gate = tl.where(prod_ovf & dh_fin & up_fin, dh * (up * d_silu), d_gate_normal)
 
-        if NEED_DG13_COL:
-            _, sq_g, sdeq_g, _ = _compute_e8m0_rceil_stats(d_gate, axis=0)
-            yg = tl.minimum(tl.maximum(tl.div_rn(d_gate, sq_g[None, :]), -448.0), 448.0)
-            dg_col_hat = yg.to(tl.float8e4nv).to(tl.float32) * sdeq_g[None, :]
+            if NEED_DG13_COL:
+                _, sq_g, sdeq_g, _ = _compute_e8m0_rceil_stats(d_gate, axis=0)
+                yg = tl.minimum(tl.maximum(tl.div_rn(d_gate, sq_g[None, :]), -448.0), 448.0)
+                dg_col_hat = yg.to(tl.float8e4nv).to(tl.float32) * sdeq_g[None, :]
 
-            _, sq_u, sdeq_u, _ = _compute_e8m0_rceil_stats(d_up, axis=0)
-            yu = tl.minimum(tl.maximum(tl.div_rn(d_up, sq_u[None, :]), -448.0), 448.0)
-            du_col_hat = yu.to(tl.float8e4nv).to(tl.float32) * sdeq_u[None, :]
+                _, sq_u, sdeq_u, _ = _compute_e8m0_rceil_stats(d_up, axis=0)
+                yu = tl.minimum(tl.maximum(tl.div_rn(d_up, sq_u[None, :]), -448.0), 448.0)
+                du_col_hat = yu.to(tl.float8e4nv).to(tl.float32) * sdeq_u[None, :]
 
-            dg_col_2d = tl.reshape(tl.join(dg_col_hat, du_col_hat), [32, 64])
-            tl.store(dg13_col_hat_ptr + g_off, dg_col_2d.to(tl.bfloat16), mask=mask_g)
+                dg_col_2d = tl.reshape(tl.join(dg_col_hat, du_col_hat), [32, 64])
+                tl.store(dg13_col_hat_ptr + g_off, dg_col_2d.to(tl.bfloat16), mask=mask_g)
 
-        if NEED_DG13_ROW:
-            dg_blk = tl.reshape(tl.join(d_gate, d_up), [32, 2, 32])
-            _, sq_r, sdeq_r, _ = _compute_e8m0_rceil_stats(dg_blk, axis=2)
-            yr = tl.minimum(tl.maximum(tl.div_rn(dg_blk, sq_r[:, :, None]), -448.0), 448.0)
-            dg_row_2d = tl.reshape(yr.to(tl.float8e4nv).to(tl.float32) * sdeq_r[:, :, None], [32, 64])
-            tl.store(dg13_row_hat_ptr + g_off, dg_row_2d.to(tl.bfloat16), mask=mask_g)
+            if NEED_DG13_ROW:
+                dg_blk = tl.reshape(tl.join(d_gate, d_up), [32, 2, 32])
+                _, sq_r, sdeq_r, _ = _compute_e8m0_rceil_stats(dg_blk, axis=2)
+                yr = tl.minimum(tl.maximum(tl.div_rn(dg_blk, sq_r[:, :, None]), -448.0), 448.0)
+                dg_row_2d = tl.reshape(yr.to(tl.float8e4nv).to(tl.float32) * sdeq_r[:, :, None], [32, 64])
+                tl.store(dg13_row_hat_ptr + g_off, dg_row_2d.to(tl.bfloat16), mask=mask_g)
 
     @triton.jit
     def _fused_tanh_gelu_quant_dequant_bf16_kernel(
@@ -1616,7 +2055,7 @@ def quant_dequant_1x32_row_bf16(x: Tensor) -> Tensor:
     """Single-pass Triton exact B300 1x32 RCEIL MXFP8 quant+dequant along ``dim=-1`` -> BF16."""
     assert triton is not None
     assert x.shape[-1] % MXFP8_BLOCK_SIZE == 0, f"Last dim {x.shape[-1]} must be divisible by 32"
-    x_c = x if x.is_contiguous() else x.contiguous()
+    x_c = _to_contiguous_resolved(x)
     orig_shape = x_c.shape
     k = int(orig_shape[-1])
     m = int(x_c.numel() // max(k, 1))
@@ -1645,7 +2084,7 @@ def quant_dequant_1x32_col_bf16(x: Tensor) -> Tensor:
     """Single-pass Triton exact B300 1x32 RCEIL MXFP8 quant+dequant along ``dim=-2`` -> BF16."""
     assert triton is not None
     assert x.ndim in (2, 3), f"Expected 2D or 3D tensor, got shape {tuple(x.shape)}"
-    x_c = x if x.is_contiguous() else x.contiguous()
+    x_c = _to_contiguous_resolved(x)
     is_2d = x_c.ndim == 2
     x3 = x_c.unsqueeze(0) if is_2d else x_c
     e, m, n = int(x3.shape[0]), int(x3.shape[1]), int(x3.shape[2])
@@ -1680,7 +2119,7 @@ def quant_dequant_32x32_bf16(w: Tensor) -> Tensor:
     assert m % MXFP8_BLOCK_SIZE == 0 and k % MXFP8_BLOCK_SIZE == 0, (
         f"Both matrix dims ({m}, {k}) must be divisible by 32"
     )
-    w_c = w if w.is_contiguous() else w.contiguous()
+    w_c = _to_contiguous_resolved(w)
     is_2d = w_c.ndim == 2
     w3 = w_c.unsqueeze(0) if is_2d else w_c
     e = int(w3.shape[0])
@@ -1707,7 +2146,7 @@ def quant_dequant_varlen_k_bf16(x_rows: Tensor, cu_seqlens_k: Tensor) -> Tensor:
     """Zero-sync per-expert isolated 1x32 col-wise quant+dequant along ``cu_seqlens_k`` -> BF16 ``(total_K, MN)``."""
     assert triton is not None
     assert x_rows.ndim == 2
-    x_c = x_rows if x_rows.is_contiguous() else x_rows.contiguous()
+    x_c = _to_contiguous_resolved(x_rows)
     total_k, mn = int(x_c.shape[0]), int(x_c.shape[1])
     num_experts = int(cu_seqlens_k.numel()) - 1
     if total_k == 0 or mn == 0 or num_experts <= 0:
@@ -1740,11 +2179,12 @@ def quant_dequant_varlen_k_bf16(x_rows: Tensor, cu_seqlens_k: Tensor) -> Tensor:
         )
     return out
 
+
 def fused_swiglu_quant_dequant_1x32_bf16(g13: Tensor) -> Tensor:
     """Single-pass Triton SwiGLU + 1x32 RCEIL MXFP8 quant_dequant -> BF16 ``(R, H_e)``."""
     assert triton is not None
     assert g13.ndim == 2 and g13.shape[1] % 2 == 0
-    g13_c = g13 if g13.is_contiguous() else g13.contiguous()
+    g13_c = _to_contiguous_resolved(g13)
     rows, two_he = int(g13_c.shape[0]), int(g13_c.shape[1])
     he = two_he // 2
     assert he % MXFP8_BLOCK_SIZE == 0
@@ -1770,7 +2210,7 @@ def fused_swiglu_quant_dequant_1x32_bf16(g13: Tensor) -> Tensor:
 
 def fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(
     g13: Tensor,
-    dh: Tensor,
+    dh: Optional[Tensor],
     cu_seqlens_m: Tensor,
     *,
     need_h_col: bool = True,
@@ -1779,11 +2219,18 @@ def fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(
 ) -> Tuple[Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
     """Single-pass K5-dual exact FP32 SwiGLU bwd emitting ``(h_col_hat, dg13_col_hat, dg13_row_hat)`` BF16."""
     assert triton is not None
-    g13_c = g13 if g13.is_contiguous() else g13.contiguous()
-    dh_c = dh if dh.is_contiguous() else dh.contiguous()
-    rows, he = int(dh_c.shape[0]), int(dh_c.shape[1])
-    two_he = 2 * he
-    assert tuple(g13_c.shape) == (rows, two_he) and he % MXFP8_BLOCK_SIZE == 0
+    g13_c = _to_contiguous_resolved(g13)
+    rows, two_he = int(g13_c.shape[0]), int(g13_c.shape[1])
+    assert g13_c.ndim == 2 and two_he % 2 == 0
+    he = two_he // 2
+    assert he % MXFP8_BLOCK_SIZE == 0
+    need_dh = bool(need_dg13_col or need_dg13_row)
+    if need_dh:
+        assert dh is not None, "dh is required when need_dg13_col or need_dg13_row is True"
+        dh_c = _to_contiguous_resolved(dh)
+        assert tuple(dh_c.shape) == (rows, he), f"Expected dh shape {(rows, he)}, got {tuple(dh_c.shape)}"
+    else:
+        dh_c = g13_c
     num_experts = int(cu_seqlens_m.numel()) - 1
 
     h_col = torch.empty((rows, he), dtype=torch.bfloat16, device=g13_c.device) if need_h_col else None
@@ -1798,7 +2245,8 @@ def fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(
     cu_blks = F.pad(blk_counts.cumsum(0, dtype=torch.int32), (1, 0))
     max_blks = (rows // MXFP8_BLOCK_SIZE) + num_experts
 
-    dummy = g13_c
+    dummy = h_col if h_col is not None else (dg13_col if dg13_col is not None else dg13_row)
+    assert dummy is not None
     grid = (max_blks, _ceil_div(he, 32))
     with torch.cuda.device(g13_c.device):
         _fused_swiglu_bwd_dual_varlen_k_bf16_kernel[grid](
@@ -1821,9 +2269,9 @@ def fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(
 
 
 def fused_tanh_gelu_quant_dequant_1x32_bf16(preact: Tensor) -> Tensor:
-    """Single-pass Triton tanh-GELU tanh-GELU + exact 1x32 RCEIL MXFP8 quant_dequant -> BF16."""
+    """Single-pass Triton tanh-GELU + exact 1x32 RCEIL MXFP8 quant_dequant -> BF16."""
     assert triton is not None
-    pre_c = preact if preact.is_contiguous() else preact.contiguous()
+    pre_c = _to_contiguous_resolved(preact)
     rows, cols = int(pre_c.shape[0]), int(pre_c.shape[1])
     assert cols % MXFP8_BLOCK_SIZE == 0
     out = torch.empty((rows, cols), dtype=torch.bfloat16, device=pre_c.device)
@@ -1855,11 +2303,12 @@ def quantize_varlen_m_packed_sm90(
 ) -> Tuple[Tensor, Tensor]:
     """Zero-sync Triton ``varlen_m`` 1x32 RCEIL MXFP8 quantizer emitting ``(q_e4m3, sf_128x4)``."""
     assert triton is not None
-    x_c = x if x.is_contiguous() else x.contiguous()
+    x_c = _to_contiguous_resolved(x)
     rows, dim = int(x_c.shape[0]), int(x_c.shape[1])
     assert dim % MXFP8_BLOCK_SIZE == 0
     num_experts = int(cu_seqlens_m.numel()) - 1
     assert num_experts >= 0
+    assert num_experts > 0 or rows == 0, f"Cannot quantize {rows} rows with 0 experts"
     total_tiles = _varlen_total_tiles_no_sync(rows, num_experts)
     sf_k = dim // MXFP8_BLOCK_SIZE
     rk = _ceil_div(sf_k, SF_TILE_K)
@@ -1876,7 +2325,7 @@ def quantize_varlen_m_packed_sm90(
         q_u8 = torch.empty((rows, dim), dtype=torch.uint8, device=x_c.device)
         sf_u8 = torch.full(sf_shape, int(sf_pad_byte) & 0xFF, dtype=torch.uint8, device=x_c.device)
 
-    if rows > 0 and dim > 0:
+    if rows > 0 and dim > 0 and num_experts > 0:
         cu_i32 = _cu_to_i32(cu_seqlens_m, x_c.device)
         block_m = 8
         block_sf_k = 8
@@ -1917,10 +2366,11 @@ def quantize_varlen_k_packed_sm90(
 ) -> Tuple[Tensor, Tensor]:
     """Zero-sync Triton ``varlen_k`` per-expert col-wise quantizer -> ``(q_mn_k [MN, total_K] stride=(1,MN), sf_128x4)``."""
     assert triton is not None
-    x_c = x_rows if x_rows.is_contiguous() else x_rows.contiguous()
+    x_c = _to_contiguous_resolved(x_rows)
     total_k, mn = int(x_c.shape[0]), int(x_c.shape[1])
     num_experts = int(cu_seqlens_k.numel()) - 1
     assert num_experts >= 0
+    assert num_experts > 0 or total_k == 0, f"Cannot quantize {total_k} rows with 0 experts"
     total_tiles = _varlen_total_tiles_no_sync(total_k, num_experts)
     rm = _ceil_div(mn, SF_TILE_M)
     sf_shape = (1, rm, total_tiles, 32, 4, 4)
@@ -1963,9 +2413,10 @@ def quantize_mxfp8_weight_32x32(w: Tensor, *, sf_pad_byte: int = 0) -> MXFP8Weig
     assert m % MXFP8_BLOCK_SIZE == 0 and k % MXFP8_BLOCK_SIZE == 0, (
         f"Both matrix dims ({m}, {k}) must be divisible by {MXFP8_BLOCK_SIZE}"
     )
-    if triton is not None and w.is_cuda:
-        is_2d = w.ndim == 2
-        w3 = (w.unsqueeze(0) if is_2d else w).contiguous()
+    w_res = _to_contiguous_resolved(w)
+    if triton is not None and w_res.is_cuda:
+        is_2d = w_res.ndim == 2
+        w3 = w_res.unsqueeze(0) if is_2d else w_res
         e = int(w3.shape[0])
         nm_tiles = m // MXFP8_BLOCK_SIZE
         nk_tiles = k // MXFP8_BLOCK_SIZE
@@ -1999,10 +2450,22 @@ def quantize_mxfp8_weight_32x32(w: Tensor, *, sf_pad_byte: int = 0) -> MXFP8Weig
             packed_sf_pad_byte=int(sf_pad_byte) & 0xFF,
         )
 
-    prefix = w.shape[:-2]
+    prefix = w_res.shape[:-2]
+    if w_res.numel() == 0:
+        qdata = torch.empty((*prefix, m, k), dtype=torch.uint8, device=w_res.device).view(torch.float8_e4m3fn)
+        tile_scales = torch.empty(
+            (*prefix, m // MXFP8_BLOCK_SIZE, k // MXFP8_BLOCK_SIZE),
+            dtype=torch.uint8,
+            device=w_res.device,
+        ).view(torch.float8_e8m0fnu)
+        return MXFP8Weight32x32(
+            qdata=qdata,
+            tile_scales=tile_scales,
+            orig_dtype=w.dtype,
+            packed_sf_pad_byte=int(sf_pad_byte) & 0xFF,
+        )
     blocks = (
-        w.contiguous()
-        .view(*prefix, m // MXFP8_BLOCK_SIZE, MXFP8_BLOCK_SIZE, k // MXFP8_BLOCK_SIZE, MXFP8_BLOCK_SIZE)
+        w_res.view(*prefix, m // MXFP8_BLOCK_SIZE, MXFP8_BLOCK_SIZE, k // MXFP8_BLOCK_SIZE, MXFP8_BLOCK_SIZE)
         .to(torch.float32)
     )
     reduce_dims = (blocks.ndim - 3, blocks.ndim - 1)
@@ -2020,10 +2483,11 @@ def quantize_mxfp8_weight_32x32(w: Tensor, *, sf_pad_byte: int = 0) -> MXFP8Weig
 def fused_tanh_gelu_fwd_bwd_bf16(preact: Tensor, dpost: Tensor) -> Tuple[Tensor, Tensor]:
     """Single-pass coalesced BF16 ``(post, dpre)`` from ``(preact, dpost)``."""
     assert triton is not None
-    pre_c = preact if preact.is_contiguous() else preact.contiguous()
-    dp_c = dpost if dpost.is_contiguous() else dpost.contiguous()
-    post = torch.empty_like(pre_c)
-    dpre = torch.empty_like(pre_c)
+    pre_c = _to_contiguous_resolved(preact)
+    dp_c = _to_contiguous_resolved(dpost)
+    assert pre_c.shape == dp_c.shape, f"Shape mismatch: preact={tuple(pre_c.shape)} vs dpost={tuple(dp_c.shape)}"
+    post = torch.empty(pre_c.shape, dtype=torch.bfloat16, device=pre_c.device)
+    dpre = torch.empty(pre_c.shape, dtype=torch.bfloat16, device=pre_c.device)
     n = int(pre_c.numel())
     if n > 0:
         block = 4096
@@ -2097,11 +2561,12 @@ def _sm90_bf16_grouped_varlen_m(
     if use_quack:
         import quack.gemm_interface as gi
 
-        if out is not None and out.dtype == torch.bfloat16 and out.is_contiguous():
-            gi.gemm(a_bf16, rhs_3d, out=out, cu_seqlens_m=cu_i32, tuned=False)
-            return out
-        y_bf16 = torch.empty((total_m, n), dtype=torch.bfloat16, device=dev)
-        gi.gemm(a_bf16, rhs_3d, out=y_bf16, cu_seqlens_m=cu_i32, tuned=False)
+        with torch.cuda.device(dev):
+            if out is not None and out.dtype == torch.bfloat16 and out.is_contiguous():
+                gi.gemm(a_bf16, rhs_3d, out=out, cu_seqlens_m=cu_i32, tuned=False)
+                return out
+            y_bf16 = torch.empty((total_m, n), dtype=torch.bfloat16, device=dev)
+            gi.gemm(a_bf16, rhs_3d, out=y_bf16, cu_seqlens_m=cu_i32, tuned=False)
         if out is not None:
             out.copy_(y_bf16)
             return out
@@ -2109,19 +2574,52 @@ def _sm90_bf16_grouped_varlen_m(
 
     grouped_mm_fn = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
     if grouped_mm_fn is not None and a_bf16.dtype == torch.bfloat16 and rhs_3d.dtype == torch.bfloat16:
-        offs = cu_i32[1:].contiguous()
-        y_bf16 = grouped_mm_fn(a_bf16, rhs_3d, offs=offs)
+        with torch.cuda.device(dev):
+            offs = cu_i32[1:].contiguous()
+            y_bf16 = grouped_mm_fn(a_bf16, rhs_3d, offs=offs)
     else:
+        if _is_cuda_stream_capturing(dev):
+            raise RuntimeError(
+                "CUDA Graph capture requires quack or torch.nn.functional.grouped_mm "
+                "(per-expert CPU-sync loop fallback cannot run during stream capture)."
+            )
         cu_list = cu_i32.cpu().tolist()
         y_bf16 = torch.empty((total_m, n), dtype=torch.bfloat16, device=dev)
-        for idx in range(num_experts):
-            s0, s1 = cu_list[idx], cu_list[idx + 1]
-            if s1 > s0:
-                torch.mm(a_bf16[s0:s1], rhs_3d[idx], out=y_bf16[s0:s1])
+        with torch.cuda.device(dev):
+            for idx in range(num_experts):
+                s0, s1 = cu_list[idx], cu_list[idx + 1]
+                if s1 > s0:
+                    torch.mm(a_bf16[s0:s1], rhs_3d[idx], out=y_bf16[s0:s1])
     if out is not None:
         out.copy_(y_bf16)
         return out
     return y_bf16 if out_dtype == torch.bfloat16 else y_bf16.to(out_dtype)
+
+
+# Minimum mapped bytes required from operand data_ptr() for quack's ragged-TMA varlen_k path.
+_QUACK_VARLEN_K_MIN_OPERAND_BYTES: int = 128 * 1024
+
+
+def _ensure_quack_varlen_k_min_mapped_bytes(t_rows: Tensor) -> Tensor:
+    """Ensure a contiguous ``varlen_k`` operand has >= 128 KiB mapped from ``data_ptr()``.
+
+    Works around an upstream ``quack`` ragged-TMA ``varlen_k`` boundary fault
+    (``cudaErrorIllegalAddress``) when an operand smaller than 128 KiB lands within the final
+    128 KiB of a CUDA VM segment adjacent to unmapped memory. Zero allocation / zero copy for
+    all production-sized tensors (>= 128 KiB).
+    """
+    t_c = _to_contiguous_resolved(t_rows)
+    if t_c.numel() == 0:
+        return t_c
+    el = t_c.element_size()
+    rem_storage_bytes = int(t_c.untyped_storage().nbytes()) - int(t_c.storage_offset()) * el
+    if rem_storage_bytes >= _QUACK_VARLEN_K_MIN_OPERAND_BYTES:
+        return t_c
+    min_elems = (_QUACK_VARLEN_K_MIN_OPERAND_BYTES + el - 1) // el
+    buf = torch.empty((min_elems,), dtype=t_c.dtype, device=t_c.device)
+    front = buf[: t_c.numel()].view(t_c.shape)
+    front.copy_(t_c)
+    return front
 
 
 def _sm90_bf16_grouped_varlen_k(
@@ -2196,26 +2694,30 @@ def _sm90_bf16_grouped_varlen_k(
     if use_quack:
         import quack.gemm_interface as gi
 
-        if add_to_output:
-            assert out is not None
-            if out.dtype == torch.bfloat16 and out.is_contiguous():
-                gi.gemm_add_inplace(a_t, b_row_bf16, out, alpha=1.0, beta=1.0, cu_seqlens_k=cu_i32, tuned=False)
+        with torch.cuda.device(dev):
+            a_safe = _ensure_quack_varlen_k_min_mapped_bytes(a_row_bf16)
+            b_safe = _ensure_quack_varlen_k_min_mapped_bytes(b_row_bf16)
+            a_t_q = a_safe.t()
+            if add_to_output:
+                assert out is not None
+                if out.dtype == torch.bfloat16 and out.is_contiguous():
+                    gi.gemm_add_inplace(a_t_q, b_safe, out, alpha=1.0, beta=1.0, cu_seqlens_k=cu_i32, tuned=False)
+                    return out
+                # Non-contiguous or non-bf16 out: compute into zeroed temp (empty groups stay 0) and add_
+                tmp = torch.empty((num_experts, m_out, n_out), dtype=torch.bfloat16, device=dev)
+                _zero_empty_groups_sm90(tmp, cu_i32)
+                gi.gemm(a_t_q, b_safe, out=tmp, cu_seqlens_k=cu_i32, tuned=False)
+                out.add_(tmp if out.dtype == torch.bfloat16 else tmp.to(out.dtype))
                 return out
-            # Non-contiguous or non-bf16 out: compute into zeroed temp (empty groups stay 0) and add_
-            tmp = torch.empty((num_experts, m_out, n_out), dtype=torch.bfloat16, device=dev)
-            _zero_empty_groups_sm90(tmp, cu_i32)
-            gi.gemm(a_t, b_row_bf16, out=tmp, cu_seqlens_k=cu_i32, tuned=False)
-            out.add_(tmp if out.dtype == torch.bfloat16 else tmp.to(out.dtype))
-            return out
 
-        if out is not None and out.dtype == torch.bfloat16 and out.is_contiguous():
-            _zero_empty_groups_sm90(out, cu_i32)
-            gi.gemm(a_t, b_row_bf16, out=out, cu_seqlens_k=cu_i32, tuned=False)
-            return out
+            if out is not None and out.dtype == torch.bfloat16 and out.is_contiguous():
+                _zero_empty_groups_sm90(out, cu_i32)
+                gi.gemm(a_t_q, b_safe, out=out, cu_seqlens_k=cu_i32, tuned=False)
+                return out
 
-        res_bf16 = torch.empty((num_experts, m_out, n_out), dtype=torch.bfloat16, device=dev)
-        _zero_empty_groups_sm90(res_bf16, cu_i32)
-        gi.gemm(a_t, b_row_bf16, out=res_bf16, cu_seqlens_k=cu_i32, tuned=False)
+            res_bf16 = torch.empty((num_experts, m_out, n_out), dtype=torch.bfloat16, device=dev)
+            _zero_empty_groups_sm90(res_bf16, cu_i32)
+            gi.gemm(a_t_q, b_safe, out=res_bf16, cu_seqlens_k=cu_i32, tuned=False)
         if out is not None:
             out.copy_(res_bf16)
             return out
@@ -2224,15 +2726,22 @@ def _sm90_bf16_grouped_varlen_k(
     # F.grouped_mm / torch._grouped_mm / per-expert torch.mm fallback (zeros empty groups automatically)
     grouped_mm_fn = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
     if grouped_mm_fn is not None and a_t.dtype == torch.bfloat16 and b_row_bf16.dtype == torch.bfloat16:
-        offs = cu_i32[1:].contiguous()
-        res_bf16 = grouped_mm_fn(a_t, b_row_bf16, offs=offs)
+        with torch.cuda.device(dev):
+            offs = cu_i32[1:].contiguous()
+            res_bf16 = grouped_mm_fn(a_t, b_row_bf16, offs=offs)
     else:
+        if _is_cuda_stream_capturing(dev):
+            raise RuntimeError(
+                "CUDA Graph capture requires quack or torch.nn.functional.grouped_mm "
+                "(per-expert CPU-sync loop fallback cannot run during stream capture)."
+            )
         cu_list = cu_i32.cpu().tolist()
         res_bf16 = torch.zeros((num_experts, m_out, n_out), dtype=torch.bfloat16, device=dev)
-        for idx in range(num_experts):
-            s0, s1 = cu_list[idx], cu_list[idx + 1]
-            if s1 > s0:
-                torch.mm(a_row_bf16[s0:s1].t(), b_row_bf16[s0:s1], out=res_bf16[idx])
+        with torch.cuda.device(dev):
+            for idx in range(num_experts):
+                s0, s1 = cu_list[idx], cu_list[idx + 1]
+                if s1 > s0:
+                    torch.mm(a_row_bf16[s0:s1].t(), b_row_bf16[s0:s1], out=res_bf16[idx])
     if add_to_output:
         assert out is not None
         out.add_(res_bf16 if out.dtype == torch.bfloat16 else res_bf16.to(out.dtype))
@@ -2466,8 +2975,8 @@ def sm90_mxfp8_grouped_gemm_wgrad_hp(
     add_to_output: bool = False,
 ) -> Tensor:
     """Fast SM90 ``bf16``-backend ``wgrad`` directly from HP ``(lhs, rhs)`` via fused ``quant_dequant_varlen_k_bf16``."""
-    lhs_rows = lhs.t().contiguous() if lhs_is_already_t else (lhs if lhs.is_contiguous() else lhs.contiguous())
-    rhs_rows = rhs.t().contiguous() if rhs_is_already_t else (rhs if rhs.is_contiguous() else rhs.contiguous())
+    lhs_rows = _to_contiguous_resolved(lhs.t() if lhs_is_already_t else lhs)
+    rhs_rows = _to_contiguous_resolved(rhs.t() if rhs_is_already_t else rhs)
     a_row_bf16 = quant_dequant_varlen_k_bf16(lhs_rows, cu_seqlens_k)
     b_row_bf16 = quant_dequant_varlen_k_bf16(rhs_rows, cu_seqlens_k)
     return _sm90_bf16_grouped_varlen_k(
@@ -2486,14 +2995,30 @@ def sm90_mxfp8_grouped_gemm_wgrad_hp(
 
 
 def clear_sm90_act_qd_cache() -> None:
+    """Clear the process-global 1-slot E=1 activation quant-dequant cache."""
     with _SM90_ACT_QD_LOCK:
         _SM90_ACT_QD_CACHE.clear()
 
 
+def _cleanup_sm90_act_qd_cache_at_exit() -> None:
+    with _SM90_ACT_QD_LOCK:
+        had_entries = bool(_SM90_ACT_QD_CACHE)
+        _SM90_ACT_QD_CACHE.clear()
+    if had_entries and torch.cuda.is_available() and torch.cuda.is_initialized():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_sm90_act_qd_cache_at_exit)
+
+
 def _evict_sm90_act_qd_slot(dev_key: int, slot_id: int) -> None:
-    entry = _SM90_ACT_QD_CACHE.get(dev_key)
-    if entry is not None and entry[0] == slot_id:
-        _SM90_ACT_QD_CACHE.pop(dev_key, None)
+    with _SM90_ACT_QD_LOCK:
+        entry = _SM90_ACT_QD_CACHE.get(dev_key)
+        if entry is not None and entry[0] == slot_id:
+            _SM90_ACT_QD_CACHE.pop(dev_key, None)
 
 
 def _quant_dequant_e1_row_dedup(x_c: Tensor, owner_hint: Optional[Tensor] = None) -> Tensor:
@@ -2501,11 +3026,19 @@ def _quant_dequant_e1_row_dedup(x_c: Tensor, owner_hint: Optional[Tensor] = None
 
     Sibling dense projections sharing ``x`` (e.g. ``fc1(x)`` + ``fc3(x)``, or
     ``wq(mx)`` + ``wk(mx)`` + ``wr(mx)``) read and quant-dequant ``x`` only once!
-    Disabled under CUDA Graph capture or when ``XLLM_MXFP8_DEDUP_ACT_QUANT=0``.
+    Disabled under CUDA Graph capture, inference mode, or when ``XLLM_MXFP8_DEDUP_ACT_QUANT=0``.
+    Must be cleared at step boundaries via ``clear_sm90_act_qd_cache()``.
     """
     global _SM90_ACT_QD_NEXT_ID
 
-    if not mxfp8_dedup_act_quant_enabled() or x_c.shape[0] == 0 or torch.cuda.is_current_stream_capturing():
+    if (
+        not mxfp8_dedup_act_quant_enabled()
+        or not x_c.is_cuda
+        or x_c.shape[0] == 0
+        or x_c.is_neg()
+        or x_c.is_inference()
+        or _is_cuda_stream_capturing(x_c.device)
+    ):
         return quant_dequant_1x32_row_bf16(x_c)
 
     dev_key = x_c.device.index if x_c.device.index is not None else torch.cuda.current_device()
@@ -2513,6 +3046,8 @@ def _quant_dequant_e1_row_dedup(x_c: Tensor, owner_hint: Optional[Tensor] = None
 
     raw_owner = x_c._base if x_c._base is not None else x_c
     if owner_hint is not None:
+        if owner_hint.is_inference() or owner_hint.is_neg():
+            return quant_dequant_1x32_row_bf16(x_c)
         hint_base = owner_hint._base if owner_hint._base is not None else owner_hint
         if hint_base.untyped_storage().data_ptr() == raw_owner.untyped_storage().data_ptr():
             owner = hint_base
@@ -2521,30 +3056,52 @@ def _quant_dequant_e1_row_dedup(x_c: Tensor, owner_hint: Optional[Tensor] = None
     else:
         owner = raw_owner
 
+    if owner.is_inference() or owner.is_neg():
+        return quant_dequant_1x32_row_bf16(x_c)
+
     try:
-        storage_ptr = int(x_c.untyped_storage().data_ptr())
+        storage = x_c.untyped_storage()
+        owner_storage = owner.untyped_storage()
+        storage_nbytes = int(storage.nbytes())
+        owner_storage_nbytes = int(owner_storage.nbytes())
+        if storage_nbytes <= 0 or owner_storage_nbytes <= 0:
+            return quant_dequant_1x32_row_bf16(x_c)
+        storage_ptr = int(storage.data_ptr())
         data_ptr = int(x_c.data_ptr())
+        storage_offset = int(x_c.storage_offset())
         x_ver = int(x_c._version)
         owner_ver = int(owner._version)
+        hint_ver = int(owner_hint._version) if (owner_hint is not None and owner_hint is not x_c and owner_hint is not owner) else -1
     except Exception:
         return quant_dequant_1x32_row_bf16(x_c)
 
     cache_key = (
+        id(owner),
+        id(storage),
         storage_ptr,
+        storage_nbytes,
         data_ptr,
+        storage_offset,
         tuple(x_c.shape),
         tuple(x_c.stride()),
         x_c.dtype,
         x_ver,
         owner_ver,
+        hint_ver,
         stream_key,
     )
 
     with _SM90_ACT_QD_LOCK:
         entry = _SM90_ACT_QD_CACHE.get(dev_key)
         if entry is not None:
-            _, prev_key, prev_ref, prev_x_hat = entry
-            if prev_key == cache_key and prev_ref() is owner:
+            _, prev_key, prev_owner_ref, prev_storage_ref, prev_s_nb, prev_os_nb, prev_x_hat = entry
+            if (
+                prev_key == cache_key
+                and prev_owner_ref() is owner
+                and (prev_storage_ref is None or prev_storage_ref() is storage)
+                and storage_nbytes == prev_s_nb
+                and owner_storage_nbytes == prev_os_nb
+            ):
                 return prev_x_hat
 
     x_hat = quant_dequant_1x32_row_bf16(x_c)
@@ -2552,8 +3109,21 @@ def _quant_dequant_e1_row_dedup(x_c: Tensor, owner_hint: Optional[Tensor] = None
         with _SM90_ACT_QD_LOCK:
             _SM90_ACT_QD_NEXT_ID += 1
             slot_id = _SM90_ACT_QD_NEXT_ID
-            owner_ref = weakref.ref(owner, lambda _r, dk=dev_key, sid=slot_id: _evict_sm90_act_qd_slot(dk, sid))
-            _SM90_ACT_QD_CACHE[dev_key] = (slot_id, cache_key, owner_ref, x_hat)
+            evict_cb = lambda _r, dk=dev_key, sid=slot_id: _evict_sm90_act_qd_slot(dk, sid)
+            owner_ref = weakref.ref(owner, evict_cb)
+            try:
+                storage_ref: Any = weakref.ref(storage, evict_cb)
+            except TypeError:
+                storage_ref = None
+            _SM90_ACT_QD_CACHE[dev_key] = (
+                slot_id,
+                cache_key,
+                owner_ref,
+                storage_ref,
+                storage_nbytes,
+                owner_storage_nbytes,
+                x_hat,
+            )
     except TypeError:
         pass
     return x_hat
@@ -2581,7 +3151,7 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
         use_32x32_weights: bool,
         cache_mxfp8_weights: bool,
     ) -> Tensor:
-        x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+        x_c = _to_contiguous_resolved(x_2d)
         x_dtype = x_c.dtype
         w_in = weight if weight.dtype == x_dtype else weight.to(dtype=x_dtype)
         w_hat = quant_dequant_32x32_bf16(w_in) if use_32x32_weights else quant_dequant_1x32_row_bf16(w_in)
@@ -2594,10 +3164,16 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
         else:
             y = torch.mm(x_hat, w_hat.t()).to(x_dtype)
 
+        fwd_capturing = _is_cuda_stream_capturing(x_c.device)
         ctx.save_for_backward(x_c, weight)
         ctx.x_dtype = x_dtype
         ctx.use_32x32_weights = bool(use_32x32_weights)
-        ctx.cached_w_hat = w_hat if (cache_mxfp8_weights and use_32x32_weights) else None
+        ctx.w_version = _safe_tensor_version(weight)
+        ctx.cached_w_hat = (
+            w_hat
+            if (cache_mxfp8_weights and use_32x32_weights and not fwd_capturing and ctx.w_version >= 0)
+            else None
+        )
         return y
 
     @staticmethod
@@ -2606,12 +3182,14 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
         x_dtype = ctx.x_dtype
         w_hat: Optional[Tensor] = ctx.cached_w_hat
         ctx.cached_w_hat = None
+        if w_hat is not None:
+            if _is_cuda_stream_capturing(x_c.device) or _safe_tensor_version(weight) != ctx.w_version:
+                w_hat = None
 
         dy_c = dy if dy.dtype == x_dtype else dy.to(dtype=x_dtype)
         if dy_c.ndim != 2:
             dy_c = dy_c.reshape(-1, int(dy_c.shape[-1]))
-        if not dy_c.is_contiguous():
-            dy_c = dy_c.contiguous()
+        dy_c = _to_contiguous_resolved(dy_c)
 
         need_dx = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
@@ -2694,21 +3272,31 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
         cache_mxfp8_weights: bool,
         num_groups: int,
     ) -> Tensor:
-        x_c = x if x.is_contiguous() else x.contiguous()
+        x_c = _to_contiguous_resolved(x)
         x_dtype = x_c.dtype
         w_was_2d = w.ndim == 2 and num_groups > 0
-        w_3d = w.contiguous().view(num_groups, int(w.shape[0]) // num_groups, int(w.shape[1])) if w_was_2d else w
+        w_3d = (
+            _to_contiguous_resolved(w).view(num_groups, int(w.shape[0]) // num_groups, int(w.shape[1]))
+            if w_was_2d
+            else _to_contiguous_resolved(w)
+        )
         w_in = w_3d if w_3d.dtype == x_dtype else w_3d.to(dtype=x_dtype)
         w_hat = quant_dequant_32x32_bf16(w_in) if use_32x32_weights else quant_dequant_1x32_row_bf16(w_in)
         x_hat = quant_dequant_1x32_row_bf16(x_c)
         y = _sm90_bf16_grouped_varlen_m(x_hat, w_hat, cu_seqlens_m, b_is_nk=True, out_dtype=x_dtype)
 
+        fwd_capturing = _is_cuda_stream_capturing(x_c.device)
         ctx.save_for_backward(x_c, w, cu_seqlens_m)
         ctx.x_dtype = x_dtype
         ctx.w_was_2d = bool(w_was_2d)
         ctx.num_groups = int(num_groups)
         ctx.use_32x32_weights = bool(use_32x32_weights)
-        ctx.cached_w_hat = w_hat if (cache_mxfp8_weights and use_32x32_weights) else None
+        ctx.w_version = _safe_tensor_version(w)
+        ctx.cached_w_hat = (
+            w_hat
+            if (cache_mxfp8_weights and use_32x32_weights and not fwd_capturing and ctx.w_version >= 0)
+            else None
+        )
         return y
 
     @staticmethod
@@ -2717,10 +3305,11 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
         x_dtype = ctx.x_dtype
         w_hat: Optional[Tensor] = ctx.cached_w_hat
         ctx.cached_w_hat = None
+        if w_hat is not None:
+            if _is_cuda_stream_capturing(x_c.device) or _safe_tensor_version(w) != ctx.w_version:
+                w_hat = None
 
-        dy_c = dy if dy.dtype == x_dtype else dy.to(dtype=x_dtype)
-        if not dy_c.is_contiguous():
-            dy_c = dy_c.contiguous()
+        dy_c = _to_contiguous_resolved(dy if dy.dtype == x_dtype else dy.to(dtype=x_dtype))
 
         need_dx = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
@@ -2736,9 +3325,9 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
             assert dy_hat is not None
             if w_hat is None:
                 w_3d = (
-                    w.contiguous().view(ctx.num_groups, int(w.shape[0]) // ctx.num_groups, int(w.shape[1]))
+                    _to_contiguous_resolved(w).view(ctx.num_groups, int(w.shape[0]) // ctx.num_groups, int(w.shape[1]))
                     if ctx.w_was_2d
-                    else w
+                    else _to_contiguous_resolved(w)
                 )
                 w_in = w_3d if w_3d.dtype == x_dtype else w_3d.to(dtype=x_dtype)
                 w_hat = quant_dequant_32x32_bf16(w_in) if ctx.use_32x32_weights else quant_dequant_1x32_col_bf16(w_in)
@@ -2767,8 +3356,24 @@ def sm90_mxfp8_grouped_linear_fn(
     cache_mxfp8_weights: bool = False,
 ) -> Tensor:
     """Autograd-enabled exact MXFP8 grouped linear ``Y_e = X_e @ W_e^T`` (MoVA)."""
+    assert x.ndim == 2, f"Expected 2D x, got {tuple(x.shape)}"
     n_groups = int(num_groups) if (weight.ndim == 2 and num_groups > 0) else int(weight.shape[0])
-    cu_seqlens_m = _group_sizes_to_cu_seqlens_i32(group_sizes, n_groups, x.device)
+    assert n_groups > 0, f"num_groups must be > 0, got {n_groups}"
+    if weight.ndim == 2:
+        assert int(weight.shape[0]) % n_groups == 0, f"weight.shape[0] ({weight.shape[0]}) not divisible by {n_groups}"
+        out_dim = int(weight.shape[0]) // n_groups
+        in_dim = int(weight.shape[1])
+    else:
+        assert weight.ndim == 3 and int(weight.shape[0]) == n_groups
+        out_dim = int(weight.shape[1])
+        in_dim = int(weight.shape[2])
+    assert int(x.shape[1]) == in_dim, f"x.shape[1] ({x.shape[1]}) != weight in_dim ({in_dim})"
+    assert in_dim % MXFP8_BLOCK_SIZE == 0 and out_dim % MXFP8_BLOCK_SIZE == 0, (
+        f"Grouped linear dims ({out_dim}, {in_dim}) must be divisible by {MXFP8_BLOCK_SIZE}"
+    )
+    cu_seqlens_m = _group_sizes_to_cu_seqlens_i32(
+        group_sizes, n_groups, x.device, expected_total_rows=int(x.shape[0])
+    )
     return _Sm90Mxfp8GroupedLinearFunc.apply(
         x,
         weight,
@@ -2795,11 +3400,27 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
         use_32x32_weights: bool,
         cache_mxfp8_weights: bool,
     ) -> Tensor:
-        x_c = x if x.is_contiguous() else x.contiguous()
+        x_c = _to_contiguous_resolved(x)
         rows, dim = int(x_c.shape[0]), int(x_c.shape[1])
         x_dtype = x_c.dtype
         e, w13_3d = _unpack_w13_3d(w1, w3, w13, n_local, dim)
+        assert w2.ndim == 2 and tuple(w2.shape) == (n_local * dim, e), (
+            f"Expected 2D w2 of shape ({n_local * dim}, {e}), got {tuple(w2.shape)}"
+        )
         w13_in = w13_3d if w13_3d.dtype == x_dtype else w13_3d.to(dtype=x_dtype)
+
+        fwd_capturing = _is_cuda_stream_capturing(x_c.device)
+        w13_ver = _safe_tensor_version(w13) if w13 is not None else -1
+        w1_ver = _safe_tensor_version(w1)
+        w3_ver = _safe_tensor_version(w3)
+        w2_ver = _safe_tensor_version(w2)
+        can_cache_w13 = (
+            cache_mxfp8_weights
+            and use_32x32_weights
+            and not fwd_capturing
+            and ((w13_ver >= 0) if w13 is not None else (w1_ver >= 0 and w3_ver >= 0))
+        )
+        can_cache_w2 = cache_mxfp8_weights and use_32x32_weights and not fwd_capturing and w2_ver >= 0
 
         if use_32x32_weights:
             w13_hat = quant_dequant_32x32_bf16(w13_in)
@@ -2807,19 +3428,19 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
             w13_hat = quant_dequant_1x32_row_bf16(w13_in)
         x_hat = quant_dequant_1x32_row_bf16(x_c)
         g13 = _sm90_bf16_grouped_varlen_m(x_hat, w13_hat, cu_seqlens_m, b_is_nk=True, out_dtype=x_dtype)
-        cached_w13 = w13_hat if (cache_mxfp8_weights and use_32x32_weights) else None
+        cached_w13 = w13_hat if can_cache_w13 else None
         del x_hat, w13_hat, w13_3d
 
         h_hat = fused_swiglu_quant_dequant_1x32_bf16(g13)
 
-        w2_3d = w2.contiguous().view(n_local, dim, e)
+        w2_3d = _to_contiguous_resolved(w2).view(n_local, dim, e)
         w2_in = w2_3d if w2_3d.dtype == x_dtype else w2_3d.to(dtype=x_dtype)
         if use_32x32_weights:
             w2_hat = quant_dequant_32x32_bf16(w2_in)
         else:
             w2_hat = quant_dequant_1x32_row_bf16(w2_in)
         y = _sm90_bf16_grouped_varlen_m(h_hat, w2_hat, cu_seqlens_m, b_is_nk=True, out_dtype=x_dtype)
-        cached_w2 = w2_hat if (cache_mxfp8_weights and use_32x32_weights) else None
+        cached_w2 = w2_hat if can_cache_w2 else None
         del h_hat, w2_hat, w2_3d
 
         empty_w = torch.empty(0, dtype=w2.dtype, device=w2.device)
@@ -2838,6 +3459,10 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
         ctx.e = e
         ctx.dim = dim
         ctx.use_32x32_weights = bool(use_32x32_weights)
+        ctx.w2_ver = w2_ver
+        ctx.w13_ver = w13_ver
+        ctx.w1_ver = w1_ver
+        ctx.w3_ver = w3_ver
         ctx.cached_w13 = cached_w13
         ctx.cached_w2 = cached_w2
         return y
@@ -2857,27 +3482,38 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
         cached_w13 = ctx.cached_w13
         ctx.cached_w2 = None
         ctx.cached_w13 = None
+        bwd_capturing = _is_cuda_stream_capturing(x_c.device)
+        if bwd_capturing or _safe_tensor_version(w2) != ctx.w2_ver:
+            cached_w2 = None
+        if bwd_capturing or (
+            (_safe_tensor_version(w13) != ctx.w13_ver)
+            if ctx.has_w13
+            else (_safe_tensor_version(w1) != ctx.w1_ver or _safe_tensor_version(w3) != ctx.w3_ver)
+        ):
+            cached_w13 = None
 
-        dy_c = dy if dy.dtype == x_dtype else dy.to(dtype=x_dtype)
-        if not dy_c.is_contiguous():
-            dy_c = dy_c.contiguous()
+        dy_c = _to_contiguous_resolved(dy if dy.dtype == x_dtype else dy.to(dtype=x_dtype))
 
         need_dx = bool(ctx.needs_input_grad[0])
         need_w2 = bool(ctx.needs_input_grad[1])
         need_w13 = bool(ctx.needs_input_grad[4] if ctx.has_w13 else (ctx.needs_input_grad[2] or ctx.needs_input_grad[3]))
+        if not (need_dx or need_w2 or need_w13):
+            return None, None, None, None, None, None, None, None, None
 
-        # 1. w2 dgrad -> dh (single-pass dual-axis quant_dequant of dy when need_w2 is True!)
-        if cached_w2 is not None:
-            w2_dg_hat = cached_w2
-        else:
-            w2_3d = w2.contiguous().view(n_local, dim, e)
-            w2_in = w2_3d if w2_3d.dtype == x_dtype else w2_3d.to(dtype=x_dtype)
-            w2_dg_hat = quant_dequant_32x32_bf16(w2_in) if ctx.use_32x32_weights else quant_dequant_1x32_col_bf16(w2_in)
-        dy_row_hat = quant_dequant_1x32_row_bf16(dy_c)
+        # 1. w2 dgrad -> dh (skipped when only w2 grad is requested) + dy_col for w2 wgrad
         dy_col: Optional[Tensor] = quant_dequant_varlen_k_bf16(dy_c, cu_seqlens_m) if need_w2 else None
+        dh: Optional[Tensor] = None
+        if need_dx or need_w13:
+            if cached_w2 is not None:
+                w2_dg_hat = cached_w2
+            else:
+                w2_3d = _to_contiguous_resolved(w2).view(n_local, dim, e)
+                w2_in = w2_3d if w2_3d.dtype == x_dtype else w2_3d.to(dtype=x_dtype)
+                w2_dg_hat = quant_dequant_32x32_bf16(w2_in) if ctx.use_32x32_weights else quant_dequant_1x32_col_bf16(w2_in)
+            dy_row_hat = quant_dequant_1x32_row_bf16(dy_c)
+            dh = _sm90_bf16_grouped_varlen_m(dy_row_hat, w2_dg_hat, cu_seqlens_m, b_is_nk=False, out_dtype=x_dtype)
+            del dy_row_hat, w2_dg_hat
         del dy_c
-        dh = _sm90_bf16_grouped_varlen_m(dy_row_hat, w2_dg_hat, cu_seqlens_m, b_is_nk=False, out_dtype=x_dtype)
-        del dy_row_hat, w2_dg_hat
 
         # 2. Single-pass K5-dual FP32 SwiGLU backward -> (h_col_hat, dg13_col_hat, dg13_row_hat)
         #    Matches B300 K5-dual bit-semantics (quantizes directly from FP32) AND skips 2 HBM passes!
@@ -2955,7 +3591,10 @@ def sm90_mxfp8_grouped_experts_fn(
     cache_mxfp8_weights: bool = False,
 ) -> Tensor:
     """Autograd-enabled exact MXFP8 grouped SwiGLU expert MLP (``1x32`` or ``32x32``, separate ``w1/w3`` or ``w13``)."""
-    cu_seqlens_m = _group_sizes_to_cu_seqlens_i32(group_sizes, n_local_experts, x.device)
+    assert x.ndim == 2, f"Expected 2D x, got {tuple(x.shape)}"
+    cu_seqlens_m = _group_sizes_to_cu_seqlens_i32(
+        group_sizes, n_local_experts, x.device, expected_total_rows=int(x.shape[0])
+    )
     return _Sm90Mxfp8GroupedExpertsFunc.apply(
         x,
         w2,
@@ -2969,49 +3608,62 @@ def sm90_mxfp8_grouped_experts_fn(
     )
 
 
+def _mm_with_dtype(a: Tensor, b: Tensor, out_dtype: torch.dtype) -> Tensor:
+    if out_dtype == torch.bfloat16:
+        return torch.mm(a, b)
+    if out_dtype == torch.float32:
+        return torch.mm(a.float(), b.float())
+    return torch.mm(a, b).to(out_dtype)
+
+
 def sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad(x_2d: Tensor, w0: Tensor, w1: Tensor) -> Tensor:
-    """No-grad tanh-GELU MXFP8 tanh-GELU MLP on SM90 (zero ``sf_128x4`` traffic)."""
-    x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+    """No-grad MXFP8 tanh-GELU MLP on SM90 (zero ``sf_128x4`` traffic)."""
+    x_c = _to_contiguous_resolved(x_2d)
     x_dtype = x_c.dtype
     w0_in = w0 if w0.dtype == x_dtype else w0.to(dtype=x_dtype)
     w0_hat = quant_dequant_32x32_bf16(w0_in)
     x_hat = quant_dequant_1x32_row_bf16(x_c)
-    preact = torch.mm(x_hat, w0_hat.t())
+    preact = _mm_with_dtype(x_hat, w0_hat.t(), x_dtype)
     del x_hat, w0_hat
     post_hat = fused_tanh_gelu_quant_dequant_1x32_bf16(preact)
     del preact
     w1_in = w1 if w1.dtype == x_dtype else w1.to(dtype=x_dtype)
     w1_hat = quant_dequant_32x32_bf16(w1_in)
-    out = torch.mm(post_hat, w1_hat.t())
-    return out if x_dtype == torch.bfloat16 else out.to(x_dtype)
+    return _mm_with_dtype(post_hat, w1_hat.t(), x_dtype)
 
 
 class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
-    """Fused tanh-GELU 2-layer MXFP8 tanh-GELU MLP on SM90 (``bf16`` backend)."""
+    """Fused 2-layer MXFP8 tanh-GELU MLP on SM90 (``bf16`` backend)."""
 
     @staticmethod
     def forward(ctx, x_2d: Tensor, w0: Tensor, w1: Tensor, cache_mxfp8_weights: bool) -> Tensor:
-        x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+        x_c = _to_contiguous_resolved(x_2d)
         x_dtype = x_c.dtype
+        fwd_capturing = _is_cuda_stream_capturing(x_c.device)
+        w0_ver = _safe_tensor_version(w0)
+        w1_ver = _safe_tensor_version(w1)
+
         w0_in = w0 if w0.dtype == x_dtype else w0.to(dtype=x_dtype)
         w0_hat = quant_dequant_32x32_bf16(w0_in)
         x_hat = quant_dequant_1x32_row_bf16(x_c)
-        preact = torch.mm(x_hat, w0_hat.t())
+        preact = _mm_with_dtype(x_hat, w0_hat.t(), x_dtype)
         del x_hat
-        ctx.cached_w0 = w0_hat if cache_mxfp8_weights else None
+        ctx.cached_w0 = w0_hat if (cache_mxfp8_weights and not fwd_capturing and w0_ver >= 0) else None
         del w0_hat
 
         post_hat = fused_tanh_gelu_quant_dequant_1x32_bf16(preact)
         w1_in = w1 if w1.dtype == x_dtype else w1.to(dtype=x_dtype)
         w1_hat = quant_dequant_32x32_bf16(w1_in)
-        out = torch.mm(post_hat, w1_hat.t())
+        out = _mm_with_dtype(post_hat, w1_hat.t(), x_dtype)
         del post_hat
-        ctx.cached_w1 = w1_hat if cache_mxfp8_weights else None
+        ctx.cached_w1 = w1_hat if (cache_mxfp8_weights and not fwd_capturing and w1_ver >= 0) else None
         del w1_hat
 
         ctx.save_for_backward(x_c, preact, w0, w1)
         ctx.x_dtype = x_dtype
-        return out if x_dtype == torch.bfloat16 else out.to(x_dtype)
+        ctx.w0_ver = w0_ver
+        ctx.w1_ver = w1_ver
+        return out
 
     @staticmethod
     def backward(ctx, dy: Tensor):
@@ -3021,6 +3673,11 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
         w1_hat = ctx.cached_w1
         ctx.cached_w0 = None
         ctx.cached_w1 = None
+        bwd_capturing = _is_cuda_stream_capturing(x_c.device)
+        if bwd_capturing or _safe_tensor_version(w0) != ctx.w0_ver:
+            w0_hat = None
+        if bwd_capturing or _safe_tensor_version(w1) != ctx.w1_ver:
+            w1_hat = None
 
         need_x = bool(ctx.needs_input_grad[0])
         need_w0 = bool(ctx.needs_input_grad[1])
@@ -3028,9 +3685,7 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
         if not (need_x or need_w0 or need_w1):
             return None, None, None, None
 
-        dy_c = dy if dy.dtype == x_dtype else dy.to(dtype=x_dtype)
-        if not dy_c.is_contiguous():
-            dy_c = dy_c.contiguous()
+        dy_c = _to_contiguous_resolved(dy if dy.dtype == x_dtype else dy.to(dtype=x_dtype))
 
         if w1_hat is None:
             w1_in = w1 if w1.dtype == x_dtype else w1.to(dtype=x_dtype)
@@ -3038,7 +3693,7 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
         dy_row_hat = quant_dequant_1x32_row_bf16(dy_c)
         dy_col: Optional[Tensor] = quant_dequant_1x32_col_bf16(dy_c) if need_w1 else None
         del dy_c
-        dpost = torch.mm(dy_row_hat, w1_hat)
+        dpost = _mm_with_dtype(dy_row_hat, w1_hat, x_dtype)
         del dy_row_hat, w1_hat
 
         post_bf16, dpre_bf16 = fused_tanh_gelu_fwd_bwd_bf16(preact, dpost)
@@ -3048,9 +3703,7 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
         if need_w1:
             assert dy_col is not None
             post_col = quant_dequant_1x32_col_bf16(post_bf16)
-            dw1 = torch.mm(dy_col.t(), post_col)
-            if dw1.dtype != w1.dtype:
-                dw1 = dw1.to(w1.dtype)
+            dw1 = _mm_with_dtype(dy_col.t(), post_col, w1.dtype)
             del post_col
         del dy_col, post_bf16
 
@@ -3068,9 +3721,7 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
             if w0_hat is None:
                 w0_in = w0 if w0.dtype == x_dtype else w0.to(dtype=x_dtype)
                 w0_hat = quant_dequant_32x32_bf16(w0_in)
-            dx = torch.mm(dpre_row_hat, w0_hat)
-            if dx.dtype != x_dtype:
-                dx = dx.to(x_dtype)
+            dx = _mm_with_dtype(dpre_row_hat, w0_hat, x_dtype)
             del w0_hat
         else:
             del w0_hat
@@ -3080,9 +3731,7 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
         if need_w0:
             assert dpre_col is not None
             x_col = quant_dequant_1x32_col_bf16(x_c)
-            dw0 = torch.mm(dpre_col.t(), x_col)
-            if dw0.dtype != w0.dtype:
-                dw0 = dw0.to(w0.dtype)
+            dw0 = _mm_with_dtype(dpre_col.t(), x_col, w0.dtype)
             del x_col
         del dpre_col
 

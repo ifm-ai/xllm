@@ -64,6 +64,7 @@ from xllm.metrics.metric_logger import MetricLogger, build_mlogger
 from xllm.metrics.health import HealthMetricCollector
 from xllm.modules.moe.moe import moe_layer_ids
 from xllm.modules.moe import mova_layer_ids
+from xllm.modules.moe.mxfp8_sm90 import clear_sm90_act_qd_cache
 from xllm.configuration import cfg_from_cli
 try:
     import wandb
@@ -333,6 +334,7 @@ def main(cfg: TrainerConf):
         reloaded_model_state_dict = get_model_state(model, full_state=False)
         dist_ckpt.load(reloaded_model_state_dict, checkpoint_id=model_path, process_group=hsdp_group)
         set_model_state(model, reloaded_model_state_dict, full_state=False)
+        clear_sm90_act_qd_cache()
         del reloaded_model_state_dict
         logger.info("Reloaded model.")
 
@@ -362,6 +364,7 @@ def main(cfg: TrainerConf):
         reloaded_model_state_dict = get_model_state(model, full_state=False)
         dist_ckpt.load(reloaded_model_state_dict, checkpoint_id=base_model_path, process_group=hsdp_group)
         set_model_state(model, reloaded_model_state_dict, full_state=False)
+        clear_sm90_act_qd_cache()
         del reloaded_model_state_dict
         logger.info("Reloaded base model.")
 
@@ -439,86 +442,92 @@ def main(cfg: TrainerConf):
 
         last_nw += y.nelement()
 
-        if enable_health:
-            health_collector.begin_step(state.step + 1)
-        tok_loss, aux_loss, _ = model(
-            tokens=x, targets=y, token_mask=mask, multi_segments=cfg.multi_segments,
-            moe_router_load_balancing_type=cfg.moe_router_load_balancing_type,
-            attn_stability_control=cfg.attn_stability_control, deterministic=cfg.deterministic
-        )
-        if enable_health:
-            health_collector.end_forward()
+        try:
+            if enable_health:
+                health_collector.begin_step(state.step + 1)
+            tok_loss, aux_loss, _ = model(
+                tokens=x, targets=y, token_mask=mask, multi_segments=cfg.multi_segments,
+                moe_router_load_balancing_type=cfg.moe_router_load_balancing_type,
+                attn_stability_control=cfg.attn_stability_control, deterministic=cfg.deterministic
+            )
+            if enable_health:
+                health_collector.end_forward()
 
-        if mask is None:
-            num_tokens = torch.tensor(tok_loss.numel(), dtype=torch.int64, device=tok_loss.device)
-        else:
-            num_tokens = mask.to(torch.int64).sum()
-        # reduce num tokens across data parallel ranks
-        torch.distributed.all_reduce(num_tokens, group=get_data_parallel_group())
-        num_tokens_per_rank = num_tokens / (cfg.data_parallel_size * cfg.context_parallel_size)
-        train_loss = tok_loss.sum() / (num_tokens_per_rank + 1e-6).to(tok_loss)
-        # calculate loss for logging
-        loss = train_loss.detach() / cfg.context_parallel_size
+            if mask is None:
+                num_tokens = torch.tensor(tok_loss.numel(), dtype=torch.int64, device=tok_loss.device)
+            else:
+                num_tokens = mask.to(torch.int64).sum()
+            # reduce num tokens across data parallel ranks
+            torch.distributed.all_reduce(num_tokens, group=get_data_parallel_group())
+            num_tokens_per_rank = num_tokens / (cfg.data_parallel_size * cfg.context_parallel_size)
+            train_loss = tok_loss.sum() / (num_tokens_per_rank + 1e-6).to(tok_loss)
+            # calculate loss for logging
+            loss = train_loss.detach() / cfg.context_parallel_size
 
-        if aux_loss is not None:
-            num_aux_loss = model.num_layers - model.num_dense_layers
-            aux_loss = aux_loss / num_aux_loss
-            train_loss = train_loss + cfg.moe_aux_loss_coeff * aux_loss
+            if aux_loss is not None:
+                num_aux_loss = model.num_layers - model.num_dense_layers
+                aux_loss = aux_loss / num_aux_loss
+                train_loss = train_loss + cfg.moe_aux_loss_coeff * aux_loss
 
-        if cfg.loss_rescaling:
-            train_loss = state.scale * train_loss
+            if cfg.loss_rescaling:
+                train_loss = state.scale * train_loss
 
-        train_loss.backward()
-        if enable_health:
-            health_collector.record_matrix_norms(model, gradient_scale=state.scale)
+            train_loss.backward()
+            if enable_health:
+                health_collector.record_matrix_norms(model, gradient_scale=state.scale)
 
-        # grad clip
-        s_clip = timer()
-        timings.forward_backward += s_clip - s_fwd_bwd
+            # grad clip
+            s_clip = timer()
+            timings.forward_backward += s_clip - s_fwd_bwd
 
-        clip_max_norm = cfg.optim.clip * state.scale
-        grad_norm = clip_grad_norm_(fsdp_module=model, max_norm=clip_max_norm)
+            clip_max_norm = cfg.optim.clip * state.scale
+            grad_norm = clip_grad_norm_(fsdp_module=model, max_norm=clip_max_norm)
 
-        # update scale / status
-        overflow = False
-        if cfg.loss_rescaling:
-            # detect inf and nan
-            if grad_norm > 500. or grad_norm != grad_norm:
-                state.scale /= 2
-                state.scale_updates += 1
-                if state.scale < 0.1:
-                    raise FloatingPointError((
-                        'Minimum loss scale reached ({}). Your loss is probably exploding. '
-                        'Try lowering the learning rate, using gradient clipping or increasing the batch size.'
-                    ).format(state.scale))
+            # update scale / status
+            overflow = False
+            if cfg.loss_rescaling:
+                # detect inf and nan
+                if grad_norm > 500. or grad_norm != grad_norm:
+                    state.scale /= 2
+                    state.scale_updates += 1
+                    if state.scale < 0.1:
+                        raise FloatingPointError((
+                            'Minimum loss scale reached ({}). Your loss is probably exploding. '
+                            'Try lowering the learning rate, using gradient clipping or increasing the batch size.'
+                        ).format(state.scale))
 
-                overflow = True
-            elif grad_norm < 0.05 and state.scale < 4096:
-                state.scale *= 2
-                state.scale_updates += 1
-        else:
-            assert state.scale == 1.0
+                    overflow = True
+                elif grad_norm < 0.05 and state.scale < 4096:
+                    state.scale *= 2
+                    state.scale_updates += 1
+            else:
+                assert state.scale == 1.0
 
-        if overflow:
-            logger.warning('Overflow detected, setting loss scale to: ' + str(state.scale))
-            # drop the overflowed gradients: the next backward would add to them
+            if overflow:
+                logger.warning('Overflow detected, setting loss scale to: ' + str(state.scale))
+                # drop the overflowed gradients: the next backward would add to them
+                optimizer.zero_grad()
+                clear_sm90_act_qd_cache()
+                continue
+
+            # update step
+            state.step += 1
+
+            if grad_norm > clip_max_norm:
+                state.clip_cumulative += 1
+
+            # optim step
+            s_optimize = timer()
+            timings.grad_clip += s_optimize - s_clip
+
+            rescale_grads(model, scale=state.scale)
+            optimizer.step()
+            clear_sm90_act_qd_cache()
+            scheduler.step()
             optimizer.zero_grad()
-            continue
-
-        # update step
-        state.step += 1
-
-        if grad_norm > clip_max_norm:
-            state.clip_cumulative += 1
-
-        # optim step
-        s_optimize = timer()
-        timings.grad_clip += s_optimize - s_clip
-
-        rescale_grads(model, scale=state.scale)
-        optimizer.step()
-        scheduler.step()
-        optimizer.zero_grad()
+        except Exception:
+            clear_sm90_act_qd_cache()
+            raise
 
         # logging
         s_logging = timer()
@@ -700,16 +709,20 @@ def main(cfg: TrainerConf):
             else:
                 from xllm.eval.launch_eval import launch_sync_eval
                 model.eval()
-                scores = launch_sync_eval(cfg, model, tokenizer, step=state.step)
-                logger.info(f"ALL RESULTS: {scores}")
-                mloggers["eval"].log(scores, state.step)
-                model.train()
+                try:
+                    scores = launch_sync_eval(cfg, model, tokenizer, step=state.step)
+                    logger.info(f"ALL RESULTS: {scores}")
+                    mloggers["eval"].log(scores, state.step)
+                finally:
+                    clear_sm90_act_qd_cache()
+                    model.train()
 
             t0 = timer()
 
         timings.eval += timer() - s_eval
 
     # end of training
+    clear_sm90_act_qd_cache()
     logger.info(f"Reached {cfg.steps} steps.")
     data_iterator.close()
     checkpointer.close()

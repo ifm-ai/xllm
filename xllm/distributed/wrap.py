@@ -1,7 +1,115 @@
 import contextlib
-from typing import Any, Generator
+from typing import Any, Generator, Optional
+import weakref
 import torch.nn as nn
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp import FSDPModule, fully_shard
+
+
+_MISSING_ATTR = object()
+
+
+def _is_fsdp_module_resharded_after_forward(mod: Any) -> Optional[bool]:
+    """Return whether FSDP unit ``mod`` reshards after forward (``False`` => resident, ``None`` => unknown)."""
+    # FSDP2 inspection via _get_fsdp_state / _get_module_fsdp_state -> post_forward_mesh_info
+    state = None
+    get_state = getattr(mod, "_get_fsdp_state", None)
+    if callable(get_state):
+        state = get_state()
+    if state is None:
+        try:
+            from torch.distributed.fsdp._fully_shard._fully_shard import _get_module_fsdp_state
+
+            state = _get_module_fsdp_state(mod)
+        except Exception:
+            state = None
+    if state is not None:
+        groups = getattr(state, "_fsdp_param_groups", None)
+        if groups:
+            vals = [getattr(g, "post_forward_mesh_info", _MISSING_ATTR) for g in groups]
+            if any(v is _MISSING_ATTR for v in vals):
+                return None
+            return any(v is not None for v in vals)
+        single = getattr(state, "_fsdp_param_group", None)
+        if single is not None:
+            val = getattr(single, "post_forward_mesh_info", _MISSING_ATTR)
+            if val is _MISSING_ATTR:
+                return None
+            return val is not None
+        return None
+
+    # FSDP1 fallback if an FSDP1 unit is inspected directly
+    try:
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP1, ShardingStrategy
+
+        if isinstance(mod, FSDP1):
+            strategy = getattr(mod, "sharding_strategy", None)
+            if strategy in (ShardingStrategy.FULL_SHARD, ShardingStrategy.HYBRID_SHARD):
+                return True
+            if strategy in (
+                ShardingStrategy.SHARD_GRAD_OP,
+                ShardingStrategy._HYBRID_SHARD_ZERO2,
+                ShardingStrategy.NO_SHARD,
+            ):
+                return False
+            return None
+    except Exception:
+        pass
+    return None
+
+
+def _bind_fsdp_owner_refs(fsdp_unit: nn.Module) -> None:
+    """Attach a weakref to ``fsdp_unit`` on each non-FSDP descendant it manages."""
+    owner_ref = weakref.ref(fsdp_unit)
+    visited: set[int] = {id(fsdp_unit)}
+    stack = list(fsdp_unit._modules.values())
+    while stack:
+        child = stack.pop()
+        if child is None or id(child) in visited or isinstance(child, FSDPModule):
+            continue
+        visited.add(id(child))
+        setattr(child, "_fsdp_owner_ref", owner_ref)
+        stack.extend(child._modules.values())
+
+
+def _resolve_fsdp_owner(module: nn.Module) -> Optional[nn.Module]:
+    """Return ``module`` if it is an FSDP2 unit, or its nearest owning FSDP2 ancestor."""
+    cur: Optional[nn.Module] = module
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, FSDPModule):
+            return cur
+        get_state = getattr(cur, "_get_fsdp_state", None)
+        if callable(get_state) and get_state() is not None:
+            return cur
+        try:
+            from torch.distributed.fsdp._fully_shard._fully_shard import _get_module_fsdp_state
+
+            if _get_module_fsdp_state(cur) is not None:
+                return cur
+        except Exception:
+            pass
+        owner_ref = getattr(cur, "_fsdp_owner_ref", None)
+        if callable(owner_ref):
+            owner = owner_ref()
+            if owner is None:
+                return None
+            cur = owner
+            continue
+        owner = getattr(cur, "_fsdp_owner", None) or getattr(cur, "_owning_fsdp_module", None)
+        if isinstance(owner, nn.Module):
+            cur = owner
+            continue
+        return None
+    return None
+
+
+def _get_module_reshard_after_forward(module: nn.Module) -> Optional[bool]:
+    """Return the owning FSDP unit's ``reshard_after_forward`` policy (``None`` if unknown)."""
+    owner = _resolve_fsdp_owner(module)
+    if owner is None:
+        return None
+    return _is_fsdp_module_resharded_after_forward(owner)
 
 
 @contextlib.contextmanager
@@ -32,7 +140,9 @@ def enable_wrap(
 def wrap(module: nn.Module, **wrap_overrides: Any) -> nn.Module:
     if _ConfigAutoWrap.in_autowrap_context:
         wrap_overrides = {**_ConfigAutoWrap.kwargs, **wrap_overrides}
-        return fully_shard(module, **wrap_overrides)
+        wrapped = fully_shard(module, **wrap_overrides)
+        _bind_fsdp_owner_refs(wrapped)
+        return wrapped
     return module
 
 
