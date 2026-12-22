@@ -130,8 +130,9 @@ class Expert(nn.Module):
         ``group_sizes`` may be a Python ``Sequence[int]`` or a 1D integer ``Tensor``.
         Under CUDA Graph capture, live dynamic routing with CUDA or contiguous pinned CPU tensors
         is supported on the SM90 MXFP8 path (pinned CPU sources must remain alive for the lifetime
-        of any captured graph); the fallback ``mgmm`` backends only accept capture-time-constant
-        Python sequences and reject tensor ``group_sizes`` during active capture.
+        of any captured graph); non-empty calls that reach the fallback ``mgmm`` backends only
+        accept capture-time-constant Python sequences and reject tensor ``group_sizes`` during
+        active capture.
         """
         if x.size(0) == 0:
             return _NoRows.apply(x, self.weight1, self.weight2, self.weight3)
