@@ -1,4 +1,5 @@
 from typing import Optional, Tuple
+import os
 
 import torch
 from torch import nn, Tensor
@@ -26,6 +27,22 @@ from xllm.optim.muon_spec import register_muon
 from .router import TopKRouter
 from .expert import Expert
 from .permute import fused_permute_y
+
+
+def shared_fc2_bf16_enabled(override: Optional[bool] = None) -> bool:
+    """Return whether shared-expert ``fc2`` stays strictly BF16 when ``use_mxfp8_shared_expert=True``.
+
+    Defaults to ``True`` (guardrail against SwiGLU outlier spikes on ``fc2`` input).
+    Set ``XLLM_SHARED_FC2_BF16=0`` to opt out and run shared ``fc2`` in MXFP8 as well.
+    """
+    if override is not None:
+        return bool(override)
+    raw = os.environ.get("XLLM_SHARED_FC2_BF16", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return True
 
 
 class NormalizedMoE(nn.Module):
@@ -57,6 +74,10 @@ class NormalizedMoE(nn.Module):
         residual_heads: Optional[int] = None,
         init_mode: str = 'gaussian',
         init_std: Optional[float] = None,
+        use_mxfp8_moe: bool = False,
+        use_mxfp8_shared_expert: bool = False,
+        mxfp8_weight_scale: str = "1x32",
+        use_mxfp8_weight_cache: bool = True,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -71,6 +92,11 @@ class NormalizedMoE(nn.Module):
         self.permutation_backend = permutation_backend
         self.init_mode = init_mode
         self.init_std = init_std
+        self.use_mxfp8_moe = bool(use_mxfp8_moe) or (expert_backend == "mxfp8_sm90")
+        self.use_mxfp8_shared_expert = bool(use_mxfp8_shared_expert)
+        self.mxfp8_weight_scale = mxfp8_weight_scale
+        self.use_mxfp8_weight_cache = bool(use_mxfp8_weight_cache)
+        self.shared_fc2_bf16 = shared_fc2_bf16_enabled()
 
         rank = get_model_parallel_rank()
         world_size = get_model_parallel_world_size()
@@ -108,7 +134,10 @@ class NormalizedMoE(nn.Module):
             backend=expert_backend,
             hidden_dropout=hidden_dropout,
             init_mode=init_mode,
-            init_std=init_std
+            init_std=init_std,
+            use_mxfp8=self.use_mxfp8_moe,
+            mxfp8_weight_scale=self.mxfp8_weight_scale,
+            use_mxfp8_weight_cache=self.use_mxfp8_weight_cache,
         )
 
         # shared experts
@@ -119,7 +148,10 @@ class NormalizedMoE(nn.Module):
             bias=False,
             input_is_parallel=True,
             parallel_output=False,
-            init_method=init_fn
+            init_method=init_fn,
+            use_mxfp8=self.use_mxfp8_shared_expert,
+            mxfp8_weight_scale=self.mxfp8_weight_scale,
+            use_mxfp8_weight_cache=self.use_mxfp8_weight_cache,
         ) if ffn_hidden_dim > 0 else None
 
         self.fc2 = ColumnParallelLinear(
@@ -129,6 +161,9 @@ class NormalizedMoE(nn.Module):
             input_is_parallel=False,
             gather_output=False,
             init_method=get_init_fn(init_mode, dim=ffn_hidden_dim, std=init_std),
+            use_mxfp8=(self.use_mxfp8_shared_expert and not self.shared_fc2_bf16),
+            mxfp8_weight_scale=self.mxfp8_weight_scale,
+            use_mxfp8_weight_cache=self.use_mxfp8_weight_cache,
         ) if ffn_hidden_dim > 0 else None
 
         self.fc3 = RowParallelLinear(
@@ -137,7 +172,10 @@ class NormalizedMoE(nn.Module):
             bias=False,
             input_is_parallel=True,
             parallel_output=False,
-            init_method=init_fn
+            init_method=init_fn,
+            use_mxfp8=self.use_mxfp8_shared_expert,
+            mxfp8_weight_scale=self.mxfp8_weight_scale,
+            use_mxfp8_weight_cache=self.use_mxfp8_weight_cache,
         ) if ffn_hidden_dim > 0 else None
 
         self.res_read, self.res_write = build_residual(

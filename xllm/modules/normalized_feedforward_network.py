@@ -37,7 +37,10 @@ class NormalizedFeedForwardNetwork(nn.Module):
         residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
         init_mode: str = 'gaussian',
-        init_std: Optional[float] = None
+        init_std: Optional[float] = None,
+        use_mxfp8: bool = False,
+        mxfp8_weight_scale: str = "1x32",
+        use_mxfp8_weight_cache: bool = True,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -49,6 +52,9 @@ class NormalizedFeedForwardNetwork(nn.Module):
         self.swiglu = swiglu
         self.init_mode = init_mode
         self.init_std = init_std
+        self.use_mxfp8 = bool(use_mxfp8)
+        self.mxfp8_weight_scale = mxfp8_weight_scale
+        self.use_mxfp8_weight_cache = bool(use_mxfp8_weight_cache)
 
         norm_cls = GroupRMSNorm if apply_rmsnorm else GroupLayerNorm
         norm_eps = (rmsnorm_eps if apply_rmsnorm else layernorm_eps) * stream_eps_scale
@@ -69,6 +75,9 @@ class NormalizedFeedForwardNetwork(nn.Module):
             disable_input_reduce=True,
             gather_output=False,
             init_method=get_init_fn(init_mode, dim=model_dim, std=init_std),
+            use_mxfp8=self.use_mxfp8,
+            mxfp8_weight_scale=self.mxfp8_weight_scale,
+            use_mxfp8_weight_cache=self.use_mxfp8_weight_cache,
         )
         self.fc2 = RowParallelLinear(
             ffn_hidden_dim,
@@ -77,6 +86,9 @@ class NormalizedFeedForwardNetwork(nn.Module):
             input_is_parallel=True,
             parallel_output=True,
             init_method=get_init_fn(init_mode, dim=ffn_hidden_dim, std=init_std),
+            use_mxfp8=self.use_mxfp8,
+            mxfp8_weight_scale=self.mxfp8_weight_scale,
+            use_mxfp8_weight_cache=self.use_mxfp8_weight_cache,
         )
         self.fc3 = ColumnParallelLinear(
             model_dim,
@@ -86,6 +98,9 @@ class NormalizedFeedForwardNetwork(nn.Module):
             disable_input_reduce=True,
             gather_output=False,
             init_method=get_init_fn(init_mode, dim=model_dim, std=init_std),
+            use_mxfp8=self.use_mxfp8,
+            mxfp8_weight_scale=self.mxfp8_weight_scale,
+            use_mxfp8_weight_cache=self.use_mxfp8_weight_cache,
         ) if self.swiglu else None
 
         self.res_read, self.res_write = build_residual(

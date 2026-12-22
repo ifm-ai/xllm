@@ -11,6 +11,8 @@ from xllm.distributed.utils import divide_and_check_no_remainder
 from xllm.modules.model_parallel import (
     ColumnParallelLinear,
     RowParallelLinear,
+    attn_proj_layer_use_mxfp8,
+    attn_proj_wo_use_mxfp8,
     gather_copy_model_parallel_region,
 )
 from xllm.modules.context_parallel import (
@@ -75,9 +77,20 @@ class MultiheadAttention(nn.Module):
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
+        use_mxfp8_attn_proj: bool = False,
+        mxfp8_weight_scale: str = "1x32",
+        use_mxfp8_weight_cache: bool = True,
+        mxfp8_attn_proj_keep_wo_bf16: Optional[bool] = None,
+        mxfp8_attn_proj_skip_layers: Optional[str] = None,
     ):
         super().__init__()
         self.layer_id = layer_id
+        self.use_mxfp8_attn_proj = attn_proj_layer_use_mxfp8(
+            use_mxfp8_attn_proj, layer_id, skip_layers=mxfp8_attn_proj_skip_layers
+        )
+        wo_use_mxfp8 = attn_proj_wo_use_mxfp8(
+            self.use_mxfp8_attn_proj, keep_wo_bf16=mxfp8_attn_proj_keep_wo_bf16
+        )
 
         self.mdim = mdim
         self.n_heads = n_heads
@@ -126,7 +139,10 @@ class MultiheadAttention(nn.Module):
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
-            init_method=init_fn
+            init_method=init_fn,
+            use_mxfp8=self.use_mxfp8_attn_proj,
+            mxfp8_weight_scale=mxfp8_weight_scale,
+            use_mxfp8_weight_cache=use_mxfp8_weight_cache,
         )
 
         # key & value projections
@@ -137,7 +153,10 @@ class MultiheadAttention(nn.Module):
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
-            init_method=init_fn
+            init_method=init_fn,
+            use_mxfp8=self.use_mxfp8_attn_proj,
+            mxfp8_weight_scale=mxfp8_weight_scale,
+            use_mxfp8_weight_cache=use_mxfp8_weight_cache,
         )
 
         self.wv = ColumnParallelLinear(
@@ -147,7 +166,10 @@ class MultiheadAttention(nn.Module):
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
-            init_method=init_fn
+            init_method=init_fn,
+            use_mxfp8=self.use_mxfp8_attn_proj,
+            mxfp8_weight_scale=mxfp8_weight_scale,
+            use_mxfp8_weight_cache=use_mxfp8_weight_cache,
         )
 
         # qkv shortconvs
@@ -203,7 +225,10 @@ class MultiheadAttention(nn.Module):
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
-            init_method=init_fn
+            init_method=init_fn,
+            use_mxfp8=self.use_mxfp8_attn_proj,
+            mxfp8_weight_scale=mxfp8_weight_scale,
+            use_mxfp8_weight_cache=use_mxfp8_weight_cache,
         ) if apply_attn_gate > 0 else None
 
         if self.attn_act_func == "softmax":
@@ -233,6 +258,9 @@ class MultiheadAttention(nn.Module):
             input_is_parallel=True,
             parallel_output=True,
             init_method=init_fn,
+            use_mxfp8=wo_use_mxfp8,
+            mxfp8_weight_scale=mxfp8_weight_scale,
+            use_mxfp8_weight_cache=use_mxfp8_weight_cache,
         )
 
         self.res_read, self.res_write = build_residual(

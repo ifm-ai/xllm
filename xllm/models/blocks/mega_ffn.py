@@ -62,6 +62,11 @@ class HareBlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            use_mxfp8_attn_proj=cfg.mxfp8_attn_proj_enabled,
+            mxfp8_weight_scale=cfg.mxfp8_weight_scale,
+            use_mxfp8_weight_cache=cfg.use_mxfp8_weight_cache,
+            mxfp8_attn_proj_keep_wo_bf16=cfg.mxfp8_attn_proj_keep_wo_bf16,
+            mxfp8_attn_proj_skip_layers=cfg.mxfp8_attn_proj_skip_layers,
         )
 
         self.nffn = NormalizedFeedForwardNetwork(
@@ -83,6 +88,9 @@ class HareBlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            use_mxfp8=cfg.mxfp8_dense_ffn_enabled,
+            mxfp8_weight_scale=cfg.mxfp8_weight_scale,
+            use_mxfp8_weight_cache=cfg.use_mxfp8_weight_cache,
         )
 
     def forward(

@@ -198,7 +198,7 @@ class ModelConf(Config):
     # MoE & MoVA
     num_values: int = 0  # Num of value projections available for routing to in MoVA. 0 means MoVA off. Requires using MoE as well when using MoVA.
     num_activated_values: int = 0  # Num of activated value projections per token (top-k) in MoVA
-    mova_backend: str = 'torch'  # sequential, nested, torch, or te
+    mova_backend: str = 'torch'  # sequential, nested, torch, te, or mxfp8_sm90
     num_experts: int = 0  # Num of experts to be routed in each MoE layer (not counting shared experts). 0 means using dense FFN
     num_activated_experts: int = 0  # Num of activated experts per token (top-k)
     num_shared_experts: int = 0  # Num of shared experts for each token, in addition to routed experts
@@ -208,7 +208,7 @@ class ModelConf(Config):
     moe_router_bias: bool = False  # Whether to include the router bias, only affects top-k selection.
     moe_router_bias_update_rate: Optional[float] = None  # Update rate for the router bias during backprop
     moe_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected experts. None means no scaling
-    moe_expert_backend: str = 'torch'  # sequential, nested, torch, or te
+    moe_expert_backend: str = 'torch'  # sequential, nested, torch, te, or mxfp8_sm90
     moe_permutation_backend: str = 'triton'  # Token permutation and unpermutation backend: torch or triton
     # CEMA
     cema_ndim: int = 16
@@ -269,6 +269,18 @@ class ModelConf(Config):
 
     recompute_logits: bool = False  # Whether to recompute logits in output layer. Independent of fused_block. True = recompute logits and compute grad_X/grad_W during backward, False = precompute grad_X/grad_W during forward.
 
+    # Exact MXFP8 fake-quant (1x32 / 32x32 RCEIL UE8M0; default OFF = zero behavior change vs BF16)
+    mxfp8_fake_quant: bool = False  # Master opt-in preset flag to enable exact MXFP8 fake-quant kernels.
+    use_mxfp8_dense_ffn: Optional[bool] = None  # Dense FFN (fc1/fc2/fc3); preset default: True.
+    use_mxfp8_attn_proj: Optional[bool] = None  # Attention projs (wq/wk/wr and non-MoVA wv); preset default: True.
+    use_mxfp8_moe: Optional[bool] = None  # Routed MoE experts; preset default: True when num_experts > 0 else False.
+    use_mxfp8_shared_expert: Optional[bool] = None  # MoE shared experts (fc1/fc3; fc2 stays BF16 by default); preset default: False.
+    use_mxfp8_mova: Optional[bool] = None  # MoVA routed value projections (wv); preset default: True when num_values > 0 else False.
+    mxfp8_weight_scale: str = "1x32"  # Weight quantization scale granularity: '1x32' or '32x32'.
+    use_mxfp8_weight_cache: bool = True  # Cache dequantized 32x32 weights from forward to dgrad.
+    mxfp8_attn_proj_keep_wo_bf16: bool = True  # Keep attention output projection wo in BF16 when use_mxfp8_attn_proj is active.
+    mxfp8_attn_proj_skip_layers: str = "0"  # Comma-separated layer IDs whose attention projections stay in BF16 ("" or "none" disables).
+
     @property
     def full_attention_layers(self) -> Optional[List[int]]:
         if self.full_attn_layer_list is None or len(self.full_attn_layer_list) == 0:
@@ -281,6 +293,51 @@ class ModelConf(Config):
     def stream_eps_scale(self) -> float:
         return self.embed_multiplier * self.embed_multiplier
 
+    @property
+    def mxfp8_dense_ffn_enabled(self) -> bool:
+        return bool(self.mxfp8_fake_quant) if self.use_mxfp8_dense_ffn is None else bool(self.use_mxfp8_dense_ffn)
+
+    @property
+    def mxfp8_attn_proj_enabled(self) -> bool:
+        return bool(self.mxfp8_fake_quant) if self.use_mxfp8_attn_proj is None else bool(self.use_mxfp8_attn_proj)
+
+    @property
+    def mxfp8_moe_enabled(self) -> bool:
+        if self.use_mxfp8_moe is not None:
+            return bool(self.use_mxfp8_moe)
+        if self.moe_expert_backend == 'mxfp8_sm90':
+            return True
+        return bool(self.mxfp8_fake_quant and self.num_experts > 0)
+
+    @property
+    def mxfp8_shared_expert_enabled(self) -> bool:
+        return False if self.use_mxfp8_shared_expert is None else bool(self.use_mxfp8_shared_expert)
+
+    @property
+    def mxfp8_mova_enabled(self) -> bool:
+        if self.use_mxfp8_mova is not None:
+            return bool(self.use_mxfp8_mova)
+        if self.mova_backend == 'mxfp8_sm90':
+            return True
+        return bool(self.mxfp8_fake_quant and self.num_values > 0)
+
+    @property
+    def mxfp8_fake_quant_active(self) -> bool:
+        return any((
+            self.mxfp8_dense_ffn_enabled,
+            self.mxfp8_attn_proj_enabled,
+            self.mxfp8_moe_enabled,
+            self.mxfp8_shared_expert_enabled,
+            self.mxfp8_mova_enabled,
+        ))
+
+    @property
+    def mxfp8_attn_proj_skip_layer_ids(self) -> set[int]:
+        raw = self.mxfp8_attn_proj_skip_layers.strip()
+        if not raw or raw.lower() in ("none", "off", "false"):
+            return set()
+        return {int(tok.strip()) for tok in raw.split(",") if tok.strip()}
+
     def __post_init__(self):
         assert self.arch in ['transformer', 'hybrid']
         assert self.ddp_backend in ['fsdp1', 'fsdp2']
@@ -289,8 +346,12 @@ class ModelConf(Config):
 
         assert self.causal_attn_backend in [None, "swift", "flash", 'xattn']
         assert self.sca_backend in ["swift", "flash", 'xattn']
-        assert self.mova_backend in ['sequential', 'nested', 'torch', 'te']
-        assert self.moe_expert_backend in ['sequential', 'nested', 'torch', 'te']
+        assert self.mova_backend in ['sequential', 'nested', 'torch', 'te', 'mxfp8_sm90']
+        assert self.moe_expert_backend in ['sequential', 'nested', 'torch', 'te', 'mxfp8_sm90']
+        assert self.mxfp8_weight_scale in ['1x32', '32x32'], (
+            f"model.mxfp8_weight_scale must be '1x32' or '32x32', got {self.mxfp8_weight_scale!r}"
+        )
+        _ = self.mxfp8_attn_proj_skip_layer_ids
         assert self.moe_permutation_backend in ['torch', 'triton']
         assert self.timenorm_backend in ['cub', 'lookback']
         assert self.causal_conv_backend in ['fla', 'triton']
@@ -334,6 +395,24 @@ class ModelConf(Config):
 
         if self.fused_block:
             assert self.causal_attn_backend is not None, 'requiring efficient attention when using fused block'
+            assert not self.mxfp8_fake_quant_active, (
+                'MXFP8 fake-quant is not supported when model.fused_block=True; disable fused_block to use MXFP8 fake-quant.'
+            )
+
+        if self.use_mxfp8_moe is True or self.moe_expert_backend == 'mxfp8_sm90':
+            assert self.num_experts > 0, "use_mxfp8_moe / moe_expert_backend='mxfp8_sm90' requires num_experts > 0"
+        if self.moe_expert_backend == 'mxfp8_sm90':
+            assert self.use_mxfp8_moe is not False, "moe_expert_backend='mxfp8_sm90' conflicts with use_mxfp8_moe=False"
+        if self.mxfp8_moe_enabled:
+            assert self.hidden_dropout == 0.0, "MXFP8 routed MoE experts require hidden_dropout == 0.0"
+
+        if self.use_mxfp8_mova is True or self.mova_backend == 'mxfp8_sm90':
+            assert self.num_values > 0, "use_mxfp8_mova / mova_backend='mxfp8_sm90' requires num_values > 0"
+        if self.mova_backend == 'mxfp8_sm90':
+            assert self.use_mxfp8_mova is not False, "mova_backend='mxfp8_sm90' conflicts with use_mxfp8_mova=False"
+
+        if self.use_mxfp8_shared_expert is True:
+            assert self.num_shared_experts > 0, "use_mxfp8_shared_expert=True requires num_shared_experts > 0"
 
 
 @dataclass

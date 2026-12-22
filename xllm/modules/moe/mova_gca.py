@@ -23,6 +23,8 @@ from xllm.modules.model_parallel import (
     ColumnParallelLinear,
     RowParallelLinear,
     GroupRowParallelLinear,
+    attn_proj_layer_use_mxfp8,
+    attn_proj_wo_use_mxfp8,
     gather_copy_model_parallel_region,
 )
 from xllm.modules.moe.router import TopKRouter
@@ -89,9 +91,22 @@ class GatedChunkMoVAttention(GatedChunkAttention):
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
+        use_mxfp8_attn_proj: bool = False,
+        use_mxfp8_mova: bool = False,
+        mxfp8_weight_scale: str = "1x32",
+        use_mxfp8_weight_cache: bool = True,
+        mxfp8_attn_proj_keep_wo_bf16: Optional[bool] = None,
+        mxfp8_attn_proj_skip_layers: Optional[str] = None,
     ):
         super(GatedChunkAttention, self).__init__()
         self.layer_id = layer_id
+        self.use_mxfp8_attn_proj = attn_proj_layer_use_mxfp8(
+            use_mxfp8_attn_proj, layer_id, skip_layers=mxfp8_attn_proj_skip_layers
+        )
+        self.use_mxfp8_mova = bool(use_mxfp8_mova) or (value_backend == "mxfp8_sm90")
+        wo_use_mxfp8 = attn_proj_wo_use_mxfp8(
+            self.use_mxfp8_attn_proj, keep_wo_bf16=mxfp8_attn_proj_keep_wo_bf16
+        )
 
         self.mdim = mdim
         self.num_heads = n_heads
@@ -162,7 +177,10 @@ class GatedChunkMoVAttention(GatedChunkAttention):
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
-            init_method=init_fn
+            init_method=init_fn,
+            use_mxfp8=self.use_mxfp8_attn_proj,
+            mxfp8_weight_scale=mxfp8_weight_scale,
+            use_mxfp8_weight_cache=use_mxfp8_weight_cache,
         )
         # key & value
         self.wk = ColumnParallelLinear(
@@ -172,7 +190,10 @@ class GatedChunkMoVAttention(GatedChunkAttention):
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
-            init_method=init_fn
+            init_method=init_fn,
+            use_mxfp8=self.use_mxfp8_attn_proj,
+            mxfp8_weight_scale=mxfp8_weight_scale,
+            use_mxfp8_weight_cache=use_mxfp8_weight_cache,
         )
         self.wv = GroupRowParallelLinear(
             mdim,
@@ -181,7 +202,10 @@ class GatedChunkMoVAttention(GatedChunkAttention):
             backend=self.value_backend,
             input_is_parallel=True,
             parallel_output=True,
-            init_method=init_fn
+            init_method=init_fn,
+            use_mxfp8=self.use_mxfp8_mova,
+            mxfp8_weight_scale=mxfp8_weight_scale,
+            use_mxfp8_weight_cache=use_mxfp8_weight_cache,
         )
 
         # qkv shortconvs
@@ -234,7 +258,10 @@ class GatedChunkMoVAttention(GatedChunkAttention):
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
-            init_method=init_fn
+            init_method=init_fn,
+            use_mxfp8=self.use_mxfp8_attn_proj,
+            mxfp8_weight_scale=mxfp8_weight_scale,
+            use_mxfp8_weight_cache=use_mxfp8_weight_cache,
         )
 
         if self.attn_act_func == "softmax":
@@ -290,7 +317,10 @@ class GatedChunkMoVAttention(GatedChunkAttention):
             bias=False,
             input_is_parallel=True,
             parallel_output=True,
-            init_method=get_init_fn(init_mode, dim=hdim, std=init_std)
+            init_method=get_init_fn(init_mode, dim=hdim, std=init_std),
+            use_mxfp8=wo_use_mxfp8,
+            mxfp8_weight_scale=mxfp8_weight_scale,
+            use_mxfp8_weight_cache=use_mxfp8_weight_cache,
         )
 
         self.res_read, self.res_write = build_residual(

@@ -73,6 +73,12 @@ class GekkoMoVABlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            use_mxfp8_attn_proj=cfg.mxfp8_attn_proj_enabled,
+            use_mxfp8_mova=cfg.mxfp8_mova_enabled,
+            mxfp8_weight_scale=cfg.mxfp8_weight_scale,
+            use_mxfp8_weight_cache=cfg.use_mxfp8_weight_cache,
+            mxfp8_attn_proj_keep_wo_bf16=cfg.mxfp8_attn_proj_keep_wo_bf16,
+            mxfp8_attn_proj_skip_layers=cfg.mxfp8_attn_proj_skip_layers,
         )
 
         self.moe = NormalizedMoE(
@@ -102,6 +108,10 @@ class GekkoMoVABlock(nn.Module):
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
+            use_mxfp8_moe=cfg.mxfp8_moe_enabled,
+            use_mxfp8_shared_expert=cfg.mxfp8_shared_expert_enabled,
+            mxfp8_weight_scale=cfg.mxfp8_weight_scale,
+            use_mxfp8_weight_cache=cfg.use_mxfp8_weight_cache,
         )
 
     def forward(

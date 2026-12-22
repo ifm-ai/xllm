@@ -70,7 +70,10 @@ class Expert(nn.Module):
         backend: str = 'sequential',
         hidden_dropout: float = 0.0,
         init_mode: str = 'gaussian',
-        init_std: Optional[float] = None
+        init_std: Optional[float] = None,
+        use_mxfp8: bool = False,
+        mxfp8_weight_scale: str = "1x32",
+        use_mxfp8_weight_cache: bool = True,
     ):
         super().__init__()
 
@@ -81,6 +84,12 @@ class Expert(nn.Module):
         self.hidden_dropout = hidden_dropout
         self.init_mode = init_mode
         self.init_std = init_std
+        assert mxfp8_weight_scale in ("1x32", "32x32"), (
+            f"mxfp8_weight_scale must be '1x32' or '32x32', got {mxfp8_weight_scale!r}"
+        )
+        self.use_mxfp8 = bool(use_mxfp8) or (backend == "mxfp8_sm90")
+        self.mxfp8_weight_scale = mxfp8_weight_scale
+        self.use_mxfp8_weight_cache = bool(use_mxfp8_weight_cache)
         world_size = get_model_parallel_world_size()
         self.n_local_experts = divide_and_check_no_remainder(num_experts, world_size)
 
@@ -102,16 +111,46 @@ class Expert(nn.Module):
         register_muon(self, "weight3", "(n s) d", fan_out="s", fan_in="d", s=self.inter_dim, tp_dim=0)
         register_muon(self, "weight2", "(n s) d", fan_out="s", fan_in="d", s=self.model_dim, tp_dim=0)  # s = model dim here
 
+    def _use_mxfp8_path(self, x: torch.Tensor) -> bool:
+        if (
+            not self.use_mxfp8
+            or not x.is_cuda
+            or self.hidden_dropout != 0.0
+            or (self.model_dim % 32 != 0)
+            or (self.inter_dim % 32 != 0)
+            or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            return False
+        from .mxfp8_sm90 import sm90_mxfp8_available
+        return bool(sm90_mxfp8_available(x.device, allow_any_cuda=True))
+
     def forward(self, x: torch.Tensor, group_sizes: List[int]) -> torch.Tensor:
         if x.size(0) == 0:
             return _NoRows.apply(x, self.weight1, self.weight2, self.weight3)
+        if self._use_mxfp8_path(x):
+            from .mxfp8_sm90 import should_cache_mxfp8_weight, sm90_mxfp8_grouped_experts_fn
+            return sm90_mxfp8_grouped_experts_fn(
+                x,
+                group_sizes,
+                self.n_local_experts,
+                self.weight2,
+                w1=self.weight1,
+                w3=self.weight3,
+                use_32x32_weights=(self.mxfp8_weight_scale == "32x32"),
+                cache_mxfp8_weights=should_cache_mxfp8_weight(self, self.use_mxfp8_weight_cache),
+            )
+        mgmm_backend = (
+            ("torch" if x.is_cuda else "sequential")
+            if self.backend == "mxfp8_sm90"
+            else self.backend
+        )
         w1 = rearrange(self.weight1, '(n s) d -> n s d', n=self.n_local_experts)
         w2 = rearrange(self.weight2, '(n s) d -> n s d', n=self.n_local_experts)
         w3 = rearrange(self.weight3, '(n s) d -> n s d', n=self.n_local_experts)
-        h1 = F.silu(mgmm(x, w1, group_sizes, True, self.backend))
-        h3 = mgmm(x, w3, group_sizes, True, self.backend)
+        h1 = F.silu(mgmm(x, w1, group_sizes, True, mgmm_backend))
+        h3 = mgmm(x, w3, group_sizes, True, mgmm_backend)
         hidden = memory_efficient_dropout(h1 * h3, self.hidden_dropout, self.training)
-        y = mgmm(hidden, w2, group_sizes, True, self.backend)
+        y = mgmm(hidden, w2, group_sizes, True, mgmm_backend)
         return y
 
     def extra_repr(self) -> str:

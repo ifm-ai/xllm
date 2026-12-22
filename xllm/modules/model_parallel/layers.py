@@ -5,6 +5,7 @@
 
 
 from typing import Callable, Optional, List
+import os
 
 import torch
 import torch.nn.functional as F
@@ -23,6 +24,48 @@ from .mappings import (
     reduce_scatter_model_parallel_region,
 )
 from xllm.modules.fused_ops import mgmm
+
+
+def mxfp8_fake_quant_linear_available(device: Optional[torch.device] = None) -> bool:
+    """Return True when the exact MXFP8 fake-quant Triton backend can run on ``device``."""
+    try:
+        from xllm.modules.moe.mxfp8_sm90 import sm90_mxfp8_available
+    except ImportError:
+        return False
+    return bool(sm90_mxfp8_available(device, allow_any_cuda=True))
+
+
+def attn_proj_layer_use_mxfp8(
+    use_mxfp8_attn_proj: bool,
+    layer_id: int,
+    skip_layers: Optional[str] = None,
+) -> bool:
+    """Resolve whether attention linear projections use MXFP8 fake-quant for ``layer_id``."""
+    if not bool(use_mxfp8_attn_proj):
+        return False
+    skip_raw = (
+        os.environ.get("XLLM_MXFP8_ATTN_PROJ_SKIP_LAYERS", "0")
+        if skip_layers is None
+        else skip_layers
+    ).strip()
+    if not skip_raw or skip_raw.lower() in ("none", "off", "false"):
+        return True
+    skip_ids = {int(tok.strip()) for tok in skip_raw.split(",") if tok.strip()}
+    return int(layer_id) not in skip_ids
+
+
+def attn_proj_wo_use_mxfp8(
+    use_mxfp8_attn_proj: bool,
+    keep_wo_bf16: Optional[bool] = None,
+) -> bool:
+    """Resolve whether attention output projection ``wo`` uses MXFP8 fake-quant (BF16 by default)."""
+    if not bool(use_mxfp8_attn_proj):
+        return False
+    if keep_wo_bf16 is not None:
+        return not bool(keep_wo_bf16)
+    return os.environ.get(
+        "XLLM_MXFP8_ATTN_PROJ_KEEP_WO_BF16", "1"
+    ).strip().lower() in ("0", "false", "no", "off")
 
 
 def _initialize_affine_weight(
@@ -239,6 +282,9 @@ class ColumnParallelLinear(torch.nn.Module):
         init_method: Callable[[torch.Tensor], torch.Tensor] = init.xavier_normal_,
         stride: int = 1,
         keep_master_weight_for_test: bool = False,
+        use_mxfp8: bool = False,
+        mxfp8_weight_scale: str = "1x32",
+        use_mxfp8_weight_cache: bool = True,
     ) -> None:
         super(ColumnParallelLinear, self).__init__()
 
@@ -248,6 +294,12 @@ class ColumnParallelLinear(torch.nn.Module):
         self.input_is_parallel = input_is_parallel
         self.disable_input_reduce = disable_input_reduce
         self.gather_output = gather_output
+        assert mxfp8_weight_scale in ("1x32", "32x32"), (
+            f"mxfp8_weight_scale must be '1x32' or '32x32', got {mxfp8_weight_scale!r}"
+        )
+        self.use_mxfp8 = bool(use_mxfp8)
+        self.mxfp8_weight_scale = mxfp8_weight_scale
+        self.use_mxfp8_weight_cache = bool(use_mxfp8_weight_cache)
         # Divide the weight matrix along the last dimension.
         world_size = get_model_parallel_world_size()
         self.output_size_per_partition = divide_and_check_no_remainder(out_features, world_size)
@@ -292,7 +344,17 @@ class ColumnParallelLinear(torch.nn.Module):
             else:
                 input_parallel = copy_to_model_parallel_region(input_)
         # Matrix multiply.
-        output_parallel = F.linear(input_parallel, self.weight, self.bias)
+        if self.use_mxfp8 and input_parallel.is_cuda and mxfp8_fake_quant_linear_available(input_parallel.device):
+            from xllm.modules.moe.mxfp8_sm90 import should_cache_mxfp8_weight, sm90_mxfp8_linear_fn
+            output_parallel = sm90_mxfp8_linear_fn(
+                input_parallel,
+                self.weight,
+                bias=self.bias,
+                use_32x32_weights=(self.mxfp8_weight_scale == "32x32"),
+                cache_mxfp8_weights=should_cache_mxfp8_weight(self, self.use_mxfp8_weight_cache),
+            )
+        else:
+            output_parallel = F.linear(input_parallel, self.weight, self.bias)
         if self.gather_output:
             # All-gather across the partitions.
             output = gather_from_model_parallel_region(output_parallel)
@@ -344,6 +406,9 @@ class RowParallelLinear(torch.nn.Module):
         init_method: Callable[[torch.Tensor], torch.Tensor] = init.xavier_normal_,
         stride: int = 1,
         keep_master_weight_for_test: bool = False,
+        use_mxfp8: bool = False,
+        mxfp8_weight_scale: str = "1x32",
+        use_mxfp8_weight_cache: bool = True,
     ):
         super(RowParallelLinear, self).__init__()
 
@@ -352,6 +417,12 @@ class RowParallelLinear(torch.nn.Module):
         self.out_features = out_features
         self.input_is_parallel = input_is_parallel
         self.parallel_output = parallel_output
+        assert mxfp8_weight_scale in ("1x32", "32x32"), (
+            f"mxfp8_weight_scale must be '1x32' or '32x32', got {mxfp8_weight_scale!r}"
+        )
+        self.use_mxfp8 = bool(use_mxfp8)
+        self.mxfp8_weight_scale = mxfp8_weight_scale
+        self.use_mxfp8_weight_cache = bool(use_mxfp8_weight_cache)
         # Divide the weight matrix along the last dimension.
         world_size = get_model_parallel_world_size()
         self.input_size_per_partition = divide_and_check_no_remainder(in_features, world_size)
@@ -392,7 +463,17 @@ class RowParallelLinear(torch.nn.Module):
             input_parallel = scatter_to_model_parallel_region(input_)
 
         # Matrix multiply.
-        output_parallel = F.linear(input_parallel, self.weight)
+        if self.use_mxfp8 and input_parallel.is_cuda and mxfp8_fake_quant_linear_available(input_parallel.device):
+            from xllm.modules.moe.mxfp8_sm90 import should_cache_mxfp8_weight, sm90_mxfp8_linear_fn
+            output_parallel = sm90_mxfp8_linear_fn(
+                input_parallel,
+                self.weight,
+                bias=None,
+                use_32x32_weights=(self.mxfp8_weight_scale == "32x32"),
+                cache_mxfp8_weights=should_cache_mxfp8_weight(self, self.use_mxfp8_weight_cache),
+            )
+        else:
+            output_parallel = F.linear(input_parallel, self.weight)
         if self.parallel_output:
             # Reduce-scatter across all the partitions.
             output_ = reduce_scatter_model_parallel_region(output_parallel)
@@ -550,6 +631,9 @@ class GroupRowParallelLinear(torch.nn.Module):
         parallel_output: bool = False,
         init_method: Callable[[torch.Tensor], torch.Tensor] = init.xavier_normal_,
         keep_master_weight_for_test: bool = False,
+        use_mxfp8: bool = False,
+        mxfp8_weight_scale: str = "1x32",
+        use_mxfp8_weight_cache: bool = True,
     ):
         super(GroupRowParallelLinear, self).__init__()
         # Keep input parameters
@@ -559,6 +643,12 @@ class GroupRowParallelLinear(torch.nn.Module):
         self.backend = backend
         self.input_is_parallel = input_is_parallel
         self.parallel_output = parallel_output
+        assert mxfp8_weight_scale in ("1x32", "32x32"), (
+            f"mxfp8_weight_scale must be '1x32' or '32x32', got {mxfp8_weight_scale!r}"
+        )
+        self.use_mxfp8 = bool(use_mxfp8) or (backend == "mxfp8_sm90")
+        self.mxfp8_weight_scale = mxfp8_weight_scale
+        self.use_mxfp8_weight_cache = bool(use_mxfp8_weight_cache)
         # Divide the weight matrix along the last dimension.
         world_size = get_model_parallel_world_size()
         self.input_size_per_partition = divide_and_check_no_remainder(in_features, world_size)
@@ -593,8 +683,31 @@ class GroupRowParallelLinear(torch.nn.Module):
             input_parallel = scatter_to_model_parallel_region(input_)
 
         # Matrix multiply.
-        w = rearrange(self.weight, '(n v) d -> n v d', n=self.num_groups)
-        output_parallel = mgmm(input_parallel, w, group_sizes, True, self.backend)
+        if (
+            self.use_mxfp8
+            and input_parallel.is_cuda
+            and mxfp8_fake_quant_linear_available(input_parallel.device)
+            and input_parallel.size(0) > 0
+            and (self.input_size_per_partition % 32 == 0)
+            and (self.out_features % 32 == 0)
+            and input_parallel.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            from xllm.modules.moe.mxfp8_sm90 import should_cache_mxfp8_weight, sm90_mxfp8_grouped_linear_fn
+            output_parallel = sm90_mxfp8_grouped_linear_fn(
+                input_parallel,
+                self.weight,
+                group_sizes,
+                num_groups=self.num_groups,
+                use_32x32_weights=(self.mxfp8_weight_scale == "32x32"),
+                cache_mxfp8_weights=should_cache_mxfp8_weight(self, self.use_mxfp8_weight_cache),
+            )
+        else:
+            if self.backend == "mxfp8_sm90":
+                fallback_backend = "torch" if input_parallel.is_cuda else "sequential"
+            else:
+                fallback_backend = self.backend
+            w = rearrange(self.weight, '(n v) d -> n v d', n=self.num_groups)
+            output_parallel = mgmm(input_parallel, w, group_sizes, True, fallback_backend)
         if self.parallel_output:
             # Reduce-scatter across all the partitions.
             output = reduce_scatter_model_parallel_region(output_parallel)
