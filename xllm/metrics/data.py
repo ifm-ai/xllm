@@ -151,7 +151,9 @@ def refill_stats(
         short = lengths < threshold
         stats[f"docs < {threshold} (docs)"] = float(short.sum()) / n_docs
         stats[f"docs < {threshold} (tokens)"] = float(lengths[short].sum()) / n_tokens
-    records = len(lengths) + sum(skipped.values())
+    # "long" documents were tokenized and counted in doc_lengths before BestFitPacker dropped them;
+    # other skips (such as "invalid") were dropped while reading before entering doc_lengths
+    records = len(lengths) + sum(count for reason, count in skipped.items() if reason != "long")
     for reason, count in sorted(skipped.items()):
         stats[f"skipped {reason}"] = count / max(records, 1)
 
@@ -181,6 +183,43 @@ def refill_stats(
     stats["pending len mean"] = float(pending.mean()) if pending.size else 0.0
     stats["pending len max"] = float(pending.max()) if pending.size else 0.0
     return stats
+
+
+def _attention_work_slices(x: np.ndarray, eos_id: int, cp_size: int) -> Tuple[float, np.ndarray, int]:
+    """(work, per-CP-slice key-query counts, segments) for one non-empty sequence."""
+    n = len(x)
+    eos_pos = np.flatnonzero(x[:-1] == eos_id)
+    starts = np.empty(len(eos_pos) + 1, dtype=np.int64)
+    starts[0] = 0
+    starts[1:] = eos_pos + 1
+    ends = np.empty(len(eos_pos) + 1, dtype=np.int64)
+    ends[:-1] = eos_pos + 1
+    ends[-1] = n
+    lens = ends - starts
+    total_keys = float(np.sum(lens * (lens + 1)) / 2)
+    work = total_keys / (n * (n + 1) / 2)
+    segments = len(lens)
+    if cp_size <= 1:
+        return work, np.array([total_keys], dtype=np.float64), segments
+
+    q, rem = divmod(n, cp_size)
+    slices = np.empty(cp_size, dtype=np.float64)
+    s = 0
+    for r in range(cp_size):
+        t = s + q + (1 if r < rem else 0)
+        if s == t:
+            slices[r] = 0.0
+            continue
+        i0 = int(np.searchsorted(ends, s, side="right"))
+        i1 = int(np.searchsorted(starts, t, side="left"))
+        st = starts[i0:i1]
+        en = ends[i0:i1]
+        lo = np.maximum(st, s)
+        hi = np.minimum(en, t)
+        cnt = hi - lo
+        slices[r] = float(np.sum(cnt * ((lo - st + 1) + (hi - st))) / 2)
+        s = t
+    return work, slices, segments
 
 
 def attention_work(x: np.ndarray, eos_id: Optional[int], cp_size: int = 1) -> Tuple[float, float, int]:
@@ -216,21 +255,35 @@ def attention_work(x: np.ndarray, eos_id: Optional[int], cp_size: int = 1) -> Tu
         documents slow attention (the motivation for min_doc_tokens), and with flash-attn 2.7.4 too many in one
         micro-batch overflow an int32 offset in the backward pass.
     """
-    n = len(x)
-    if eos_id is None or n == 0:
+    if eos_id is None or len(x) == 0:
         return -1.0, -1.0, -1
-    pos = np.arange(n)
-    starts = np.zeros(n, dtype=bool)
-    starts[0] = True
-    starts[1:] = x[:-1] == eos_id
-    # keys each query attends to: its distance to the start of its segment, plus itself
-    keys = pos - np.maximum.accumulate(np.where(starts, pos, 0)) + 1
-    work = float(keys.sum()) / (n * (n + 1) / 2)
-    segments = int(starts.sum())
+    work, slices, segments = _attention_work_slices(x, eos_id, cp_size)
     if cp_size <= 1:
         return work, 1.0, segments
-    slices = np.array([part.sum() for part in np.array_split(keys, cp_size)], dtype=np.float64)
     return work, float(slices.max() / slices.mean()), segments
+
+
+def batch_attention_work(
+    xs: Sequence[np.ndarray], eos_id: Optional[int], cp_size: int = 1
+) -> Tuple[float, float, int]:
+    """Attention work, batch-level context-parallel imbalance, and segment count for one local batch.
+
+    work and segments are summed over the batch. For cp_imbalance, each context-parallel slice's key-query work is
+    summed across all sequences in the batch before taking max / mean, since a CP rank processes all sequences in
+    the local batch together in a step.
+    """
+    if eos_id is None or not xs or any(len(x) == 0 for x in xs):
+        return -1.0, -1.0, -1
+    total_work = 0.0
+    total_slices: Optional[np.ndarray] = None
+    total_segments = 0
+    for x in xs:
+        work, slices, segs = _attention_work_slices(x, eos_id, cp_size)
+        total_work += work
+        total_slices = slices if total_slices is None else total_slices + slices
+        total_segments += segs
+    imbalance = 1.0 if cp_size <= 1 else float(total_slices.max() / total_slices.mean())
+    return total_work, imbalance, total_segments
 
 
 def step_imbalance(max_work: Sequence[float], mean_work: Sequence[float]) -> float:
@@ -287,7 +340,7 @@ def data_metrics(
         attn work (max rank)      Mean over steps of the busiest rank's. The gap to "attn work" is the attention
                                   the other ranks wait for.
         dp attn imbalance         step_imbalance(): busiest / mean rank, step by step, averaged. 1.0 is balanced.
-        cp attn imbalance (max)   Worst context-parallel imbalance of any sequence on any rank.
+        cp attn imbalance (max)   Worst context-parallel imbalance of any local batch on any rank.
         segments per step         Mean segments per local batch. A drop with min_doc_tokens should match its
                                   throughput gain.
         segments per step (max)   Most segments in any local batch on any rank: the number to compare with a
@@ -296,20 +349,39 @@ def data_metrics(
     """
     assert buffer_stats, "no buffer metrics: the data loader has not refilled yet"
     keys = sorted(buffer_stats)
-    values = [buffer_stats[k] for k in keys]
-    metrics = dict(zip(keys, all_reduce(values, "mean")))
-    metrics.update({f"{k} (max)": v for k, v in zip(keys, all_reduce(values, "max")) if k in _WORST_MAX})
-    metrics.update({f"{k} (min)": v for k, v in zip(keys, all_reduce(values, "min")) if k in _WORST_MIN})
+    max_keys = [k for k in _WORST_MAX if k in buffer_stats]
+    min_keys = [k for k in _WORST_MIN if k in buffer_stats]
+    has_attn = bool(attn_works) and attn_works[0] >= 0
 
-    if attn_works and attn_works[0] >= 0:
+    mean_in = [float(buffer_stats[k]) for k in keys]
+    max_in = [float(buffer_stats[k]) for k in max_keys]
+    if has_attn:
+        mean_in.extend(float(w) for w in attn_works)
+        mean_in.append(float(np.mean(segments)))
+        max_in.extend(float(w) for w in attn_works)
+        max_in.append(float(max(cp_imbalances)))
+        max_in.append(float(max(segments)))
+
+    mean_out = all_reduce(mean_in, "mean")
+    max_out = all_reduce(max_in, "max") if max_in else []
+    min_out = all_reduce([float(buffer_stats[k]) for k in min_keys], "min") if min_keys else []
+
+    n_buf = len(keys)
+    n_max = len(max_keys)
+    metrics = dict(zip(keys, mean_out[:n_buf]))
+    metrics.update({f"{k} (max)": v for k, v in zip(max_keys, max_out[:n_max])})
+    metrics.update({f"{k} (min)": v for k, v in zip(min_keys, min_out)})
+
+    if has_attn:
+        n_steps = len(attn_works)
         # a step waits for its busiest rank: compare it with the mean rank, step by step
-        mean_work = all_reduce(attn_works, "mean")
-        max_work = all_reduce(attn_works, "max")
+        mean_work = mean_out[n_buf : n_buf + n_steps]
+        max_work = max_out[n_max : n_max + n_steps]
         metrics["attn work"] = float(np.mean(mean_work))
         metrics["attn work (max rank)"] = float(np.mean(max_work))
         metrics["dp attn imbalance"] = step_imbalance(max_work, mean_work)
-        metrics["cp attn imbalance (max)"] = all_reduce([max(cp_imbalances)], "max")[0]
+        metrics["cp attn imbalance (max)"] = max_out[n_max + n_steps]
         # many segments slow varlen attention, and too many overflow it (flash-attn 2.7.4 backward)
-        metrics["segments per step"] = all_reduce([float(np.mean(segments))], "mean")[0]
-        metrics["segments per step (max)"] = all_reduce([float(max(segments))], "max")[0]
+        metrics["segments per step"] = mean_out[n_buf + n_steps]
+        metrics["segments per step (max)"] = max_out[n_max + n_steps + 1]
     return metrics

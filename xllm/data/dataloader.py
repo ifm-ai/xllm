@@ -25,7 +25,7 @@ from xllm.data.buffer_assembler.packer.packer import (
     BestFitPacker,
     IGNORE_INDEX
 )
-from xllm.metrics.data import attention_work
+from xllm.metrics.data import batch_attention_work
 from xllm.data.data_types import PackedSeq, Batch
 from xllm.data.dataset_streamer.tokenizer import Tokenizer
 
@@ -160,7 +160,9 @@ class MultiSourceDataLoader:
         padding_ratio = total_padding / total_tokens if total_tokens > 0 else 0.0
         truncation_ratio = truncation_count / self.batch_size if self.batch_size > 0 else 0.0
         eos_id = getattr(self.tokenizer, "eos_id", None)
-        works = [attention_work(seq.x, eos_id, self.context_parallel_size) for seq in seqs]
+        attn_work, cp_imbalance, segments = batch_attention_work(
+            [seq.x for seq in seqs], eos_id, self.context_parallel_size
+        )
         
         # Keep the model input contract uniform across ranks and batches.
         masks = [seq.mask for seq in seqs]
@@ -184,9 +186,9 @@ class MultiSourceDataLoader:
             src_infos=src_infos,
             padding_ratio=padding_ratio,
             truncation_ratio=truncation_ratio,
-            attn_work=sum(work for work, _, _ in works) if eos_id is not None else -1.0,
-            cp_imbalance=max(imbalance for _, imbalance, _ in works),
-            segments=sum(n for _, _, n in works) if eos_id is not None else -1,
+            attn_work=attn_work,
+            cp_imbalance=cp_imbalance,
+            segments=segments,
         )
 
     def buffer_stats(self) -> Dict[str, float]:

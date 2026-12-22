@@ -5,7 +5,7 @@ import pytest
 
 from xllm.data.data_types import PackedSeq, SourceInfo
 from xllm.data.dataloader import MultiSourceDataLoader
-from xllm.metrics.data import attention_work, data_metrics, refill_stats, step_imbalance
+from xllm.metrics.data import attention_work, batch_attention_work, data_metrics, refill_stats, step_imbalance
 
 EOS = 2
 
@@ -23,6 +23,19 @@ def test_attention_work_counts_keys_per_document():
 
     assert attention_work(x, EOS, cp_size=1)[1] == 1.0
     assert attention_work(x, None) == (-1.0, -1.0, -1)
+
+
+def test_batch_attention_work_sums_cp_slices_across_batch():
+    # seq1 slices (cp=2): [1+2+3+1, 2+3+4+5] = [7, 14] (ratio 14 / 10.5 = 4/3)
+    # seq2 slices (cp=2): [1+2+3+4, 1+2+1+2] = [10, 6] (ratio 10 / 8 = 1.25)
+    # summed across batch: [17, 20] (ratio 20 / 18.5, lower than either sequence's max)
+    seq1 = np.array([7, 7, EOS, 7, 7, 7, 7, 7])
+    seq2 = np.array([7, 7, 7, EOS, 7, EOS, 7, 7])
+    work, imbalance, segments = batch_attention_work([seq1, seq2], EOS, cp_size=2)
+    assert work == pytest.approx((21 + 16) / 36)
+    assert imbalance == pytest.approx(20 / 18.5)
+    assert segments == 5
+    assert batch_attention_work([seq1, seq2], None, cp_size=2) == (-1.0, -1.0, -1)
 
 
 def test_step_imbalance_compares_the_busiest_rank_per_step():
@@ -47,6 +60,7 @@ def test_data_metrics_reduce_over_ranks():
 
     data_metrics(*ranks[0], fake_rank(0))  # records rank 0's calls
     metrics = data_metrics(*ranks[1], fake_rank(1))
+    assert len(calls[0]) == 3 and len(calls[1]) == 3  # batched into mean, max, min
     assert metrics["buffer fill"] == pytest.approx(0.8) and metrics["buffer fill (min)"] == 0.7
     assert metrics["pending ratio (max)"] == 0.3 and "docs read (max)" not in metrics
     assert metrics["attn work"] == pytest.approx(np.mean([0.4, 0.3]))
@@ -83,6 +97,20 @@ def test_refill_stats():
     assert stats["buffer padding"] == 1 / 16
     assert stats["mix deviation"] == pytest.approx(0.5 * (abs(14 / 18 - 0.75) + abs(4 / 18 - 0.25)))
     assert stats["pending chunks"] == 2 and stats["pending len max"] == 6
+
+    # "long" docs are already in doc_lengths (dropped in BestFitPacker), so they must not inflate records
+    long_stats = refill_stats(
+        doc_lengths=[9, 20, 100], skipped={"invalid": 1, "long": 2}, seqs=seqs, pending_lengths=[],
+        budgets={"a": 3.0, "b": 1.0}, seq_len=8, num_buffered_seq=4, seconds=0.5,
+    )
+    assert long_stats["skipped invalid"] == pytest.approx(1 / 4)
+    assert long_stats["skipped long"] == pytest.approx(2 / 4)
+
+    all_long = refill_stats(
+        doc_lengths=[20, 100], skipped={"invalid": 0, "long": 2}, seqs=[], pending_lengths=[],
+        budgets={"a": 1.0}, seq_len=8, num_buffered_seq=4, seconds=0.1,
+    )
+    assert all_long["skipped long"] == pytest.approx(1.0)
 
     # the same keys for any refill: every rank reduces them in one call
     empty = refill_stats([], {"invalid": 0, "long": 0}, [], [], {"a": 1.0}, 8, 4, 0.0)
