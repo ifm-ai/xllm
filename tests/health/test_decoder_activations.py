@@ -193,8 +193,8 @@ def test_every_decoder_block_records_what_its_mixer_returned(name, monkeypatch):
     The sublayers are stubbed, so this runs on CPU for the Mega blocks too, whose kernels need CUDA.
     """
     conf, mixer, mixer_returns, channel, channel_returns = BLOCKS[name]
-    if not torch.cuda.is_available():  # Mega's init moves a permutation to CUDA and broadcasts it
-        monkeypatch.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
+    # Mega's init moves a permutation to CUDA and broadcasts it
+    monkeypatch.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
     if not dist.is_initialized():
         monkeypatch.setattr(dist, "broadcast", lambda *args, **kwargs: None)
     block = getattr(blocks, name)(ModelConf(**conf, **BLOCK_CONF), layer_id=2).eval()  # the last of three layers
