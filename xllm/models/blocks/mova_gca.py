@@ -73,6 +73,7 @@ class GekkoMoVABlock(nn.Module):
             router_scaling_factor=cfg.mova_router_scaling_factor,
             smebu_scaling_factor=cfg.moe_router_bias_smebu_scaling_factor,
             smebu_momentum=cfg.moe_router_bias_smebu_momentum,
+            router_init_std=cfg.init_router_std,
             residual_func=cfg.residual_func,
             residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,

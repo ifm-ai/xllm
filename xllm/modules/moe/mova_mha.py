@@ -82,6 +82,7 @@ class MoVAttention(MultiheadAttention):
         router_scaling_factor: Optional[float] = None,
         smebu_scaling_factor: Optional[float] = None,
         smebu_momentum: Optional[float] = None,
+        router_init_std: Optional[float] = None,
         residual_func: str = 'base',
         residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
@@ -146,7 +147,7 @@ class MoVAttention(MultiheadAttention):
             bias_update_rate=router_bias_update_rate,
             smebu_scaling_factor=smebu_scaling_factor,
             smebu_momentum=smebu_momentum,
-            init_method=init_fn
+            init_std=router_init_std
         )
 
         self.wq = ColumnParallelLinear(
@@ -288,6 +289,8 @@ class MoVAttention(MultiheadAttention):
             register_role(self.q_conv, "weight", "affine_vector")
             register_role(self.k_conv, "weight", "affine_vector")
             register_role(self.v_conv, "weight", "affine_vector")
+
+        register_role(self.router, "weight", "router")
 
     def forward(
         self,

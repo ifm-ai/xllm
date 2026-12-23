@@ -16,12 +16,12 @@ def build_router(
     bias_update_rate: Optional[float] = None,
     smebu_scaling_factor: Optional[float] = None,
     smebu_momentum: Optional[float] = None,
-    init_method: Callable[[Tensor], Tensor] = None,
+    init_std: Optional[float] = None,
 ) -> Router:
     if routing_type == 'topk':
         return TopKRouter(
             in_features, num_experts, num_activated_experts, score_func, scaling_factor,
-            bias_update, bias_update_rate, smebu_scaling_factor, smebu_momentum, init_method
+            bias_update, bias_update_rate, smebu_scaling_factor, smebu_momentum, init_std
         )
     elif routing_type == 'dynamic':
         raise NotImplementedError
