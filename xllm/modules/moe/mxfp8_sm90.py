@@ -108,6 +108,7 @@ _SM90_ACT_QD_CLEAR_GEN = 0
 
 # Process-wide CUDAGraph replay state (shared across multiple module import aliases via torch.cuda.CUDAGraph)
 _CG_REPLAY_STATE: Optional[Dict[str, Any]] = None
+_CG_ACTIVE_BY_DEV: Dict[int, Any] = {}
 _CAPTURE_SUPPRESS_TLS = threading.local()
 
 
@@ -238,7 +239,7 @@ _TRITON_GLOBAL_MISSING = object()
 def _triton_hook_active(h: Any) -> bool:
     if h is None:
         return False
-    if _TRITON_HOOK_CHAIN_CLS is not None and isinstance(h, _TRITON_HOOK_CHAIN_CLS):
+    if _TRITON_HOOK_CHAIN_CLS is not None and type(h) is _TRITON_HOOK_CHAIN_CLS:
         return bool(h.calls)
     return True
 
@@ -280,15 +281,11 @@ def _triton_launch_1d(
         ):
             entry = _TRITON_FAST_CACHE.get(cache_key)
             if entry is not None:
-                used_g_now = getattr(jit_fn, "used_global_vals", None)
-                cached_g = entry[8]
-                globals_ok = (len(cached_g) == (len(used_g_now) if used_g_now is not None else 0))
-                if globals_ok:
-                    for g_dict, g_name, g_val in cached_g:
-                        if g_dict.get(g_name, _TRITON_GLOBAL_MISSING) != g_val:
-                            globals_ok = False
-                            break
-                if globals_ok:
+                used_g_now = jit_fn.used_global_vals
+                if not used_g_now or all(
+                    g_dict.get(g_name, _TRITON_GLOBAL_MISSING) == g_val
+                    for (g_name, _), (g_val, g_dict) in used_g_now.items()
+                ):
                     dev_idx = dev.index
                     if dev_idx is None:
                         dev_idx = _CUDA_GET_DEVICE()
@@ -359,10 +356,6 @@ def _triton_launch_1d(
                     and hasattr(run_fn, "launch_cooperative_grid")
                     and hasattr(run_fn, "launch_pdl")
                 ):
-                    used_g = tuple(
-                        (g_dict, g_name, g_val)
-                        for (g_name, _), (g_val, g_dict) in getattr(jit_fn, "used_global_vals", {}).items()
-                    )
                     _TRITON_FAST_CACHE[cache_key] = (
                         ck,
                         raw_fn,
@@ -372,7 +365,6 @@ def _triton_launch_1d(
                         ck.packed_metadata,
                         run_fn.arg_annotations,
                         run_fn.kernel_signature,
-                        used_g,
                     )
                 return
     with _NULL_CTX if dev_ready else _maybe_cuda_device(dev):
@@ -785,9 +777,114 @@ def _shares_version_counter(a: Tensor, b: Tensor) -> bool:
     """Return True if ``a`` and ``b`` are the same tensor or views sharing the same base version counter."""
     if a is b:
         return True
-    ba = a._base if a._base is not None else a
-    bb = b._base if b._base is not None else b
+    ba = a
+    while ba._base is not None:
+        ba = ba._base
+    bb = b
+    while bb._base is not None:
+        bb = bb._base
     return ba is bb
+
+
+def _is_raw_stream_capturing(dev_idx: int, raw_stream: int) -> bool:
+    """Query whether the specific CUDA stream ``(dev_idx, raw_stream)`` is actively capturing."""
+    try:
+        ext_s = torch.cuda.ExternalStream(int(raw_stream), device=torch.device("cuda", int(dev_idx)))
+        with torch.cuda.device(int(dev_idx)), torch.cuda.stream(ext_s):
+            return bool(torch.cuda.is_current_stream_capturing())
+    except Exception:
+        return False
+
+
+def _resolve_active_capture_graphs(state: Dict[str, Any], t_dev: int, t_stream: int) -> Tuple[list[Any], Any]:
+    """Resolve active CUDAGraph object(s) matching ``(t_dev, t_stream)`` and fetch zero-byte storage."""
+    targets_g: list[Any] = []
+    with state["lock"]:
+        active_tokens = state["active_tokens"]
+        stack = getattr(state["tls"], "stack", None)
+        if stack:
+            stack[:] = [item for item in stack if item[3] in active_tokens and item[0]() is not None]
+            for cand_ref, cand_dev, cand_stream, _ in reversed(stack):
+                cand_g = cand_ref()
+                if cand_g is not None and cand_dev == t_dev and cand_stream == t_stream:
+                    targets_g.append(cand_g)
+                    break
+        active_dev = state["active_by_dev"].get(t_dev)
+        if active_dev:
+            active_dev[:] = [item for item in active_dev if item[2] in active_tokens and item[0]() is not None]
+            if not active_dev:
+                state["active_by_dev"].pop(t_dev, None)
+                active_dev = None
+        if not targets_g and active_dev:
+            for cand_ref, cand_stream, _ in reversed(active_dev):
+                cand_g = cand_ref()
+                if cand_g is not None and cand_stream == t_stream:
+                    targets_g.append(cand_g)
+                    break
+        if not targets_g and stack:
+            for cand_ref, cand_dev, _, _ in reversed(stack):
+                cand_g = cand_ref()
+                if cand_g is not None and cand_dev == t_dev:
+                    targets_g.append(cand_g)
+        if not targets_g and active_dev:
+            for cand_ref, _, _ in active_dev:
+                cand_g = cand_ref()
+                if cand_g is not None:
+                    targets_g.append(cand_g)
+        zero_st = state["zero_storages"].get(t_dev)
+    return targets_g, zero_st
+
+
+def _get_active_capture_replay_cnts(device: torch.device, *, _dev_ready: bool = False) -> Tuple[List[int], ...]:
+    """Snapshot mutable replay-counter cells for any CUDAGraph actively capturing on ``device``."""
+    state = _CG_REPLAY_STATE
+    if state is None or not state["active_by_dev"] or getattr(_CAPTURE_SUPPRESS_TLS, "depth", 0) > 0:
+        return ()
+    if device.type != "cuda" or not _is_cuda_stream_capturing(device, _dev_ready=_dev_ready):
+        return ()
+    t_dev = device.index if device.index is not None else _CUDA_GET_DEVICE()
+    t_stream = (
+        int(_CUDA_GET_RAW_STREAM(t_dev))
+        if callable(_CUDA_GET_RAW_STREAM)
+        else int(torch.cuda.current_stream(device).cuda_stream)
+    )
+    targets_g, _ = _resolve_active_capture_graphs(state, t_dev, t_stream)
+    if not targets_g:
+        return ()
+    cnts: list[List[int]] = []
+    with state["lock"]:
+        graph_records = state["graph_records"]
+        for g in targets_g:
+            entry = graph_records.get(id(g))
+            if entry is not None and entry[0]() is g:
+                cnts.append(entry[3])
+    return tuple(cnts)
+
+
+def _check_cg_replay_cnts(cnts: Tuple[List[int], ...]) -> None:
+    """Fail closed if a captured autograd node is backpropagated after >= 2 replays."""
+    if cnts:
+        for rc in cnts:
+            if rc[0] > 1:
+                raise RuntimeError(
+                    "One of the variables needed for gradient computation has been modified by an "
+                    "inplace operation (captured CUDA Graph replayed again before backward)."
+                )
+
+
+def _register_autograd_cg_replay_guard(t: Optional[Tensor]) -> None:
+    """Attach a zero-overhead backward hook on a captured autograd output to catch >= 2 replays."""
+    if t is None or not isinstance(t, Tensor) or not t.requires_grad or not t.is_cuda:
+        return
+    cnts = _get_active_capture_replay_cnts(t.device)
+    if not cnts:
+        return
+
+    def _guard_hook(grad: Tensor) -> Tensor:
+        _check_cg_replay_cnts(cnts)
+        return grad
+
+    t.register_hook(_guard_hook)
 
 
 def _make_version_bump_view(t: Tensor, zero_storage: Optional[Any] = None) -> Tensor:
@@ -828,71 +925,52 @@ def _record_graph_mutated_tensor(t: Optional[Tensor], *, fresh: bool = False) ->
     t_dev = t.device.index if t.device.index is not None else _CUDA_GET_DEVICE()
     t_stream = int(_CUDA_GET_RAW_STREAM(t_dev)) if callable(_CUDA_GET_RAW_STREAM) else int(torch.cuda.current_stream(t.device).cuda_stream)
 
-    # Resolve target CUDAGraph(s): prune any cross-thread ended relaxed captures first via capture tokens,
-    # then prefer exact (dev, stream) match across TLS & active_by_dev before falling back to fork/join captures.
-    targets_g: list[Any] = []
-    with state["lock"]:
-        active_tokens = state["active_tokens"]
-        stack = getattr(state["tls"], "stack", None)
-        if stack:
-            # Prune captures ended on another thread (e.g. relaxed capture_end on Thread B) or GC'd graphs
-            stack[:] = [item for item in stack if item[3] in active_tokens and item[0]() is not None]
-            for cand_ref, cand_dev, cand_stream, _ in reversed(stack):
-                cand_g = cand_ref()
-                if cand_g is not None and cand_dev == t_dev and cand_stream == t_stream:
-                    targets_g.append(cand_g)
-                    break
-        active_dev = state["active_by_dev"].get(t_dev)
-        if active_dev:
-            active_dev[:] = [item for item in active_dev if item[2] in active_tokens and item[0]() is not None]
-            if not active_dev:
-                state["active_by_dev"].pop(t_dev, None)
-                active_dev = None
-        if not targets_g and active_dev:
-            for cand_ref, cand_stream, _ in reversed(active_dev):
-                cand_g = cand_ref()
-                if cand_g is not None and cand_stream == t_stream:
-                    targets_g.append(cand_g)
-                    break
-        if not targets_g and stack:
-            for cand_ref, cand_dev, _, _ in reversed(stack):
-                cand_g = cand_ref()
-                if cand_g is not None and cand_dev == t_dev:
-                    targets_g.append(cand_g)
-        if not targets_g and active_dev:
-            for cand_ref, _, _ in active_dev:
-                cand_g = cand_ref()
-                if cand_g is not None:
-                    targets_g.append(cand_g)
-        zero_st = state["zero_storages"].get(t_dev)
+    targets_g, zero_st = _resolve_active_capture_graphs(state, t_dev, t_stream)
     if not targets_g:
         return
 
-    bv = _make_version_bump_view(t, zero_storage=zero_st)
-    cap_ver = int(bv._version)
-    tid = id(t)
+    v_owner = t
+    while v_owner._base is not None:
+        v_owner = v_owner._base
+    tid = id(v_owner)
     try:
-        t_weak = weakref.ref(t)
+        t_weak = weakref.ref(v_owner)
     except TypeError:
         t_weak = None
+    st_key: Optional[Tuple[int, int]] = None
+    try:
+        st = t.untyped_storage()
+        nb = int(st.nbytes())
+        if nb > 0:
+            st_key = (int(st.data_ptr()), nb)
+    except Exception:
+        st_key = None
+
+    bv = _make_version_bump_view(t, zero_storage=zero_st)
+    cap_ver = int(bv._version)
     with state["lock"]:
         graph_records = state["graph_records"]
         for g in targets_g:
             entry = graph_records.get(id(g))
             if entry is None:
                 continue
-            g_ref, bump_views, live_seen, _replay_cnt = entry
+            g_ref, bump_views, live_seen, _replay_cnt, fresh_storages = entry
             if g_ref() is not g:
                 continue
             prev_rec = live_seen.get(tid)
             if prev_rec is not None:
                 prev_w, _prev_idx = prev_rec
-                if prev_w() is t:
+                if prev_w() is v_owner:
+                    if fresh and st_key is not None:
+                        fresh_storages.add(st_key)
                     continue
+            eff_fresh = bool(fresh) or (st_key is not None and st_key in fresh_storages)
+            if eff_fresh and st_key is not None:
+                fresh_storages.add(st_key)
             idx = len(bump_views)
             if t_weak is not None:
                 live_seen[tid] = (t_weak, idx)
-            bump_views.append((bv, bool(fresh), cap_ver))
+            bump_views.append((bv, eff_fresh, cap_ver))
 
 
 def _mark_tensor_mutated(t: Optional[Tensor], *, _record_capture: bool = True) -> None:
@@ -930,7 +1008,19 @@ def _finalize_wgmma_hook_return(
     if out is None:
         if ret.dtype != expected_dtype:
             raise ValueError(f"wgmma hook returned dtype {ret.dtype}, expected {expected_dtype}")
-        if wrapper_fresh_out is not None and ret is wrapper_fresh_out:
+        is_wrapper_fresh = False
+        if wrapper_fresh_out is not None:
+            if _shares_version_counter(ret, wrapper_fresh_out):
+                is_wrapper_fresh = True
+            elif ret.numel() > 0 and wrapper_fresh_out.numel() > 0:
+                try:
+                    st_r = ret.untyped_storage()
+                    st_w = wrapper_fresh_out.untyped_storage()
+                    if int(st_r.data_ptr()) == int(st_w.data_ptr()) and int(st_r.nbytes()) == int(st_w.nbytes()):
+                        is_wrapper_fresh = True
+                except Exception:
+                    pass
+        if is_wrapper_fresh:
             _record_graph_mutated_tensor(ret, fresh=True)
         else:
             _mark_tensor_mutated(ret)
@@ -1112,9 +1202,10 @@ def _tensor_has_internal_overlap(t: Tensor) -> bool:
         return False
 
     # 6. Recursive non-wrapping modular decomposition (100% sound):
-    #    For any candidate modulus m > 1, decompose st = q*m + r into Z={r==0} and R={r!=0}.
-    #    If R has uniform sign and sum_{d in R} (sz_d-1)*|r_d| < m, then zero-difference mod m
-    #    forces exact equality on R; if R and Z are both injective, the full layout is injective.
+    #    For any candidate modulus m > 1, decompose st = q*m + r into Z={r==0} and R={r!=0}
+    #    using unsigned or centered mixed-sign remainders. Since reversing any negative-stride
+    #    axis is a bijection on [0, sz-1], sum_{d in R} (sz_d-1)*|r_d| < m implies exact zero
+    #    difference on R whenever R is injective on (|r_d|, sz_d), and then Z must also match.
     def _prove_injective_mod_decomp(dims_in: list[Tuple[int, int]], depth: int = 0) -> Optional[bool]:
         dims = [(st, sz) for st, sz in dims_in if sz > 1]
         while True:
@@ -1138,50 +1229,37 @@ def _tensor_has_internal_overlap(t: Tensor) -> bool:
                 return (n0 - 1) < s1 or (n1 - 1) < s0
             if depth >= 6:
                 return None
-            cands = {st_d for st_d, _ in dims if st_d > 1}
+            cands: set[int] = set()
+            for st_d, _ in dims:
+                if st_d > 1:
+                    cands.add(st_d)
+                    for f in (2, 3, 4):
+                        if st_d % f == 0 and st_d // f > 1:
+                            cands.add(st_d // f)
             for i_c in range(len(dims)):
                 for j_c in range(i_c + 1, len(dims)):
                     g_ij = math.gcd(dims[i_c][0], dims[j_c][0])
                     if g_ij > 1:
                         cands.add(g_ij)
             for m_c in sorted(cands):
-                r_dims_c: list[Tuple[int, int]] = []
-                z_dims_c: list[Tuple[int, int]] = []
-                r_span_c = 0
-                for st_d, sz_d in dims:
-                    r_d = st_d % m_c
-                    if r_d == 0:
-                        z_dims_c.append((st_d // m_c, sz_d))
-                    else:
-                        r_dims_c.append((r_d, sz_d))
-                        r_span_c += (sz_d - 1) * r_d
-                if r_dims_c and z_dims_c and r_span_c < m_c:
-                    if (
-                        _prove_injective_mod_decomp(r_dims_c, depth + 1) is True
-                        and _prove_injective_mod_decomp(z_dims_c, depth + 1) is True
-                    ):
-                        return True
-                r_neg_c: list[Tuple[int, int]] = []
-                z_dims_n: list[Tuple[int, int]] = []
-                neg_span_c = 0
-                all_neg_c = True
-                for st_d, sz_d in dims:
-                    r_d = st_d % m_c
-                    if r_d == 0:
-                        z_dims_n.append((st_d // m_c, sz_d))
-                    else:
-                        rn_d = m_c - r_d
-                        if rn_d * 2 > m_c:
-                            all_neg_c = False
-                            break
-                        r_neg_c.append((rn_d, sz_d))
-                        neg_span_c += (sz_d - 1) * rn_d
-                if all_neg_c and r_neg_c and z_dims_n and neg_span_c < m_c:
-                    if (
-                        _prove_injective_mod_decomp(r_neg_c, depth + 1) is True
-                        and _prove_injective_mod_decomp(z_dims_n, depth + 1) is True
-                    ):
-                        return True
+                for mode in (0, 1):
+                    r_dims_c: list[Tuple[int, int]] = []
+                    z_dims_c: list[Tuple[int, int]] = []
+                    r_span_c = 0
+                    for st_d, sz_d in dims:
+                        r_d = st_d % m_c
+                        if r_d == 0:
+                            z_dims_c.append((st_d // m_c, sz_d))
+                        else:
+                            r_abs = (m_c - r_d) if (mode == 1 and r_d * 2 > m_c) else r_d
+                            r_dims_c.append((r_abs, sz_d))
+                            r_span_c += (sz_d - 1) * r_abs
+                    if r_dims_c and z_dims_c and r_span_c < m_c:
+                        if (
+                            _prove_injective_mod_decomp(r_dims_c, depth + 1) is True
+                            and _prove_injective_mod_decomp(z_dims_c, depth + 1) is True
+                        ):
+                            return True
             return None
 
     decomp_res = _prove_injective_mod_decomp(pos_dims)
@@ -1472,57 +1550,128 @@ def _tensors_overlap_bytes_exact(target: Tensor, *others: Optional[Tensor]) -> b
                     break
             if mod_disjoint:
                 continue
-            # Non-wrapping modular reduction (exact for arbitrarily large interleaved stripes like S=2*D+1):
-            # If neither layout wraps modulo m after aligning base shifts, any collision implies a
-            # collision between the reduced non-wrapping layouts in [0, m).
+            # Non-wrapping modular reduction with unsigned & centered signed residues (exact for
+            # arbitrarily large interleaved stripes like S=2*D+1 or S=2*D+9 with stride 2*S-2):
+            # If both layouts fit inside a common interval of length < m modulo m, any collision
+            # implies a collision between the reduced non-wrapping layouts.
+            def _collapse_pos_runs(
+                base_c: int, dims_c: list[Tuple[int, int]], run_c: int
+            ) -> Tuple[int, list[Tuple[int, int]], int]:
+                dc = list(dims_c)
+                while True:
+                    dc.sort()
+                    merged = False
+                    for idx_c, (st_c, sz_c) in enumerate(dc):
+                        if st_c <= run_c:
+                            run_c = (sz_c - 1) * st_c + run_c
+                            dc.pop(idx_c)
+                            merged = True
+                            break
+                    if not merged:
+                        break
+                while True:
+                    dc.sort()
+                    merged = False
+                    for i_c in range(len(dc)):
+                        sa, na = dc[i_c]
+                        prod = sa * na
+                        for j_c in range(i_c + 1, len(dc)):
+                            if dc[j_c][0] == prod:
+                                dc[i_c] = (sa, na * dc[j_c][1])
+                                dc.pop(j_c)
+                                merged = True
+                                break
+                        if merged:
+                            break
+                    if not merged:
+                        break
+                return base_c, dc, run_c
+
             def _nonwrapping_mod_disjoint(
                 b1: int, d1: list[Tuple[int, int]], r1: int,
                 b2: int, d2: list[Tuple[int, int]], r2: int,
                 depth: int = 0,
             ) -> bool:
                 mods_nw: set[int] = set()
+                all_st: list[int] = []
                 for st_b, _ in d1:
+                    all_st.append(st_b)
                     if st_b > 1:
                         mods_nw.add(st_b)
+                        for f in (2, 3, 4):
+                            if st_b % f == 0 and st_b // f > 1:
+                                mods_nw.add(st_b // f)
                 for st_b, _ in d2:
+                    all_st.append(st_b)
                     if st_b > 1:
                         mods_nw.add(st_b)
+                        for f in (2, 3, 4):
+                            if st_b % f == 0 and st_b // f > 1:
+                                mods_nw.add(st_b // f)
+                for i_s in range(len(all_st)):
+                    for j_s in range(i_s + 1, len(all_st)):
+                        g_ij = math.gcd(all_st[i_s], all_st[j_s])
+                        if g_ij > 1:
+                            mods_nw.add(g_ij)
                 for m_nw in mods_nw:
-                    for shift_b in (b1, b2):
-                        o1 = (b1 - shift_b) % m_nw
-                        o2 = (b2 - shift_b) % m_nw
+                    for mode in (0, 1):
                         rem1: list[Tuple[int, int]] = []
-                        span1 = o1 + r1 - 1
+                        neg_shift1 = 0
+                        pos_span1 = r1 - 1
                         for st_b, sz_b in d1:
                             rv = st_b % m_nw
-                            if rv != 0:
+                            if rv == 0:
+                                continue
+                            if mode == 1 and rv * 2 > m_nw:
+                                rs = m_nw - rv
+                                rem1.append((rs, sz_b))
+                                neg_shift1 += (sz_b - 1) * rs
+                            else:
                                 rem1.append((rv, sz_b))
-                                span1 += (sz_b - 1) * rv
+                                pos_span1 += (sz_b - 1) * rv
+                        span1 = neg_shift1 + pos_span1
                         if span1 >= m_nw:
                             continue
                         rem2: list[Tuple[int, int]] = []
-                        span2 = o2 + r2 - 1
+                        neg_shift2 = 0
+                        pos_span2 = r2 - 1
                         for st_b, sz_b in d2:
                             rv = st_b % m_nw
-                            if rv != 0:
+                            if rv == 0:
+                                continue
+                            if mode == 1 and rv * 2 > m_nw:
+                                rs = m_nw - rv
+                                rem2.append((rs, sz_b))
+                                neg_shift2 += (sz_b - 1) * rs
+                            else:
                                 rem2.append((rv, sz_b))
-                                span2 += (sz_b - 1) * rv
+                                pos_span2 += (sz_b - 1) * rv
+                        span2 = neg_shift2 + pos_span2
                         if span2 >= m_nw:
                             continue
-                        if span1 < o2 or span2 < o1:
-                            return True
-                        g_nw = 0
-                        for rv, _ in rem1:
-                            g_nw = math.gcd(g_nw, rv)
-                        for rv, _ in rem2:
-                            g_nw = math.gcd(g_nw, rv)
-                        if g_nw > 1 and r1 + r2 <= g_nw:
-                            d_m = (o2 - o1) % g_nw
-                            if d_m >= r1 and (g_nw - d_m) >= r2:
+                        lo1 = 0
+                        hi1 = span1
+                        d0 = ((b2 - neg_shift2) - (b1 - neg_shift1)) % m_nw
+                        for lo2 in (d0, d0 - m_nw):
+                            hi2 = lo2 + span2
+                            if max(hi1, hi2) - min(lo1, lo2) >= m_nw:
+                                continue
+                            if hi1 < lo2 or hi2 < lo1:
                                 return True
-                        if depth < 3 and (len(rem1) < len(d1) or len(rem2) < len(d2)):
-                            if _nonwrapping_mod_disjoint(o1, rem1, r1, o2, rem2, r2, depth + 1):
-                                return True
+                            g_nw = 0
+                            for rv, _ in rem1:
+                                g_nw = math.gcd(g_nw, rv)
+                            for rv, _ in rem2:
+                                g_nw = math.gcd(g_nw, rv)
+                            if g_nw > 1 and r1 + r2 <= g_nw:
+                                d_m = (lo2 - lo1) % g_nw
+                                if d_m >= r1 and (g_nw - d_m) >= r2:
+                                    return True
+                            if depth < 3 and (len(rem1) < len(d1) or len(rem2) < len(d2)):
+                                nb1, nd1, nr1 = _collapse_pos_runs(lo1, rem1, r1)
+                                nb2, nd2, nr2 = _collapse_pos_runs(lo2, rem2, r2)
+                                if _nonwrapping_mod_disjoint(nb1, nd1, nr1, nb2, nd2, nr2, depth + 1):
+                                    return True
                 return False
 
             if _nonwrapping_mod_disjoint(tb, td, tr, ob, od, orun):
@@ -2395,21 +2544,27 @@ def _unpack_w13_3d(
     n: int,
     dim: int,
 ) -> Tuple[int, Tensor]:
-    assert n > 0, f"num_experts must be > 0 to unpack weights, got {n}"
+    if n <= 0:
+        raise ValueError(f"num_experts must be > 0 to unpack weights, got {n}")
     if w13 is not None:
-        assert w1 is None and w3 is None, "Pass either w13 or (w1, w3), not both"
-        assert w13.ndim == 2 and int(w13.shape[0]) % (2 * n) == 0 and int(w13.shape[1]) == dim, (
-            f"Expected 2D w13 of shape (2*{n}*E, {dim}), got {tuple(w13.shape)}"
-        )
+        if w1 is not None or w3 is not None:
+            raise ValueError("Pass either w13 or (w1, w3), not both")
+        if w13.ndim != 2 or int(w13.shape[0]) % (2 * n) != 0 or int(w13.shape[1]) != dim:
+            raise ValueError(
+                f"Expected 2D w13 of shape (2*{n}*E, {dim}), got {tuple(w13.shape)}"
+            )
         e = int(w13.shape[0]) // (2 * n)
         return e, _safe_view_weight_3d(w13, (n, 2 * e, dim))
-    assert w1 is not None and w3 is not None
-    assert w1.ndim == 2 and w3.ndim == 2 and w1.shape == w3.shape, (
-        f"Expected matching 2D (w1, w3), got {tuple(w1.shape)} and {tuple(w3.shape)}"
-    )
-    assert int(w1.shape[0]) % n == 0 and int(w1.shape[1]) == dim, (
-        f"Expected 2D w1/w3 of shape ({n}*E, {dim}), got {tuple(w1.shape)}"
-    )
+    if w1 is None or w3 is None:
+        raise ValueError("Must pass either w13 or both (w1, w3)")
+    if w1.ndim != 2 or w3.ndim != 2 or w1.shape != w3.shape:
+        raise ValueError(
+            f"Expected matching 2D (w1, w3), got {tuple(w1.shape)} and {tuple(w3.shape)}"
+        )
+    if int(w1.shape[0]) % n != 0 or int(w1.shape[1]) != dim:
+        raise ValueError(
+            f"Expected 2D w1/w3 of shape ({n}*E, {dim}), got {tuple(w1.shape)}"
+        )
     e = int(w1.shape[0]) // n
     w1_c = _to_contiguous_resolved(w1)
     w3_c = _to_contiguous_resolved(w3)
@@ -2499,7 +2654,8 @@ def pack_sf_128x4(
     if is_2d:
         scale_3d = scale_2d_or_3d.unsqueeze(0)
     else:
-        assert scale_2d_or_3d.ndim == 3, f"Expected 2D or 3D scale tensor, got {tuple(scale_2d_or_3d.shape)}"
+        if scale_2d_or_3d.ndim != 3:
+            raise ValueError(f"Expected 2D or 3D scale tensor, got {tuple(scale_2d_or_3d.shape)}")
         scale_3d = scale_2d_or_3d
 
     orig_dtype = scale_3d.dtype
@@ -2584,10 +2740,16 @@ class MXFP8Weight32x32:
     qdata_t: Optional[Tensor] = None
     packed_sf_pad_byte: int = 0
     _tile_scales_init_ver: int = field(init=False, repr=False, compare=False)
+    _fprop_sf_init_ver: int = field(init=False, repr=False, compare=False)
+    _dgrad_sf_init_ver: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         ts_ver = _safe_tensor_version(self.tile_scales) if isinstance(self.tile_scales, Tensor) else -1
+        fp_ver = _safe_tensor_version(self.fprop_sf_packed) if isinstance(self.fprop_sf_packed, Tensor) else -1
+        dg_ver = _safe_tensor_version(self.dgrad_sf_packed) if isinstance(self.dgrad_sf_packed, Tensor) else -1
         object.__setattr__(self, "_tile_scales_init_ver", ts_ver)
+        object.__setattr__(self, "_fprop_sf_init_ver", fp_ver)
+        object.__setattr__(self, "_dgrad_sf_init_ver", dg_ver)
 
     @property
     def shape(self) -> Tuple[int, ...]:
@@ -2627,27 +2789,37 @@ class MXFP8Weight32x32:
         is_2d = self.qdata.ndim == 2
         e = 1 if is_2d else int(self.qdata.shape[0])
         mn, k = int(self.qdata.shape[-2]), int(self.qdata.shape[-1])
-        exp_sf = (e, _ceil_div(mn, SF_TILE_M), _ceil_div(_ceil_div(k, MXFP8_BLOCK_SIZE), SF_TILE_K), 32, 4, 4)
-        sc_e8 = self._validate_primary_tile_scales(is_2d, e, mn, k) if self.tile_scales is not None else None
+        if self.tile_scales is not None:
+            sc_e8 = self._validate_primary_tile_scales(is_2d, e, mn, k)
+        else:
+            sc_e8 = None
+            if k % MXFP8_BLOCK_SIZE != 0:
+                raise ValueError(f"qdata last dim ({k}) must be divisible by {MXFP8_BLOCK_SIZE}")
+        exp_sf = (e, _ceil_div(mn, SF_TILE_M), _ceil_div(k // MXFP8_BLOCK_SIZE, SF_TILE_K), 32, 4, 4)
         if self.fprop_sf_packed is not None:
             sf_e8 = _as_e8m0(self.fprop_sf_packed)
             _assert_same_device("qdata", self.qdata, "fprop_sf_packed", sf_e8)
             sf_6d = sf_e8.unsqueeze(0) if sf_e8.ndim == 5 else sf_e8
             if sf_e8.ndim not in (5, 6) or tuple(sf_6d.shape) != exp_sf:
                 raise ValueError(f"Expected fprop_sf_packed shape {exp_sf}, got {tuple(sf_e8.shape)}")
-            ts_fresh = (
-                self.tile_scales is None
-                or (
-                    self._tile_scales_init_ver >= 0
+            if self.tile_scales is None:
+                can_reuse = (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte
+            else:
+                capturing_ts = self.tile_scales.is_cuda and _is_cuda_stream_capturing(self.tile_scales.device)
+                can_reuse = (
+                    not capturing_ts
+                    and self._tile_scales_init_ver >= 0
                     and _safe_tensor_version(self.tile_scales) == self._tile_scales_init_ver
+                    and self._fprop_sf_init_ver >= 0
+                    and _safe_tensor_version(self.fprop_sf_packed) == self._fprop_sf_init_ver
+                    and (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte
                 )
-            )
-            if ts_fresh and (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte:
+            if can_reuse:
                 return self.fprop_sf_packed
         if sc_e8 is None:
             if self.fprop_sf_packed is None:
                 raise ValueError("MXFP8Weight32x32 has tile_scales=None and missing fprop_sf_packed")
-            sc_2d = unpack_sf_128x4(self.fprop_sf_packed, mn, _ceil_div(k, MXFP8_BLOCK_SIZE))
+            sc_2d = unpack_sf_128x4(self.fprop_sf_packed, mn, k // MXFP8_BLOCK_SIZE)
             return pack_sf_128x4(sc_2d, pad_byte=sf_pad_byte)
         sc_2d = (
             sc_e8.contiguous()
@@ -2669,27 +2841,37 @@ class MXFP8Weight32x32:
         is_2d = self.qdata.ndim == 2
         e = 1 if is_2d else int(self.qdata.shape[0])
         m, k = int(self.qdata.shape[-2]), int(self.qdata.shape[-1])
-        exp_sf = (e, _ceil_div(k, SF_TILE_M), _ceil_div(_ceil_div(m, MXFP8_BLOCK_SIZE), SF_TILE_K), 32, 4, 4)
-        sc_e8 = self._validate_primary_tile_scales(is_2d, e, m, k) if self.tile_scales is not None else None
+        if self.tile_scales is not None:
+            sc_e8 = self._validate_primary_tile_scales(is_2d, e, m, k)
+        else:
+            sc_e8 = None
+            if m % MXFP8_BLOCK_SIZE != 0:
+                raise ValueError(f"qdata dim -2 ({m}) must be divisible by {MXFP8_BLOCK_SIZE}")
+        exp_sf = (e, _ceil_div(k, SF_TILE_M), _ceil_div(m // MXFP8_BLOCK_SIZE, SF_TILE_K), 32, 4, 4)
         if self.dgrad_sf_packed is not None:
             sf_e8 = _as_e8m0(self.dgrad_sf_packed)
             _assert_same_device("qdata", self.qdata, "dgrad_sf_packed", sf_e8)
             sf_6d = sf_e8.unsqueeze(0) if sf_e8.ndim == 5 else sf_e8
             if sf_e8.ndim not in (5, 6) or tuple(sf_6d.shape) != exp_sf:
                 raise ValueError(f"Expected dgrad_sf_packed shape {exp_sf}, got {tuple(sf_e8.shape)}")
-            ts_fresh = (
-                self.tile_scales is None
-                or (
-                    self._tile_scales_init_ver >= 0
+            if self.tile_scales is None:
+                can_reuse = (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte
+            else:
+                capturing_ts = self.tile_scales.is_cuda and _is_cuda_stream_capturing(self.tile_scales.device)
+                can_reuse = (
+                    not capturing_ts
+                    and self._tile_scales_init_ver >= 0
                     and _safe_tensor_version(self.tile_scales) == self._tile_scales_init_ver
+                    and self._dgrad_sf_init_ver >= 0
+                    and _safe_tensor_version(self.dgrad_sf_packed) == self._dgrad_sf_init_ver
+                    and (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte
                 )
-            )
-            if ts_fresh and (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte:
+            if can_reuse:
                 return self.dgrad_sf_packed
         if sc_e8 is None:
             if self.dgrad_sf_packed is None:
                 raise ValueError("MXFP8Weight32x32 has tile_scales=None and missing dgrad_sf_packed")
-            sc_2d = unpack_sf_128x4(self.dgrad_sf_packed, k, _ceil_div(m, MXFP8_BLOCK_SIZE))
+            sc_2d = unpack_sf_128x4(self.dgrad_sf_packed, k, m // MXFP8_BLOCK_SIZE)
             return pack_sf_128x4(sc_2d, pad_byte=sf_pad_byte)
         sc_2d = (
             sc_e8.contiguous()
@@ -8004,11 +8186,13 @@ class _ActQdDedupScope:
 class _Sm90ActQdDedupScopeCtx:
     """Lightweight re-entrant context manager for ``sm90_act_qd_dedup_scope`` (zero generator overhead)."""
 
-    __slots__ = ("_tensors", "_entries")
+    __slots__ = ("_tensors", "_scope", "_stack", "_extra")
 
     def __init__(self, tensors: Tuple[Tensor, ...]) -> None:
         self._tensors = tensors
-        self._entries: List[Tuple[_ActQdDedupScope, List[_ActQdDedupScope]]] = []
+        self._scope: Optional[_ActQdDedupScope] = None
+        self._stack: Optional[List[_ActQdDedupScope]] = None
+        self._extra: Optional[List[Tuple[_ActQdDedupScope, List[_ActQdDedupScope]]]] = None
 
     def __enter__(self) -> None:
         tensors = self._tensors
@@ -8044,7 +8228,15 @@ class _Sm90ActQdDedupScopeCtx:
         if stack is None:
             stack = []
             _SM90_ACT_QD_TLS.scopes = stack
-        self._entries.append((scope, stack))
+        if self._scope is None:
+            self._scope = scope
+            self._stack = stack
+        else:
+            extra = self._extra
+            if extra is None:
+                extra = []
+                self._extra = extra
+            extra.append((scope, stack))
         try:
             with _SM90_ACT_QD_LOCK:
                 _SM90_ACT_QD_ACTIVE_SCOPES.add(scope)
@@ -8054,20 +8246,23 @@ class _Sm90ActQdDedupScopeCtx:
             raise
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        entries = self._entries
-        if not entries:
-            return
-        if len(entries) == 1:
-            scope, stack = entries.pop()
-        else:
+        extra = self._extra
+        if extra:
             cur_stack = getattr(_SM90_ACT_QD_TLS, "scopes", None)
-            pick = len(entries) - 1
+            pick = len(extra) - 1
             if cur_stack is not None:
-                for i in range(len(entries) - 1, -1, -1):
-                    if entries[i][1] is cur_stack:
+                for i in range(len(extra) - 1, -1, -1):
+                    if extra[i][1] is cur_stack:
                         pick = i
                         break
-            scope, stack = entries.pop(pick)
+            scope, stack = extra.pop(pick)
+        else:
+            scope = self._scope
+            stack = self._stack
+            self._scope = None
+            self._stack = None
+            if scope is None or stack is None:
+                return
         if stack and stack[-1] is scope:
             stack.pop()
         else:
@@ -8129,6 +8324,7 @@ def _cleanup_sm90_act_qd_cache_at_exit() -> None:
             state["active_by_dev"].clear()
             state["active_tokens"].clear()
             state["graph_token"].clear()
+            state["graph_stream"].clear()
             state["zero_storages"].clear()
     _TRITON_FAST_CACHE.clear()
     if had_entries and torch.cuda.is_available() and torch.cuda.is_initialized():
@@ -8140,7 +8336,7 @@ def _cleanup_sm90_act_qd_cache_at_exit() -> None:
 
 def _install_cuda_graph_replay_hooks() -> None:
     """Install process-wide ``torch.cuda.CUDAGraph`` replay hooks and subscribe this module's dedup cache."""
-    global _CG_REPLAY_STATE
+    global _CG_REPLAY_STATE, _CG_ACTIVE_BY_DEV
     cg_cls = getattr(torch.cuda, "CUDAGraph", None)
     if cg_cls is None:
         return
@@ -8161,6 +8357,7 @@ def _install_cuda_graph_replay_hooks() -> None:
                 "active_by_dev": {},
                 "active_tokens": set(),
                 "graph_token": {},
+                "graph_stream": {},
                 "next_token": 0,
                 "zero_storages": {},
                 "graph_records": {},
@@ -8173,6 +8370,7 @@ def _install_cuda_graph_replay_hooks() -> None:
                     if entry is not None and entry[0] is ref:
                         state["graph_records"].pop(gid, None)
                         tok = state["graph_token"].pop(gid, None)
+                        state["graph_stream"].pop(gid, None)
                         if tok is not None:
                             state["active_tokens"].discard(tok)
 
@@ -8191,7 +8389,7 @@ def _install_cuda_graph_replay_hooks() -> None:
                     entry = state["graph_records"].get(gid)
                     if entry is None:
                         return
-                    g_ref, bump_views, _, replay_cnt = entry
+                    g_ref, bump_views, _, replay_cnt, _ = entry
                     if g_ref() is not graph_obj:
                         state["graph_records"].pop(gid, None)
                         return
@@ -8229,18 +8427,22 @@ def _install_cuda_graph_replay_hooks() -> None:
                 except TypeError:
                     g_ref = None
                 if g_ref is not None:
-                    with state["lock"]:
-                        state["next_token"] += 1
-                        cap_token = state["next_token"]
-                        state["active_tokens"].add(cap_token)
-                        state["graph_token"][gid] = cap_token
-                        dev_list = state["active_by_dev"].setdefault(cur_dev, [])
-                        dev_list.append((g_ref, cur_stream, cap_token))
-                        state["graph_records"][gid] = (g_ref, [], {}, [0])
                     stack = getattr(state["tls"], "stack", None)
                     if stack is None:
                         stack = []
                         state["tls"].stack = stack
+                    with state["lock"]:
+                        active_tokens = state["active_tokens"]
+                        if stack:
+                            stack[:] = [it for it in stack if it[3] in active_tokens and it[0]() is not None]
+                        state["next_token"] += 1
+                        cap_token = state["next_token"]
+                        active_tokens.add(cap_token)
+                        state["graph_token"][gid] = cap_token
+                        state["graph_stream"][gid] = (cur_dev, cur_stream)
+                        dev_list = state["active_by_dev"].setdefault(cur_dev, [])
+                        dev_list.append((g_ref, cur_stream, cap_token))
+                        state["graph_records"][gid] = (g_ref, [], {}, [0], set())
                     stack.append((g_ref, cur_dev, cur_stream, cap_token))
                 return ret
 
@@ -8257,6 +8459,7 @@ def _install_cuda_graph_replay_hooks() -> None:
                             break
                 with state["lock"]:
                     tok = state["graph_token"].pop(gid, None)
+                    state["graph_stream"].pop(gid, None)
                     if tok is not None:
                         state["active_tokens"].discard(tok)
                     if removed_dev is not None:
@@ -8295,11 +8498,16 @@ def _install_cuda_graph_replay_hooks() -> None:
                 except BaseException as exc:
                     if isinstance(exc, TypeError) and (args or kwargs):
                         raise
+                    with state["lock"]:
+                        cap_loc = state["graph_stream"].get(id(self))
                     still_capturing = False
-                    try:
-                        still_capturing = bool(torch.cuda.is_current_stream_capturing())
-                    except Exception:
-                        pass
+                    if cap_loc is not None:
+                        still_capturing = _is_raw_stream_capturing(cap_loc[0], cap_loc[1])
+                    else:
+                        try:
+                            still_capturing = bool(torch.cuda.is_current_stream_capturing())
+                        except Exception:
+                            pass
                     if still_capturing:
                         raise
                     _retire_capture(self, finalize_versions=False)
@@ -8334,6 +8542,7 @@ def _install_cuda_graph_replay_hooks() -> None:
         with state["lock"]:
             state["clear_callbacks"].add(clear_sm90_act_qd_cache)
         _CG_REPLAY_STATE = state
+        _CG_ACTIVE_BY_DEV = state["active_by_dev"]
 
 
 _install_cuda_graph_replay_hooks()
@@ -8683,9 +8892,13 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
             del y_2d
             if bias is not None:
                 out = out + bias
-        _record_graph_mutated_tensor(out, fresh=True)
-        if not _shares_version_counter(x_2d, x_in):
-            _record_graph_mutated_tensor(x_2d, fresh=True)
+        if _CG_ACTIVE_BY_DEV:
+            _record_graph_mutated_tensor(out, fresh=True)
+            if not _shares_version_counter(x_2d, x_in):
+                _record_graph_mutated_tensor(x_2d, fresh=True)
+            ctx._cg_replay_cnts = _get_active_capture_replay_cnts(dev)
+        else:
+            ctx._cg_replay_cnts = ()
 
         ctx.save_for_backward(x_2d, weight)
         ctx.orig_shape = orig_shape
@@ -8702,6 +8915,8 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: Tensor):
+        if ctx._cg_replay_cnts:
+            _check_cg_replay_cnts(ctx._cg_replay_cnts)
         x_2d, weight = ctx.saved_tensors
         dev = x_2d.device
         x_dtype = ctx.x_dtype
@@ -8814,10 +9029,11 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
                         _dev_ready=True,
                     )
                     del dy_col, x_col
-        _record_graph_mutated_tensor(dx, fresh=True)
-        _record_graph_mutated_tensor(dw, fresh=True)
-        if dbias is not None and not _shares_version_counter(dbias, dy):
-            _record_graph_mutated_tensor(dbias, fresh=True)
+        if _CG_ACTIVE_BY_DEV:
+            _record_graph_mutated_tensor(dx, fresh=True)
+            _record_graph_mutated_tensor(dw, fresh=True)
+            if dbias is not None and not _shares_version_counter(dbias, dy):
+                _record_graph_mutated_tensor(dbias, fresh=True)
 
         if n_inputs == 5:
             return dx, dw, None, None, None
@@ -8838,18 +9054,34 @@ def _linear_fallback(x: Tensor, weight: Tensor, bias: Optional[Tensor] = None) -
         with _ieee_fp32_matmul_context(x.device):
             xf = x if x.dtype == torch.float32 else x.float()
             wf = weight if weight.dtype == torch.float32 else weight.float()
+            if xf is not x:
+                _record_graph_mutated_tensor(xf, fresh=True)
+            if wf is not weight:
+                _record_graph_mutated_tensor(wf, fresh=True)
             y = F.linear(xf, wf, None)
         out = y if y.dtype == x.dtype else y.to(dtype=x.dtype)
         res = out + bias if bias is not None else out
         _record_graph_mutated_tensor(res, fresh=True)
+        _register_autograd_cg_replay_guard(res)
         return res
-    if bias is not None and bias.dtype != x.dtype:
-        out = F.linear(x, weight, None)
-        res = out + bias
+    if x.dtype == torch.float32:
+        with _ieee_fp32_matmul_context(x.device):
+            if bias is not None and bias.dtype != x.dtype:
+                out = F.linear(x, weight, None)
+                res = out + bias
+            else:
+                res = F.linear(x, weight, bias)
         _record_graph_mutated_tensor(res, fresh=True)
+        _register_autograd_cg_replay_guard(res)
         return res
-    res = F.linear(x, weight, bias)
+    with torch.amp.autocast(device_type=x.device.type, enabled=False):
+        if bias is not None and bias.dtype != x.dtype:
+            out = F.linear(x, weight, None)
+            res = out + bias
+        else:
+            res = F.linear(x, weight, bias)
     _record_graph_mutated_tensor(res, fresh=True)
+    _register_autograd_cg_replay_guard(res)
     return res
 
 
@@ -8982,9 +9214,13 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
                 _inputs_ready=True,
                 _dev_ready=True,
             )
-        _record_graph_mutated_tensor(y, fresh=True)
-        if not _shares_version_counter(x_c, x):
-            _record_graph_mutated_tensor(x_c, fresh=True)
+        if _CG_ACTIVE_BY_DEV:
+            _record_graph_mutated_tensor(y, fresh=True)
+            if not _shares_version_counter(x_c, x):
+                _record_graph_mutated_tensor(x_c, fresh=True)
+            ctx._cg_replay_cnts = _get_active_capture_replay_cnts(dev)
+        else:
+            ctx._cg_replay_cnts = ()
 
         ctx.save_for_backward(x_c, w, cu_i32)
         ctx.x_dtype = x_dtype
@@ -8998,6 +9234,8 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: Tensor):
+        if ctx._cg_replay_cnts:
+            _check_cg_replay_cnts(ctx._cg_replay_cnts)
         x_c, w, cu_seqlens_m = ctx.saved_tensors
         dev = x_c.device
         _assert_same_device("x_c", x_c, "dy", dy)
@@ -9111,8 +9349,9 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
                 )
                 dw = dw_3d.reshape(w.shape) if ctx.w_was_2d else dw_3d
                 del dy_col, x_col
-        _record_graph_mutated_tensor(dx, fresh=True)
-        _record_graph_mutated_tensor(dw, fresh=True)
+        if _CG_ACTIVE_BY_DEV:
+            _record_graph_mutated_tensor(dx, fresh=True)
+            _record_graph_mutated_tensor(dw, fresh=True)
 
         return dx, dw, None, None, None, None
 
@@ -9131,21 +9370,27 @@ def sm90_mxfp8_grouped_linear_fn(
     _assert_supported_mxfp8_dtype("weight", weight)
     _require_aligned_tensor("x", x)
     _require_aligned_tensor("weight", weight)
-    assert x.ndim == 2, f"Expected 2D x, got {tuple(x.shape)}"
-    n_groups = int(num_groups) if (weight.ndim == 2 and num_groups > 0) else int(weight.shape[0])
-    assert n_groups > 0, f"num_groups must be > 0, got {n_groups}"
+    if x.ndim != 2:
+        raise ValueError(f"Expected 2D x, got {tuple(x.shape)}")
+    n_groups = int(num_groups) if (weight.ndim == 2 and num_groups > 0) else (int(weight.shape[0]) if weight.ndim >= 1 else 0)
+    if n_groups <= 0:
+        raise ValueError(f"num_groups must be > 0, got {n_groups}")
     if weight.ndim == 2:
-        assert int(weight.shape[0]) % n_groups == 0, f"weight.shape[0] ({weight.shape[0]}) not divisible by {n_groups}"
+        if int(weight.shape[0]) % n_groups != 0:
+            raise ValueError(f"weight.shape[0] ({weight.shape[0]}) not divisible by {n_groups}")
         out_dim = int(weight.shape[0]) // n_groups
         in_dim = int(weight.shape[1])
     else:
-        assert weight.ndim == 3 and int(weight.shape[0]) == n_groups
+        if weight.ndim != 3 or int(weight.shape[0]) != n_groups:
+            raise ValueError(f"Expected 3D weight with shape[0]=={n_groups}, got {tuple(weight.shape)}")
         out_dim = int(weight.shape[1])
         in_dim = int(weight.shape[2])
-    assert int(x.shape[1]) == in_dim, f"x.shape[1] ({x.shape[1]}) != weight in_dim ({in_dim})"
-    assert in_dim % MXFP8_BLOCK_SIZE == 0 and out_dim % MXFP8_BLOCK_SIZE == 0, (
-        f"Grouped linear dims ({out_dim}, {in_dim}) must be divisible by {MXFP8_BLOCK_SIZE}"
-    )
+    if int(x.shape[1]) != in_dim:
+        raise ValueError(f"x.shape[1] ({x.shape[1]}) != weight in_dim ({in_dim})")
+    if in_dim % MXFP8_BLOCK_SIZE != 0 or out_dim % MXFP8_BLOCK_SIZE != 0:
+        raise ValueError(
+            f"Grouped linear dims ({out_dim}, {in_dim}) must be divisible by {MXFP8_BLOCK_SIZE}"
+        )
     total_rows = int(x.shape[0])
     cu_seqlens_m = _group_sizes_to_cu_seqlens_i32(
         group_sizes, n_groups, x.device, expected_total_rows=total_rows
@@ -9199,12 +9444,14 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
         if w13 is not None:
             _assert_supported_mxfp8_dtype("w13", w13)
         else:
-            assert w1 is not None and w3 is not None
+            if w1 is None or w3 is None:
+                raise ValueError("Must pass either w13 or both (w1, w3)")
             _assert_supported_mxfp8_dtype("w1", w1)
             _assert_supported_mxfp8_dtype("w3", w3)
-        assert w2.ndim == 2 and tuple(w2.shape) == (n_local * dim, e), (
-            f"Expected 2D w2 of shape ({n_local * dim}, {e}), got {tuple(w2.shape)}"
-        )
+        if w2.ndim != 2 or tuple(w2.shape) != (n_local * dim, e):
+            raise ValueError(
+                f"Expected 2D w2 of shape ({n_local * dim}, {e}), got {tuple(w2.shape)}"
+            )
         w13_in = w13_3d
 
         dev = x_c.device
@@ -9295,10 +9542,14 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                     _inputs_ready=True,
                     _dev_ready=True,
                 )
-        _record_graph_mutated_tensor(y, fresh=True)
-        _record_graph_mutated_tensor(g13, fresh=True)
-        if not _shares_version_counter(x_c, x):
-            _record_graph_mutated_tensor(x_c, fresh=True)
+        if _CG_ACTIVE_BY_DEV:
+            _record_graph_mutated_tensor(y, fresh=True)
+            _record_graph_mutated_tensor(g13, fresh=True)
+            if not _shares_version_counter(x_c, x):
+                _record_graph_mutated_tensor(x_c, fresh=True)
+            ctx._cg_replay_cnts = _get_active_capture_replay_cnts(dev)
+        else:
+            ctx._cg_replay_cnts = ()
         cached_w2 = w2_hat if can_cache_w2 else None
         cached_w2_flag = flag_w2 if can_cache_w2 else None
         del h_hat, w2_hat, w2_3d, w2_in
@@ -9331,6 +9582,8 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: Tensor):
+        if ctx._cg_replay_cnts:
+            _check_cg_replay_cnts(ctx._cg_replay_cnts)
         x_c, g13, cu_seqlens_m, w2, w1_s, w3_s, w13_s = ctx.saved_tensors
         _assert_same_device("x_c", x_c, "dy", dy)
         _assert_supported_mxfp8_dtype("dy", dy)
@@ -9584,11 +9837,12 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                 del w13_dg_hat, w13_3d, w13_in
             del dg13_row_hat, dh
 
-        _record_graph_mutated_tensor(dx, fresh=True)
-        _record_graph_mutated_tensor(dw2, fresh=True)
-        _record_graph_mutated_tensor(dw1, fresh=True)
-        _record_graph_mutated_tensor(dw3, fresh=True)
-        _record_graph_mutated_tensor(dw13, fresh=True)
+        if _CG_ACTIVE_BY_DEV:
+            _record_graph_mutated_tensor(dx, fresh=True)
+            _record_graph_mutated_tensor(dw2, fresh=True)
+            _record_graph_mutated_tensor(dw1, fresh=True)
+            _record_graph_mutated_tensor(dw3, fresh=True)
+            _record_graph_mutated_tensor(dw13, fresh=True)
         return dx, dw2, dw1, dw3, dw13, None, None, None, None
 
 
@@ -9621,7 +9875,8 @@ def sm90_mxfp8_grouped_experts_fn(
         _require_aligned_tensor("w3", w3)
     if w13 is not None:
         _require_aligned_tensor("w13", w13)
-    assert x.ndim == 2, f"Expected 2D x, got {tuple(x.shape)}"
+    if x.ndim != 2:
+        raise ValueError(f"Expected 2D x, got {tuple(x.shape)}")
     total_rows = int(x.shape[0])
     cu_seqlens_m = _group_sizes_to_cu_seqlens_i32(
         group_sizes, n_local_experts, x.device, expected_total_rows=total_rows
@@ -9841,10 +10096,14 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
             ctx.cached_w1 = w1_hat if can_cache_w1 else None
             ctx.cached_w1_flag = f_w1 if can_cache_w1 else None
             del w1_hat
-        _record_graph_mutated_tensor(out, fresh=True)
-        _record_graph_mutated_tensor(preact, fresh=True)
-        if not _shares_version_counter(x_c, x_in):
-            _record_graph_mutated_tensor(x_c, fresh=True)
+        if _CG_ACTIVE_BY_DEV:
+            _record_graph_mutated_tensor(out, fresh=True)
+            _record_graph_mutated_tensor(preact, fresh=True)
+            if not _shares_version_counter(x_c, x_in):
+                _record_graph_mutated_tensor(x_c, fresh=True)
+            ctx._cg_replay_cnts = _get_active_capture_replay_cnts(dev)
+        else:
+            ctx._cg_replay_cnts = ()
 
         ctx.save_for_backward(x_c, preact, w0, w1)
         ctx.orig_shape = orig_shape
@@ -9855,6 +10114,8 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: Tensor):
+        if ctx._cg_replay_cnts:
+            _check_cg_replay_cnts(ctx._cg_replay_cnts)
         x_c, preact, w0, w1 = ctx.saved_tensors
         dev = x_c.device
         _assert_same_device("x_c", x_c, "dy", dy)
@@ -10031,9 +10292,10 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
                 )
                 del x_col
             del dpre_col, dpre_f32
-        _record_graph_mutated_tensor(dx, fresh=True)
-        _record_graph_mutated_tensor(dw0, fresh=True)
-        _record_graph_mutated_tensor(dw1, fresh=True)
+        if _CG_ACTIVE_BY_DEV:
+            _record_graph_mutated_tensor(dx, fresh=True)
+            _record_graph_mutated_tensor(dw0, fresh=True)
+            _record_graph_mutated_tensor(dw1, fresh=True)
 
         return dx, dw0, dw1, None
 
