@@ -253,7 +253,7 @@ class TopKRouter(Router):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         scores, indices, tokens_per_expert, aux_loss = topk_routing(
             x, self.weight, self.num_experts, self.topk, self.score_func, self.scaling_factor,
-            self.bias, self.bias_update_rate, self.bias_momentum, self.smebu_scaling_factor,
+            self.bias, self.bias_update, self.bias_update_rate, self.bias_momentum, self.smebu_scaling_factor,
             self.smebu_momentum, load_balancing_type
         )
         return scores, indices, tokens_per_expert, aux_loss
