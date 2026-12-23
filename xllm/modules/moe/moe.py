@@ -47,6 +47,7 @@ class NormalizedMoE(nn.Module):
         router_scaling_factor: Optional[float] = None,
         smebu_scaling_factor: Optional[float] = None,
         smebu_momentum: Optional[float] = None,
+        router_init_std: Optional[float] = None,
         dropout: float = 0.0,
         hidden_dropout: float = 0.0,
         norm_num_groups: int = 1,
@@ -105,7 +106,7 @@ class NormalizedMoE(nn.Module):
             bias_update_rate=router_bias_update_rate,
             smebu_scaling_factor=smebu_scaling_factor,
             smebu_momentum=smebu_momentum,
-            init_method=init_fn
+            init_std=router_init_std
         )
         # routed experts
         self.experts = Expert(
@@ -164,7 +165,7 @@ class NormalizedMoE(nn.Module):
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
         register_role(self.norm, "weight", "affine_vector")
         register_role(self.norm, "bias", "bias_vector")
-        register_role(self.router, "weight", "affine_vector")
+        register_role(self.router, "weight", "router")
 
     def forward(
         self,

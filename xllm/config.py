@@ -231,6 +231,7 @@ class ModelConf(Config):
     init_std: Optional[float] = None  # Init std for gaussian; If None, deriving from input dimensions. he/xavier requires None
     init_embed_std: Optional[float] = None  # Std used to truncate normal init of embedding weights. If None, = 1 / sqrt(model_dim)
     init_logits_std: Optional[float] = None  # Std used to truncate normal init of output projection weights. If None, = 1 / sqrt(model_dim)
+    init_router_std: Optional[float] = None  # Std used to truncate normal init of router projection weights. If None, = 1 / sqrt(model_dim)
     # Input & output
     vocab_size: int = -1  # Defined later by tokenizer
     # Normalization

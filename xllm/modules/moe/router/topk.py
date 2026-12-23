@@ -1,8 +1,7 @@
-from typing import Callable, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-import torch.nn.init as init
 from torch.nn.parameter import Parameter
 
 from xllm.distributed import (
@@ -23,6 +22,7 @@ from .utils import (
     update_router_bias,
     defer_update_router_bias
 )
+from xllm.utils import get_init_fn
 
 
 class TopKRouting(torch.autograd.Function):
@@ -191,8 +191,7 @@ class TopKRouter(Router):
         in_features: first dimension of matrix A.
         topk: second dimension of matrix A.
         bias: If true, add bias
-        init_method: method to initialize weights. Note that bias is always set
-                     to zero.
+        init_std: Gaussian std for initialization of weight
     """
 
     def __init__(
@@ -206,7 +205,7 @@ class TopKRouter(Router):
         bias_update_rate: Optional[float] = None,
         smebu_scaling_factor: Optional[float] = None,
         smebu_momentum: Optional[float] = None,
-        init_method: Callable[[torch.Tensor], torch.Tensor] = init.xavier_normal_,
+        init_std: Optional[float] = None,
     ) -> None:
         super(TopKRouter, self).__init__()
 
@@ -237,9 +236,11 @@ class TopKRouter(Router):
         self.smebu_scaling_factor = smebu_scaling_factor
         self.smebu_momentum = smebu_momentum
 
+        self.init_std = init_std
+        init_fn = get_init_fn('gaussian', dim=self.model_dim, std=init_std)
         # Initialize weight.
         master_weight = torch.empty(num_experts, in_features, dtype=self.weight.dtype, requires_grad=False)
-        init_method(master_weight)
+        init_fn(master_weight)
         weight_list = torch.split(master_weight, self.input_size_per_partition, dim=1)
         my_weight = weight_list[rank]
         with torch.no_grad():
@@ -261,9 +262,11 @@ class TopKRouter(Router):
     def extra_repr(self) -> str:
         extra_str = 'in_features={} ({}), n_experts={}, topk={}, score_func={} ({}), bias={}'.format(
             self.in_features, self.input_size_per_partition, self.num_experts, self.topk,
-            self.score_func, self.scaling_factor, self.bias_update,
+            self.score_func, self.scaling_factor, self.bias_update
         )
         if self.bias_update == "smebu":
             extra_str = extra_str + f", smebu=({self.smebu_scaling_factor}, {self.smebu_momentum})"
+
+        extra_str = extra_str + f", init={self.init_std}"
 
         return extra_str

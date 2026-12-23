@@ -89,6 +89,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         router_scaling_factor: Optional[float] = None,
         smebu_scaling_factor: Optional[float] = None,
         smebu_momentum: Optional[float] = None,
+        router_init_std: Optional[float] = None,
         residual_func: str = 'base',
         residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
@@ -170,7 +171,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             bias_update_rate=router_bias_update_rate,
             smebu_scaling_factor=smebu_scaling_factor,
             smebu_momentum=smebu_momentum,
-            init_method=init_fn
+            init_std=router_init_std
         )
 
         # query project
@@ -322,6 +323,8 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         register_role(self.kv_cema, 'delta', "hidden_vector")
         register_role(self.kv_cema, 'theta', "hidden_vector")
         register_role(self.kv_cema, 'gamma', "affine_vector")
+
+        register_role(self.router, "weight", "router")
 
     def forward(
         self,
