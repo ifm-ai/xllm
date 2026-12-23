@@ -308,7 +308,7 @@ ConfStore["hybrid-gekko-mova-28B-a3B"] = ModelConf(
     timenorm_eps=1e-5, layernorm_eps=1e-5, rmsnorm_eps=1e-6
 )
 
-ConfStore["hybrid-gekko-mova-560B-a21B"] = ModelConf(
+ConfStore["hybrid-gekko-mova-650B-a23B"] = ModelConf(
     arch='hybrid', efficient_attention_layer='gekko', num_layers=75, num_dense_layers=4,
     full_attn_layer_list='3,11,20,29,38,47,56,65,74',
     chunk_size=4096, model_dim=4096, num_heads=48, num_kv_heads=8, head_dim=128, v_head_dim=128,
@@ -317,7 +317,7 @@ ConfStore["hybrid-gekko-mova-560B-a21B"] = ModelConf(
     causal_conv_width=4, causal_conv_weight_normalization=True,
     apply_conv_in_causal_attn=False, ffn_hidden_dim=12288, swiglu=True,
     num_values=128, num_activated_values=8, num_experts=384, num_activated_experts=8,
-    num_shared_experts=1, expert_inter_dim=1536, mova_router_type="top", moe_router_type="topk",
+    num_shared_experts=1, expert_inter_dim=1792, mova_router_type="top", moe_router_type="topk",
     moe_router_score_func='sigmoid', moe_router_scaling_factor=2.5,
     moe_router_bias_update="sign", moe_router_bias_update_rate=1e-3,
     layernorm_num_groups=8, timenorm_num_groups=64, apply_rmsnorm=True,
