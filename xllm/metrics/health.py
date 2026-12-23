@@ -818,8 +818,11 @@ class HealthMetricCollector:
             # Each rank holds a shard; its sum of squares and count inflate together under
             # replication, so their ratio, and the extrema, survive the packed reductions exactly.
             gains = (weight.to_local() if isinstance(weight, DTensor) else weight).detach().float() + 1.0
-            empty = gains.new_tensor(float("inf"))  # a rank with no elements of this gain
-            minimum, maximum = torch.aminmax(gains) if gains.numel() else (empty, -empty)
+            if gains.numel():
+                minimum, maximum = torch.aminmax(gains)
+            else:  # a rank with no elements of this gain
+                minimum = gains.new_tensor(float("inf"))
+                maximum = -minimum
             self.norm_gain_records[path] = (gains.square().sum(), minimum, maximum, gains.numel())
 
     def _clear_records(self) -> None:
