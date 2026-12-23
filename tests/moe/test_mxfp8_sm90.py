@@ -433,8 +433,14 @@ def test_sm90_wgmma_hook_dispatch(monkeypatch):
 
     monkeypatch.setenv("XLLM_SM90_MXFP8_GEMM_BACKEND", "wgmma")
     old_hooks = dict(sm90._WGMMA_BACKEND_HOOKS)
+    old_caps = dict(sm90._WGMMA_BACKEND_CAPS)
     try:
-        sm90.register_sm90_wgmma_backend(fwd=_fake_fwd, dgrad=_fake_dg, wgrad=_fake_wg)
+        sm90.register_sm90_wgmma_backend(
+            fwd=_fake_fwd,
+            dgrad=_fake_dg,
+            wgrad=_fake_wg,
+            supports_capability=lambda cap: cap >= (9, 0),
+        )
         # CPU operands must NOT dispatch native SM90 wgmma hooks and must fail capability check
         cu_cpu = torch.tensor([0, 32], dtype=torch.int32)
         aq_cpu = torch.zeros((32, 32), dtype=torch.uint8)
@@ -462,6 +468,8 @@ def test_sm90_wgmma_hook_dispatch(monkeypatch):
     finally:
         sm90._WGMMA_BACKEND_HOOKS.clear()
         sm90._WGMMA_BACKEND_HOOKS.update(old_hooks)
+        sm90._WGMMA_BACKEND_CAPS.clear()
+        sm90._WGMMA_BACKEND_CAPS.update(old_caps)
 
 
 # =============================================================================
