@@ -786,8 +786,14 @@ def _make_version_bump_view(t: Tensor, zero_storage: Optional[Any] = None) -> Te
         return base.as_strided((0,), (1,), int(base.storage_offset()))
 
 
-def _record_graph_mutated_tensor(t: Optional[Tensor]) -> None:
-    """Record a 0-byte replay-lifetime version-counter handle for ``t`` on the active CUDAGraph capture."""
+def _record_graph_mutated_tensor(t: Optional[Tensor], *, fresh: bool = False) -> None:
+    """Record a 0-byte replay-lifetime version-counter handle for ``t`` on the active CUDAGraph capture.
+
+    When ``fresh=True`` (a tensor newly allocated during capture), the first ``CUDAGraph.replay()``
+    populates its initial valid contents without invalidating downstream captured autograd nodes that
+    saved ``t`` during the same capture (unless ``t`` was mutated between capture and Replay #1);
+    every subsequent replay (and Replay #1 for caller-owned ``fresh=False`` buffers) bumps ``t._version``.
+    """
     state = _CG_REPLAY_STATE
     if state is None or not state["active_by_dev"] or getattr(_CAPTURE_SUPPRESS_TLS, "depth", 0) > 0:
         return
@@ -829,6 +835,7 @@ def _record_graph_mutated_tensor(t: Optional[Tensor]) -> None:
         return
 
     bv = _make_version_bump_view(t, zero_storage=zero_st)
+    cap_ver = int(bv._version)
     tid = id(t)
     try:
         t_weak = weakref.ref(t)
@@ -840,15 +847,22 @@ def _record_graph_mutated_tensor(t: Optional[Tensor]) -> None:
             entry = graph_records.get(id(g))
             if entry is None:
                 continue
-            g_ref, bump_views, live_seen = entry
+            g_ref, bump_views, live_seen, _replay_cnt = entry
             if g_ref() is not g:
                 continue
-            prev_w = live_seen.get(tid)
-            if prev_w is not None and prev_w() is t:
-                continue
+            prev_rec = live_seen.get(tid)
+            if prev_rec is not None:
+                prev_w, prev_idx = prev_rec
+                if prev_w() is t:
+                    if not fresh:
+                        prev_bv, prev_fresh, prev_ver = bump_views[prev_idx]
+                        if prev_fresh:
+                            bump_views[prev_idx] = (prev_bv, False, prev_ver)
+                    continue
+            idx = len(bump_views)
             if t_weak is not None:
-                live_seen[tid] = t_weak
-            bump_views.append(bv)
+                live_seen[tid] = (t_weak, idx)
+            bump_views.append((bv, bool(fresh), cap_ver))
 
 
 def _mark_tensor_mutated(t: Optional[Tensor], *, _record_capture: bool = True) -> None:
@@ -2354,7 +2368,7 @@ def pack_sf_128x4(
         _record_graph_mutated_tensor(out)
         return out
     res = (swizzled.squeeze(0) if is_2d else swizzled).view(orig_dtype)
-    _record_graph_mutated_tensor(res)
+    _record_graph_mutated_tensor(res, fresh=True)
     return res
 
 
@@ -2381,7 +2395,7 @@ def unpack_sf_128x4(blocked: Tensor, mn: int, sf_k: int) -> Tensor:
     u8 = u8.permute(0, 1, 3, 2, 4).reshape(batch_l, rm * SF_TILE_M, rk * SF_TILE_K)
     out = u8[:, :mn, :sf_k].contiguous().view(orig_dtype)
     res = out.squeeze(0) if is_5d else out
-    _record_graph_mutated_tensor(res)
+    _record_graph_mutated_tensor(res, fresh=True)
     return res
 
 
@@ -2517,7 +2531,7 @@ class MXFP8Weight32x32:
             res_3d = q_3d * sc_val
             res = res_3d.squeeze(0) if is_2d else res_3d
             out_t = res if res.dtype == out_dtype else res.to(out_dtype)
-            _record_graph_mutated_tensor(out_t)
+            _record_graph_mutated_tensor(out_t, fresh=True)
             return out_t
         if mn % MXFP8_BLOCK_SIZE != 0 or k % MXFP8_BLOCK_SIZE != 0:
             raise ValueError(f"qdata matrix dims ({mn}, {k}) must be divisible by {MXFP8_BLOCK_SIZE}")
@@ -2544,7 +2558,7 @@ class MXFP8Weight32x32:
         )
         res = q_val * sc_val
         out_t = res if res.dtype == out_dtype else res.to(out_dtype)
-        _record_graph_mutated_tensor(out_t)
+        _record_graph_mutated_tensor(out_t, fresh=True)
         return out_t
 
 
@@ -5199,7 +5213,7 @@ def dequant_varlen_m_bf16(
         )
     if can_write_flag and not _flag_trusted:
         _mark_tensor_mutated(_boundary_flag)
-    _record_graph_mutated_tensor(out)
+    _record_graph_mutated_tensor(out, fresh=True)
     return out
 
 
@@ -5264,7 +5278,7 @@ def dequant_weight_32x32_bf16(
             )
         if can_write_flag and not _flag_trusted:
             _mark_tensor_mutated(_boundary_flag)
-        _record_graph_mutated_tensor(out3)
+        _record_graph_mutated_tensor(out3, fresh=True)
     return out3.squeeze(0) if is_2d else out3
 
 
@@ -5406,7 +5420,7 @@ def dequant_dense_3d_bf16(
             )
     if can_write_flag and not _flag_trusted:
         _mark_tensor_mutated(_boundary_flag)
-    _record_graph_mutated_tensor(out3)
+    _record_graph_mutated_tensor(out3, fresh=True)
     return out3.squeeze(0) if is_2d else out3
 
 
@@ -5484,7 +5498,7 @@ def dequant_varlen_k_bf16(
         )
     if can_write_flag and not _flag_trusted:
         _mark_tensor_mutated(_boundary_flag)
-    _record_graph_mutated_tensor(out_row)
+    _record_graph_mutated_tensor(out_row, fresh=True)
     return out_row
 
 
@@ -5549,7 +5563,7 @@ def quant_dequant_1x32_row_bf16(
     if not _trusted:
         if has_flag and not _flag_trusted:
             _mark_tensor_mutated(_boundary_flag)
-        _record_graph_mutated_tensor(out_2d)
+        _record_graph_mutated_tensor(out_2d, fresh=True)
     return out_2d if x_c.ndim == 2 else out_2d.view(orig_shape)
 
 
@@ -5630,7 +5644,7 @@ def quant_dequant_1x32_col_bf16(
         if not _trusted:
             if has_flag and not _flag_trusted:
                 _mark_tensor_mutated(_boundary_flag)
-            _record_graph_mutated_tensor(out3)
+            _record_graph_mutated_tensor(out3, fresh=True)
     return out3
 
 
@@ -5723,7 +5737,7 @@ def quant_dequant_32x32_bf16(
         if not _trusted:
             if has_flag and not _flag_trusted:
                 _mark_tensor_mutated(_boundary_flag)
-            _record_graph_mutated_tensor(out3)
+            _record_graph_mutated_tensor(out3, fresh=True)
     return out3
 
 
@@ -5800,7 +5814,7 @@ def quant_dequant_varlen_k_bf16(
     if not _trusted:
         if has_flag and not _flag_trusted:
             _mark_tensor_mutated(_boundary_flag)
-        _record_graph_mutated_tensor(out)
+        _record_graph_mutated_tensor(out, fresh=True)
     return out
 
 
@@ -5864,7 +5878,7 @@ def fused_swiglu_quant_dequant_1x32_bf16(
     if not _trusted:
         if has_flag and not _flag_trusted:
             _mark_tensor_mutated(_boundary_flag)
-        _record_graph_mutated_tensor(out)
+        _record_graph_mutated_tensor(out, fresh=True)
     return out
 
 
@@ -5985,9 +5999,9 @@ def fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(
     if not _trusted:
         if has_flag and not _flag_trusted:
             _mark_tensor_mutated(_boundary_flags)
-        _record_graph_mutated_tensor(h_col)
-        _record_graph_mutated_tensor(dg13_col)
-        _record_graph_mutated_tensor(dg13_row)
+        _record_graph_mutated_tensor(h_col, fresh=True)
+        _record_graph_mutated_tensor(dg13_col, fresh=True)
+        _record_graph_mutated_tensor(dg13_row, fresh=True)
     return h_col, dg13_col, dg13_row
 
 
@@ -6049,7 +6063,7 @@ def fused_tanh_gelu_quant_dequant_1x32_bf16(
     if not _trusted:
         if has_flag and not _flag_trusted:
             _mark_tensor_mutated(_boundary_flag)
-        _record_graph_mutated_tensor(out)
+        _record_graph_mutated_tensor(out, fresh=True)
     return out
 
 
@@ -6157,8 +6171,8 @@ def quantize_varlen_m_packed_sm90(
         return q_out, sf_out
     q_res = q_u8.view(torch.float8_e4m3fn)
     sf_res = sf_u8.view(torch.float8_e8m0fnu)
-    _record_graph_mutated_tensor(q_res)
-    _record_graph_mutated_tensor(sf_res)
+    _record_graph_mutated_tensor(q_res, fresh=True)
+    _record_graph_mutated_tensor(sf_res, fresh=True)
     return q_res, sf_res
 
 
@@ -6212,8 +6226,8 @@ def quantize_varlen_k_packed_sm90(
 
     q_mn_k = q_row_u8.view(torch.float8_e4m3fn).t()  # (MN, total_K) with exact MN-major stride (1, MN)
     sf_res = sf_u8.view(torch.float8_e8m0fnu)
-    _record_graph_mutated_tensor(q_mn_k)
-    _record_graph_mutated_tensor(sf_res)
+    _record_graph_mutated_tensor(q_mn_k, fresh=True)
+    _record_graph_mutated_tensor(sf_res, fresh=True)
     return q_mn_k, sf_res
 
 
@@ -6260,8 +6274,8 @@ def quantize_mxfp8_weight_32x32(w: Tensor, *, sf_pad_byte: int = 0) -> MXFP8Weig
                 )
         qdata = (q_u8.squeeze(0) if is_2d else q_u8).view(torch.float8_e4m3fn)
         tile_scales = (sc_u8.squeeze(0) if is_2d else sc_u8).view(torch.float8_e8m0fnu)
-        _record_graph_mutated_tensor(qdata)
-        _record_graph_mutated_tensor(tile_scales)
+        _record_graph_mutated_tensor(qdata, fresh=True)
+        _record_graph_mutated_tensor(tile_scales, fresh=True)
         return MXFP8Weight32x32(
             qdata=qdata,
             tile_scales=tile_scales,
@@ -6354,8 +6368,8 @@ def fused_tanh_gelu_fwd_bwd_bf16(
             dev_ready=_dev_ready,
         )
         if not _trusted:
-            _record_graph_mutated_tensor(post)
-            _record_graph_mutated_tensor(dpre)
+            _record_graph_mutated_tensor(post, fresh=True)
+            _record_graph_mutated_tensor(dpre, fresh=True)
     return post, dpre
 
 
@@ -6410,7 +6424,7 @@ def _sm90_bf16_grouped_varlen_m(
             _zero_tensor_logical(res_z)
             _record_graph_mutated_tensor(out)
         elif out is None and res_z.numel() > 0:
-            _record_graph_mutated_tensor(res_z)
+            _record_graph_mutated_tensor(res_z, fresh=True)
         return res_z
 
     out_direct = (
@@ -6434,7 +6448,7 @@ def _sm90_bf16_grouped_varlen_m(
                 out.copy_(y)
                 _record_graph_mutated_tensor(out)
                 return out
-            _record_graph_mutated_tensor(y)
+            _record_graph_mutated_tensor(y, fresh=True)
             return y
         y_f32 = _mm_f32_exact(a_bf16, rhs)
         if out is not None:
@@ -6442,7 +6456,7 @@ def _sm90_bf16_grouped_varlen_m(
             _record_graph_mutated_tensor(out)
             return out
         res_e1 = y_f32 if out_dtype == torch.float32 else y_f32.to(out_dtype)
-        _record_graph_mutated_tensor(res_e1)
+        _record_graph_mutated_tensor(res_e1, fresh=True)
         return res_e1
 
     # E > 1 grouped GEMM: ensure contiguous non-negative operands before quack/grouped_mm/Triton dispatch.
@@ -6478,7 +6492,7 @@ def _sm90_bf16_grouped_varlen_m(
                 out.copy_(y_bf16)
                 _record_graph_mutated_tensor(out)
                 return out
-            _record_graph_mutated_tensor(y_bf16)
+            _record_graph_mutated_tensor(y_bf16, fresh=True)
             return y_bf16
 
         grouped_mm_fn = (
@@ -6510,11 +6524,14 @@ def _sm90_bf16_grouped_varlen_m(
                 b_kind=4,
                 b_is_nk=b_is_nk,
                 force_run=True,
+                _mark_out=out_direct,
             )
             if out is not None and not out_direct:
                 out.copy_(y_bf16)
                 _record_graph_mutated_tensor(out)
                 return out
+            if out is None:
+                _record_graph_mutated_tensor(y_bf16, fresh=True)
             return y_bf16
         else:
             cu_list = cu_i32.cpu().tolist()
@@ -6532,7 +6549,7 @@ def _sm90_bf16_grouped_varlen_m(
             out.copy_(y_bf16)
             _record_graph_mutated_tensor(out)
             return out
-        _record_graph_mutated_tensor(y_bf16)
+        _record_graph_mutated_tensor(y_bf16, fresh=True)
         return y_bf16
 
     # Non-BF16 output (FP32 / FP16): emit directly from FP32 accumulator (single round to eff_dtype).
@@ -6553,7 +6570,7 @@ def _sm90_bf16_grouped_varlen_m(
             _record_graph_mutated_tensor(out)
             return out
         res_hp_q = y_hp if out_dtype == y_hp.dtype else y_hp.to(out_dtype)
-        _record_graph_mutated_tensor(res_hp_q)
+        _record_graph_mutated_tensor(res_hp_q, fresh=True)
         return res_hp_q
 
     if _is_cuda_stream_capturing(dev):
@@ -6576,11 +6593,14 @@ def _sm90_bf16_grouped_varlen_m(
             b_kind=4,
             b_is_nk=b_is_nk,
             force_run=True,
+            _mark_out=out_direct,
         )
         if out is not None and not out_direct:
             out.copy_(res_hp)
             _record_graph_mutated_tensor(out)
             return out
+        if out is None:
+            _record_graph_mutated_tensor(res_hp, fresh=True)
         return res_hp
 
     cu_list = cu_i32.cpu().tolist()
@@ -6674,7 +6694,7 @@ def _sm90_bf16_grouped_varlen_k(
             _zero_tensor_logical(res)
             _record_graph_mutated_tensor(out)
         elif out is None and res.numel() > 0:
-            _record_graph_mutated_tensor(res)
+            _record_graph_mutated_tensor(res, fresh=True)
         return res
 
     out_direct = (
@@ -6708,7 +6728,7 @@ def _sm90_bf16_grouped_varlen_k(
                 out.copy_(res)
                 _record_graph_mutated_tensor(out)
                 return out
-            _record_graph_mutated_tensor(res)
+            _record_graph_mutated_tensor(res, fresh=True)
             return res
         y_f32 = _mm_f32_exact(a_t, b_row_bf16).unsqueeze(0)
         if out is not None:
@@ -6716,7 +6736,7 @@ def _sm90_bf16_grouped_varlen_k(
             _record_graph_mutated_tensor(out)
             return out
         res_e1 = y_f32 if out_dtype == torch.float32 else y_f32.to(out_dtype)
-        _record_graph_mutated_tensor(res_e1)
+        _record_graph_mutated_tensor(res_e1, fresh=True)
         return res_e1
 
     # E > 1 varlen_k: resolve contiguous non-negative operands before quack/grouped_mm/Triton dispatch.
@@ -6775,7 +6795,7 @@ def _sm90_bf16_grouped_varlen_k(
             out.copy_(res_q)
             _record_graph_mutated_tensor(out)
             return out
-        _record_graph_mutated_tensor(res_q)
+        _record_graph_mutated_tensor(res_q, fresh=True)
         return res_q
 
     # Non-quack paths:
@@ -6794,7 +6814,7 @@ def _sm90_bf16_grouped_varlen_k(
                 out.copy_(res_bf16)
                 _record_graph_mutated_tensor(out)
                 return out
-            _record_graph_mutated_tensor(res_bf16)
+            _record_graph_mutated_tensor(res_bf16, fresh=True)
             return res_bf16
 
     # 2. Capture fallback (for BF16 add_to_output, non-BF16, or SM < 9.0): exact Kulisch single-round!
@@ -6843,11 +6863,14 @@ def _sm90_bf16_grouped_varlen_k(
             b_kind=3,
             add_to_output=False,
             force_run=True,
+            _mark_out=out_direct,
         )
         if out is not None and not out_direct:
             out.copy_(res_cap)
             _record_graph_mutated_tensor(out)
             return out
+        if out is None:
+            _record_graph_mutated_tensor(res_cap, fresh=True)
         return res_cap
 
     # 3. Eager per-expert fallback (single-round FP64 TwoSum+RTO seed addition; empty experts untouched on add_to_output).
@@ -7076,7 +7099,7 @@ def sm90_mxfp8_grouped_gemm_fwd(
     if k == 0 or n == 0 or num_experts == 0:
         _zero_tensor_logical(res)
         if res.numel() > 0:
-            _record_graph_mutated_tensor(res)
+            _record_graph_mutated_tensor(res, fresh=(out is None))
         return res
 
     need_work = (
@@ -7196,7 +7219,7 @@ def sm90_mxfp8_grouped_gemm_fwd(
         )
     if need_work:
         res.copy_(res_c)
-    _record_graph_mutated_tensor(res)
+    _record_graph_mutated_tensor(res, fresh=(out is None))
     return res
 
 
@@ -7279,7 +7302,7 @@ def sm90_mxfp8_grouped_gemm_dgrad(
     if n_fwd == 0 or k_fwd == 0 or num_experts == 0:
         _zero_tensor_logical(res)
         if res.numel() > 0:
-            _record_graph_mutated_tensor(res)
+            _record_graph_mutated_tensor(res, fresh=(out is None))
         return res
 
     need_work = (
@@ -7384,7 +7407,7 @@ def sm90_mxfp8_grouped_gemm_dgrad(
         )
     if need_work:
         res.copy_(res_c)
-    _record_graph_mutated_tensor(res)
+    _record_graph_mutated_tensor(res, fresh=(out is None))
     return res
 
 
@@ -7438,7 +7461,7 @@ def sm90_mxfp8_grouped_gemm_wgrad(
             _zero_tensor_logical(res)
             _record_graph_mutated_tensor(out)
         elif out is None and res.numel() > 0:
-            _record_graph_mutated_tensor(res)
+            _record_graph_mutated_tensor(res, fresh=True)
         return res
 
     need_work = (
@@ -7515,12 +7538,15 @@ def sm90_mxfp8_grouped_gemm_wgrad(
             negate_b_q=neg_b,
             add_to_output=add_to_output,
             force_run=True,
+            _mark_out=(out is not None and not need_work),
         )
         if need_work:
             assert out is not None
             out.copy_(res_target)
             _record_graph_mutated_tensor(out)
             return out
+        if out is None:
+            _record_graph_mutated_tensor(res_target, fresh=True)
         return res_target
 
     flags = _alloc_boundary_flag(dev, 2)
@@ -7576,7 +7602,7 @@ def sm90_mxfp8_grouped_gemm_wgrad(
         out.copy_(res_target)
         _record_graph_mutated_tensor(out)
         return out
-    _record_graph_mutated_tensor(res_target)
+    _record_graph_mutated_tensor(res_target, fresh=True)
     return res_target
 
 
@@ -7621,7 +7647,7 @@ def sm90_mxfp8_grouped_gemm_wgrad_hp(
             _zero_tensor_logical(res)
             _record_graph_mutated_tensor(out)
         elif out is None and res.numel() > 0:
-            _record_graph_mutated_tensor(res)
+            _record_graph_mutated_tensor(res, fresh=True)
         return res
 
     need_work = (
@@ -7662,12 +7688,15 @@ def sm90_mxfp8_grouped_gemm_wgrad_hp(
             b_kind=1,
             add_to_output=add_to_output,
             force_run=True,
+            _mark_out=(out is not None and not need_work),
         )
         if need_work:
             assert out is not None
             out.copy_(res_target)
             _record_graph_mutated_tensor(out)
             return out
+        if out is None:
+            _record_graph_mutated_tensor(res_target, fresh=True)
         return res_target
 
     flags = _alloc_boundary_flag(dev, 2)
@@ -7718,7 +7747,7 @@ def sm90_mxfp8_grouped_gemm_wgrad_hp(
         out.copy_(res_target)
         _record_graph_mutated_tensor(out)
         return out
-    _record_graph_mutated_tensor(res_target)
+    _record_graph_mutated_tensor(res_target, fresh=True)
     return res_target
 
 
@@ -7923,14 +7952,18 @@ def _install_cuda_graph_replay_hooks() -> None:
                     entry = state["graph_records"].get(gid)
                     if entry is None:
                         return
-                    g_ref, bump_views, _ = entry
+                    g_ref, bump_views, _, replay_cnt = entry
                     if g_ref() is not graph_obj:
                         state["graph_records"].pop(gid, None)
                         return
+                    replay_cnt[0] += 1
+                    rc = replay_cnt[0]
                     views_snapshot = list(bump_views)
                 with torch.inference_mode(False), torch.no_grad():
-                    for bv in views_snapshot:
+                    for bv, is_fresh, cap_ver in views_snapshot:
                         try:
+                            if is_fresh and rc == 1 and int(bv._version) == cap_ver:
+                                continue
                             bv.zero_()
                         except Exception:
                             pass
@@ -7964,7 +7997,7 @@ def _install_cuda_graph_replay_hooks() -> None:
                     dev_list = state["active_by_dev"].setdefault(cur_dev, [])
                     dev_list.append((self, cur_stream, cap_token))
                     if g_ref is not None:
-                        state["graph_records"][gid] = (g_ref, [], {})
+                        state["graph_records"][gid] = (g_ref, [], {}, [0])
                 stack = getattr(state["tls"], "stack", None)
                 if stack is None:
                     stack = []
@@ -8263,7 +8296,7 @@ def _mm_with_dtype(
                 res = torch.mm(a, b, out=out) if out is not None else torch.mm(a, b)
         else:
             res = torch.mm(a, b, out=out) if out is not None else torch.mm(a, b)
-        _record_graph_mutated_tensor(res)
+        _record_graph_mutated_tensor(res, fresh=(out is None))
         return res
     if out_dtype == torch.float32:
         res = _mm_f32_exact(a, b, out=out)
@@ -8274,7 +8307,7 @@ def _mm_with_dtype(
             res = out
         else:
             res = y_f32.to(out_dtype)
-    _record_graph_mutated_tensor(res)
+    _record_graph_mutated_tensor(res, fresh=(out is None))
     return res
 
 
@@ -8312,6 +8345,10 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
         orig_shape = tuple(x_in.shape)
         k = int(orig_shape[-1])
         n = int(weight.shape[0])
+        if int(weight.shape[1]) != k:
+            raise ValueError(
+                f"Linear weight shape mismatch: x={orig_shape}, weight={tuple(weight.shape)}"
+            )
         if k % MXFP8_BLOCK_SIZE != 0 or (use_32x32_weights and n % MXFP8_BLOCK_SIZE != 0):
             raise ValueError(f"Linear dims ({n}, {k}) must be divisible by {MXFP8_BLOCK_SIZE}")
         m = int(orig_shape[0]) if x_in.ndim == 2 else int(math.prod(orig_shape[:-1]))
@@ -8379,7 +8416,7 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
             del y_2d
             if bias is not None:
                 out = out + bias
-        _record_graph_mutated_tensor(out)
+        _record_graph_mutated_tensor(out, fresh=True)
 
         ctx.save_for_backward(x_2d, weight)
         ctx.orig_shape = orig_shape
@@ -8508,9 +8545,9 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
                         _dev_ready=True,
                     )
                     del dy_col, x_col
-        _record_graph_mutated_tensor(dx)
-        _record_graph_mutated_tensor(dw)
-        _record_graph_mutated_tensor(dbias)
+        _record_graph_mutated_tensor(dx, fresh=True)
+        _record_graph_mutated_tensor(dw, fresh=True)
+        _record_graph_mutated_tensor(dbias, fresh=True)
 
         if n_inputs == 5:
             return dx, dw, None, None, None
@@ -8534,15 +8571,15 @@ def _linear_fallback(x: Tensor, weight: Tensor, bias: Optional[Tensor] = None) -
             y = F.linear(xf, wf, None)
         out = y if y.dtype == x.dtype else y.to(dtype=x.dtype)
         res = out + bias if bias is not None else out
-        _record_graph_mutated_tensor(res)
+        _record_graph_mutated_tensor(res, fresh=True)
         return res
     if bias is not None and bias.dtype != x.dtype:
         out = F.linear(x, weight, None)
         res = out + bias
-        _record_graph_mutated_tensor(res)
+        _record_graph_mutated_tensor(res, fresh=True)
         return res
     res = F.linear(x, weight, bias)
-    _record_graph_mutated_tensor(res)
+    _record_graph_mutated_tensor(res, fresh=True)
     return res
 
 
@@ -8566,6 +8603,10 @@ def sm90_mxfp8_linear_fn(
     orig_shape = x.shape
     k = int(orig_shape[-1])
     n = int(weight.shape[0])
+    if int(weight.shape[1]) != k:
+        raise ValueError(
+            f"Linear weight shape mismatch: x={tuple(orig_shape)}, weight={tuple(weight.shape)}"
+        )
     m = int(orig_shape[0]) if x.ndim == 2 else int(math.prod(orig_shape[:-1]))
     if (
         m == 0
@@ -8670,7 +8711,7 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
                 _inputs_ready=True,
                 _dev_ready=True,
             )
-        _record_graph_mutated_tensor(y)
+        _record_graph_mutated_tensor(y, fresh=True)
 
         ctx.save_for_backward(x_c, w, cu_i32)
         ctx.x_dtype = x_dtype
@@ -8797,8 +8838,8 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
                 )
                 dw = dw_3d.reshape(w.shape) if ctx.w_was_2d else dw_3d
                 del dy_col, x_col
-        _record_graph_mutated_tensor(dx)
-        _record_graph_mutated_tensor(dw)
+        _record_graph_mutated_tensor(dx, fresh=True)
+        _record_graph_mutated_tensor(dw, fresh=True)
 
         return dx, dw, None, None, None, None
 
@@ -8980,7 +9021,7 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                     _inputs_ready=True,
                     _dev_ready=True,
                 )
-        _record_graph_mutated_tensor(y)
+        _record_graph_mutated_tensor(y, fresh=True)
         cached_w2 = w2_hat if can_cache_w2 else None
         cached_w2_flag = flag_w2 if can_cache_w2 else None
         del h_hat, w2_hat, w2_3d, w2_in
@@ -9266,11 +9307,11 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                 del w13_dg_hat, w13_3d, w13_in
             del dg13_row_hat, dh
 
-        _record_graph_mutated_tensor(dx)
-        _record_graph_mutated_tensor(dw2)
-        _record_graph_mutated_tensor(dw1)
-        _record_graph_mutated_tensor(dw3)
-        _record_graph_mutated_tensor(dw13)
+        _record_graph_mutated_tensor(dx, fresh=True)
+        _record_graph_mutated_tensor(dw2, fresh=True)
+        _record_graph_mutated_tensor(dw1, fresh=True)
+        _record_graph_mutated_tensor(dw3, fresh=True)
+        _record_graph_mutated_tensor(dw13, fresh=True)
         return dx, dw2, dw1, dw3, dw13, None, None, None, None
 
 
@@ -9333,6 +9374,8 @@ def sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad(x_2d: Tensor, w0: Tensor, w1: Tensor) -
     _reject_unsupported_ad("sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad", ("x_2d", x_2d), ("w0", w0), ("w1", w1))
     if x_2d.ndim < 1:
         raise ValueError(f"Expected x_2d.ndim >= 1, got shape {tuple(x_2d.shape)}")
+    if w0.ndim != 2 or w1.ndim != 2:
+        raise ValueError(f"Expected 2D weights w0, w1, got {tuple(w0.shape)} and {tuple(w1.shape)}")
     dev = x_2d.device
     _require_mxfp8_triton_cuda(dev, "sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad")
     orig_shape = tuple(x_2d.shape)
@@ -9340,6 +9383,10 @@ def sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad(x_2d: Tensor, w0: Tensor, w1: Tensor) -
     m = int(orig_shape[0]) if x_2d.ndim == 2 else int(math.prod(orig_shape[:-1]))
     h = int(w0.shape[0])
     n = int(w1.shape[0])
+    if int(w0.shape[1]) != k or int(w1.shape[1]) != h:
+        raise ValueError(
+            f"MLP weight shape mismatch: x={orig_shape}, w0={tuple(w0.shape)}, w1={tuple(w1.shape)}"
+        )
     if (k & 31) != 0 or (h & 31) != 0 or (n & 31) != 0:
         raise ValueError(f"MLP dims (k={k}, h={h}, n={n}) must be divisible by {MXFP8_BLOCK_SIZE}")
     _assert_same_device("x_2d", x_2d, "w0", w0)
@@ -9403,7 +9450,7 @@ def sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad(x_2d: Tensor, w0: Tensor, w1: Tensor) -
         )
         out_shape = (*orig_shape[:-1], n)
         out = out_2d if out_2d.shape == out_shape else out_2d.view(out_shape)
-    _record_graph_mutated_tensor(out)
+    _record_graph_mutated_tensor(out, fresh=True)
     return out
 
 
@@ -9421,11 +9468,17 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
         _require_mxfp8_triton_cuda(dev, "_Sm90Mxfp8TanhGeluMLPFunc")
         if x_in.ndim < 1:
             raise ValueError(f"Expected x.ndim >= 1, got shape {tuple(x_in.shape)}")
+        if w0.ndim != 2 or w1.ndim != 2:
+            raise ValueError(f"Expected 2D weights w0, w1, got {tuple(w0.shape)} and {tuple(w1.shape)}")
         orig_shape = tuple(x_in.shape)
         k = int(orig_shape[-1])
         m = int(orig_shape[0]) if x_in.ndim == 2 else int(math.prod(orig_shape[:-1]))
         h = int(w0.shape[0])
         n = int(w1.shape[0])
+        if int(w0.shape[1]) != k or int(w1.shape[1]) != h:
+            raise ValueError(
+                f"MLP weight shape mismatch: x={orig_shape}, w0={tuple(w0.shape)}, w1={tuple(w1.shape)}"
+            )
         if (k & 31) != 0 or (h & 31) != 0 or (n & 31) != 0:
             raise ValueError(f"MLP dims (k={k}, h={h}, n={n}) must be divisible by {MXFP8_BLOCK_SIZE}")
         x_dtype = x_in.dtype
@@ -9511,7 +9564,7 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
             ctx.cached_w1 = w1_hat if can_cache_w1 else None
             ctx.cached_w1_flag = f_w1 if can_cache_w1 else None
             del w1_hat
-        _record_graph_mutated_tensor(out)
+        _record_graph_mutated_tensor(out, fresh=True)
 
         ctx.save_for_backward(x_c, preact, w0, w1)
         ctx.orig_shape = orig_shape
@@ -9698,9 +9751,9 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
                 )
                 del x_col
             del dpre_col, dpre_f32
-        _record_graph_mutated_tensor(dx)
-        _record_graph_mutated_tensor(dw0)
-        _record_graph_mutated_tensor(dw1)
+        _record_graph_mutated_tensor(dx, fresh=True)
+        _record_graph_mutated_tensor(dw0, fresh=True)
+        _record_graph_mutated_tensor(dw1, fresh=True)
 
         return dx, dw0, dw1, None
 
@@ -9718,10 +9771,16 @@ def sm90_mxfp8_tanh_gelu_mlp_fn(
     _assert_supported_mxfp8_dtype("w1", w1)
     if x.ndim < 1:
         raise ValueError(f"Expected x.ndim >= 1, got shape {tuple(x.shape)}")
+    if w0.ndim != 2 or w1.ndim != 2:
+        raise ValueError(f"Expected 2D weights w0, w1, got {tuple(w0.shape)} and {tuple(w1.shape)}")
     orig_shape = x.shape
     k = int(orig_shape[-1])
     h = int(w0.shape[0])
     n = int(w1.shape[0])
+    if int(w0.shape[1]) != k or int(w1.shape[1]) != h:
+        raise ValueError(
+            f"MLP weight shape mismatch: x={tuple(orig_shape)}, w0={tuple(w0.shape)}, w1={tuple(w1.shape)}"
+        )
     m = int(orig_shape[0]) if x.ndim == 2 else int(math.prod(orig_shape[:-1]))
     if (
         m == 0

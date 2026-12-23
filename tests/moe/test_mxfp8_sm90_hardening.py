@@ -3194,7 +3194,9 @@ def test_r7_p0_p1_p2_hardening_regression_cuda(monkeypatch):
         mem_delta = torch.cuda.memory_allocated(dev) - mem_before
         # 16 discarded 32 MiB buffers would pin 512 MiB if retained; only y_keep (32 MiB) + small pool overhead may remain!
         assert mem_delta < 128 * 1024 * 1024, f"Capture handles pinned too much GPU memory: {mem_delta / (1024**2):.1f} MiB"
-        # Kept output still tracks replay version!
+        # Kept output still tracks replay version across subsequent replays!
+        g_mem.replay()
+        torch.cuda.synchronize()
         p_kp = torch.ones((1, 1), device=dev, dtype=torch.bfloat16, requires_grad=True)
         loss_kp = (p_kp * y_keep[:1, :1]).sum()
         g_mem.replay()
@@ -3466,6 +3468,52 @@ def test_r7_p0_p1_p2_hardening_regression_cuda(monkeypatch):
     y_spy = sm90.quant_dequant_1x32_row_bf16(torch.randn((32, 64), device=dev, dtype=torch.bfloat16))
     assert y_spy.shape == (32, 64) and len(spy_calls) == 1
     monkeypatch.setattr(sm90, "_quant_dequant_1x32_row_bf16_kernel", orig_kfn)
+
+    # Shape-mismatch validation rejects mismatched weight dims BEFORE trusted weight quant kernels run
+    x_sv = torch.ones((2, 32), device=dev, dtype=torch.bfloat16)
+    w_bad_k = torch.ones((32, 31), device=dev, dtype=torch.bfloat16)
+    w_ok32 = torch.ones((32, 32), device=dev, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="mismatch"):
+        sm90.sm90_mxfp8_linear_fn(x_sv, w_bad_k)
+    with pytest.raises(ValueError, match="mismatch"):
+        sm90._Sm90Mxfp8LinearFunc.apply(x_sv, w_bad_k, x_sv, True, False, None)
+    with pytest.raises(ValueError, match="mismatch"):
+        sm90.sm90_mxfp8_tanh_gelu_mlp_fn(x_sv, w_bad_k, w_ok32)
+    with pytest.raises(ValueError, match="mismatch"):
+        sm90.sm90_mxfp8_tanh_gelu_mlp_fn(x_sv, w_ok32, w_bad_k)
+    with pytest.raises(ValueError, match="mismatch"):
+        sm90.sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad(x_sv, w_bad_k, w_ok32)
+    with pytest.raises(ValueError, match="2D weights"):
+        sm90.sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad(x_sv, w_ok32.unsqueeze(0), w_ok32)
+
+    # Two chained dense layers captured together in one CUDAGraph succeed on Replay #1 -> eager backward,
+    # while Replay #2 still invalidates eager saved tensors created after Replay #1!
+    x_2l = torch.randn((4, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    w1_2l = torch.randn((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    w2_2l = torch.randn((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    with torch.cuda.stream(s_cg):
+        _ = sm90.sm90_mxfp8_linear_fn(sm90.sm90_mxfp8_linear_fn(x_2l, w1_2l), w2_2l)
+    torch.cuda.synchronize()
+    g_2l = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(g_2l, stream=s_cg):
+            y1_2l = sm90.sm90_mxfp8_linear_fn(x_2l, w1_2l)
+            y2_2l = sm90.sm90_mxfp8_linear_fn(y1_2l, w2_2l)
+        g_2l.replay()
+        torch.cuda.synchronize()
+        y2_2l.sum().backward()
+        assert x_2l.grad is not None and w1_2l.grad is not None and w2_2l.grad is not None
+        assert torch.isfinite(x_2l.grad).all() and torch.isfinite(w1_2l.grad).all() and torch.isfinite(w2_2l.grad).all()
+        p_2l = torch.ones_like(y2_2l, requires_grad=True)
+        loss_2l = (p_2l * y2_2l).sum()
+        g_2l.replay()
+        torch.cuda.synchronize()
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_2l.backward()
+    finally:
+        g_2l.reset()
+        del g_2l
+
 
 
 
