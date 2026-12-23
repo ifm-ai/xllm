@@ -108,7 +108,8 @@ class HareMoEBlock(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor],
+                              Tuple[Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
 
         if self.fused_block and self.training:

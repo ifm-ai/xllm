@@ -142,6 +142,17 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             memory_efficient=memory_efficient_norm
         )
 
+        self.cema = MultiHeadComplexEMA(
+            mdim, ndim, cema_backend, cema_residual
+        )
+        self.cema_norm = GroupRMSNorm(
+            mdim,
+            num_groups=self.num_kv_heads,
+            elementwise_affine=False,
+            eps=rmsnorm_eps,
+            memory_efficient=True,
+        )
+
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
         # router
         self.router = TopKRouter(
@@ -166,13 +177,12 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             init_method=init_fn
         )
         # key & value projections
-        self.wk = ColumnParallelLinear(
+        self.wk = RowParallelLinear(
             mdim,
             kdim,
             bias=False,
-            input_is_parallel=False,
-            disable_input_reduce=True,
-            gather_output=False,
+            input_is_parallel=True,
+            parallel_output=True,
             init_method=init_fn
         )
         self.wv = GroupRowParallelLinear(
@@ -184,9 +194,8 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             parallel_output=True,
             init_method=init_fn
         )
-
-        self.cema = MultiHeadComplexEMA(
-            kdim + vdim, ndim, cema_backend, cema_residual
+        self.kv_cema = MultiHeadComplexEMA(
+            kdim + vdim, ndim, cema_backend, False
         )
 
         # qk-norm
@@ -277,7 +286,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
 
         # register muon params
         register_muon(self.wq, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
-        register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
+        register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=1, fan_out_override="h d")
         register_muon(
             self.wv, layout="(n h d) m", fan_out="d", fan_in="m", h=self.num_kv_heads, d=self.v_head_dim, tp_dim=1, fan_out_override="h d"
         )
@@ -286,20 +295,26 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             register_muon(self.forget_gate, layout="m (h d)", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
         register_muon(self.wo, tp_dim=1)
 
-        # TODO: register role
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
-        register_role(self.timenorm, "weight", "hidden_vector")
-        register_role(self.timenorm, "bias", "hidden_vector")
-        # register qknorm weights as hidden vectors
-        register_role(self.query_norm, "weight", "hidden_vector")
-        register_role(self.key_norm, "weight", "hidden_vector")
+        register_role(self.timenorm, "weight", "affine_vector")
+        register_role(self.timenorm, "bias", "bias_vector")
+        register_role(self.query_norm, "weight", "affine_vector")
+        register_role(self.key_norm, "weight", "affine_vector")
         # bias in wr
-        register_role(self.wr, "bias", "hidden_vector")
+        register_role(self.wr, "bias", "bias_vector")
         # alphabet in AWM forget gate
         if self.forget_gate is not None:
             register_role(self.forget_gate, "alphabet", "hidden_vector")
         # register CEMA params
+        register_role(self.cema, 'alpha', "hidden_vector")
+        register_role(self.cema, 'delta', "hidden_vector")
         register_role(self.cema, 'theta', "hidden_vector")
+        register_role(self.cema, 'gamma', "affine_vector")
+
+        register_role(self.kv_cema, 'alpha', "hidden_vector")
+        register_role(self.kv_cema, 'delta', "hidden_vector")
+        register_role(self.kv_cema, 'theta', "hidden_vector")
+        register_role(self.kv_cema, 'gamma', "affine_vector")
 
     def forward(
         self,
@@ -312,32 +327,35 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor],
+                              Tuple[Tensor, Tensor]]] = None,
         load_balancing_type: Optional[str] = None
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         # read from residual streams
-        x = self.res_read(streams)
-        bsz, seq_len, _ = x.size()
+        res = self.res_read(streams)
+        bsz, seq_len, _ = res.size()
 
         if cache is not None:
-            cache_sca, cache_awk, cache_norm, hx = cache
+            cache_sca, cache_awk, cache_norm, cache_cema = cache
             prev_count, prev_mean, prev_var = cache_norm
+            hx, hkv = cache_cema
             prev_sk, prev_v, kv_count = cache_sca
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = cache_awk
         elif should_recv_from_prev():
-            prev_count = self._receive_prev_count(x, bos_mask)
-            prev_tensor = self._receive_prev_tensors(x)
+            prev_count = self._receive_prev_count(res, bos_mask)
+            prev_tensor = self._receive_prev_tensors(res)
             (
-                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk,
+                prev_mean, prev_var, hx, hkv, prev_sk, prev_aqk, prev_akk,
                 prev_v, memory, log_norm_term, prev_ag
-            ) = self._unpack_prev_tensors(x, prev_tensor)
+            ) = self._unpack_prev_tensors(res, prev_tensor)
             kv_count = None
-            cache_sca, cache_awk, cache_norm = None, None, None
+            cache_sca, cache_awk, cache_norm, cache_cema = None, None, None, None
         else:
             prev_count, prev_mean, prev_var = None, None, None
+            hx, hkv = None, None
             prev_sk, prev_v, kv_count = None, None, None
             prev_aqk, prev_akk, prev_ag, memory, log_norm_term = None, None, None, None, None
-            cache_sca, cache_awk, cache_norm, hx = None, None, None, None
+            cache_sca, cache_awk, cache_norm, cache_cema = None, None, None, None
 
         if bos_mask is not None:
             full_length = bos_mask.shape[1]
@@ -349,9 +367,13 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         else:
             bos_mask_curr = None
 
-        # B x L x D
-        x, prev_count, prev_mean, prev_var = self.timenorm(x, bos_mask_curr, prev_count, prev_mean, prev_var)
+        # B x L x D/TP
+        x, prev_count, prev_mean, prev_var = self.timenorm(res, bos_mask_curr, prev_count, prev_mean, prev_var)
+        cema, hx = self.cema(x, hx, bos_mask_curr)
 
+        # calc K
+        xk = self.wk(x)
+        # calc V
         sx = x
         # B x L x K
         routing_scores, routing_indices, tokens_per_expert, aux_loss = self.router(sx, load_balancing_type)
@@ -369,27 +391,29 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         # permute xv
         xv = fused_permute_y(sorted_indices, xv, routing_scores, bsz, seq_len, self.topk, self.permutation_backend)
 
-        # awm gate
-        prev_length = prev_akk.shape[2] if prev_akk is not None else 0
-        ag = self.forget_gate(x, prev_length) if self.awm_forget_gate else None
-
-        # B x L x D
-        mx = gather_copy_model_parallel_region(x)
-        # B x L x Q/TP
-        xq = self.wq(mx)
-        # B x L x K/TP
-        xk = self.wk(mx)
-
         # CEMA on KV
-        xk = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
-        xv = rearrange(xv, 'b l (k v) -> b l k v', k=self.local_kv_heads)
-        kv = rearrange(torch.cat([xk, xv], dim=-1), 'b l k d -> b l (k d)')
-        kv, hx = self.cema(kv, hx, bos_mask_curr)
+        xk_ = rearrange(xk, 'b l (k s) -> b l k s', k=self.local_kv_heads)
+        xv_ = rearrange(xv, 'b l (k v) -> b l k v', k=self.local_kv_heads)
+        kv = rearrange(torch.cat([xk_, xv_], dim=-1), 'b l k d -> b l (k d)')
+        kv, hkv = self.kv_cema(kv, hkv, bos_mask_curr)
         # unpack KV
         kv = rearrange(kv, 'b l (k d) -> b l k d', k=self.local_kv_heads)
-        xk, xv = torch.split(kv, [self.head_dim, self.v_head_dim], dim=-1)
-        xk = rearrange(xk, 'b l k s -> b l (k s)')
-        xv = rearrange(xv, 'b l k v -> b l (k v)')
+        xk_, xv_ = torch.split(kv, [self.head_dim, self.v_head_dim], dim=-1)
+        xk = rearrange(xk_, 'b l k s -> b l (k s)')
+        xv = rearrange(xv_, 'b l k v -> b l (k v)') + xv
+
+        # B x L x D/TP
+        mx = self.cema_norm(cema + res)
+        mx = memory_efficient_dropout(mx, self.hidden_dropout, self.training)
+
+        # awm gate
+        prev_length = prev_akk.shape[2] if prev_akk is not None else 0
+        ag = self.forget_gate(mx, prev_length) if self.awm_forget_gate else None
+
+        # B x L x D
+        mx = gather_copy_model_parallel_region(mx)
+        # B x L x E/TP
+        xq = self.wq(mx)
 
         # qk-norm
         sq = self.query_norm(xq)
@@ -421,7 +445,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
 
         if cache is not None:
             cache_norm = (prev_count.detach(), prev_mean.detach(), prev_var.detach())
-            hx = hx.detach()
+            cache_cema = (hx.detach(), hkv.detach())
             prev_sk = prev_sk.detach()
             prev_v = prev_v.detach()
             prev_aqk = prev_aqk.detach()
@@ -441,20 +465,20 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             if bos_mask is not None:
                 send_to_next_context_parallel_region(prev_count)
             prev_tensor = self._pack_prev_tensors(
-                prev_mean, prev_var, hx, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
+                prev_mean, prev_var, hx, hkv, prev_sk, prev_aqk, prev_akk, prev_v, memory, log_norm_term, prev_ag
             )
             prev_tensor = send_to_next_context_parallel_region(prev_tensor)
             attn = attn + finite_zero_anchor(prev_tensor, attn)
 
         # B x L x D/TP
-        h = self.wo(attn)
+        h = self.wo(attn) + cema
         h = memory_efficient_dropout(h, self.dropout, self.training)
 
         # write to residual streams
         streams = self.res_write(h, streams)
 
         if cache is not None:
-            cache = (cache_sca, cache_awk, cache_norm, hx)
+            cache = (cache_sca, cache_awk, cache_norm, cache_cema)
 
         return streams, aux_loss, cache
 

@@ -282,13 +282,16 @@ class GatedChunkAttention(nn.Module):
         register_muon(self.wo, tp_dim=1)
 
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
-        register_role(self.timenorm, "weight", "hidden_vector")
-        register_role(self.timenorm, "bias", "hidden_vector")
-        # register qknorm weights as hidden vectors
-        register_role(self.query_norm, "weight", "hidden_vector")
-        register_role(self.key_norm, "weight", "hidden_vector")
+        register_role(self.timenorm, "weight", "affine_vector")
+        register_role(self.timenorm, "bias", "bias_vector")
+        register_role(self.query_norm, "weight", "affine_vector")
+        register_role(self.key_norm, "weight", "affine_vector")
+        # causal conv
+        register_role(self.q_conv, "weight", "affine_vector")
+        register_role(self.k_conv, "weight", "affine_vector")
+        register_role(self.v_conv, "weight", "affine_vector")
         # bias in wr
-        register_role(self.wr, "bias", "hidden_vector")
+        register_role(self.wr, "bias", "bias_vector")
         # alphabet in AWM forget gate
         if self.forget_gate is not None:
             register_role(self.forget_gate, "alphabet", "hidden_vector")
@@ -372,7 +375,7 @@ class GatedChunkAttention(nn.Module):
         prev_akk = prev_akk.view(bsz, n_kv_heads, csize, kdim).to(x)
         prev_v = prev_v.view(bsz, csize, n_kv_heads, vdim).to(x)
         prev_ag = prev_ag.view(bsz, n_kv_heads, kdim) if self.awm_forget_gate else None
-        mem = mem.view(bsz, n_kv_heads, kdim, vdim).to(x)
+        mem = mem.view(bsz, n_kv_heads, kdim, vdim)
         lnt = lnt.view(bsz, n_kv_heads, kdim)
         return prev_mean, prev_var, conv_q, conv_k, conv_v, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, mem, lnt
 

@@ -116,7 +116,8 @@ class HareMoVABlock(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-                              Tuple[Tensor, Tensor, Tensor], Tensor]] = None,
+                              Tuple[Tensor, Tensor, Tensor],
+                              Tuple[Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             raise NotImplementedError
@@ -191,7 +192,7 @@ def mega_mova_num_params(
 ):
     # MEGA: wq, wk, wr (the value projection is routed and counted below)
     mega_params = model_dim * (n_heads * (head_dim + v_head_dim) + n_kv_heads * head_dim)
-    cdim = n_kv_heads * (head_dim + v_head_dim)
+    cdim = n_kv_heads * (head_dim + v_head_dim) + model_dim
     cema_params = cdim * cema_ndim * 4 + cdim
     # AWM forget gate
     if fgate:
