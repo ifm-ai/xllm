@@ -319,8 +319,8 @@ class ModelConf(Config):
             assert 0 < self.num_activated_experts <= self.num_experts
             assert self.num_dense_layers is None or self.num_dense_layers <= self.num_layers
             assert self.expert_inter_dim > 0
-            assert self.moe_router_type in ['topk', 'dynamic']
-            assert self.mova_router_type in ['topk', 'dynamic']
+            assert self.moe_router_type in ['topk', 'dynamic'], self.moe_router_type
+            assert self.mova_router_type in ['topk', 'dynamic'], self.mova_router_type
             assert self.moe_router_score_func in ['softmax', 'sigmoid']
             if self.moe_router_type == 'dynamic' or self.mova_router_type == 'dynamic':
                 assert self.moe_router_bias_update == 'qb', 'dynamic routing requires QB'
