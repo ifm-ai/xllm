@@ -30,6 +30,24 @@ def test_local_only_fused_plans_need_no_all_to_all_calls():
     assert _expected_all_to_all_calls(remote, (None, remote, None), 20) == 80
 
 
+def test_transport_counter_counts_only_muon_orthogonalization(monkeypatch):
+    from types import SimpleNamespace
+    import xllm.distributed.replicated_state_test as harness
+
+    calls = []
+    monkeypatch.setattr(harness.dist, "all_to_all_single", lambda *args, **kwargs: calls.append(args))
+    optimizer = SimpleNamespace(_orthogonalize=lambda: harness.dist.all_to_all_single())
+    reference = (None, SimpleNamespace(_orthogonalize=lambda: harness.dist.all_to_all_single()), None)
+    counts, transport = harness._count_muon_transport(optimizer, reference)
+    monkeypatch.setattr(harness.dist, "all_to_all_single", transport)
+    harness.dist.all_to_all_single()  # An unrelated EP/model collective is not Muon transport.
+    optimizer._orthogonalize()
+    reference[1]._orthogonalize()
+    harness.dist.all_to_all_single()
+    assert counts == {"orthogonalize": 1, "all_to_all": 2}
+    assert len(calls) == 4
+
+
 def test_pairwise_bit_mismatches_detect_weight_drift():
     model = torch.nn.Linear(2, 1, bias=False)
     reference = copy.deepcopy(model)

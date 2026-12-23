@@ -206,6 +206,36 @@ def _expected_all_to_all_calls(optimizer, reference, steps: int) -> int:
     return (2 * optimizer.has_remote + (2 * reference[1].has_remote if reference is not None else 0)) * steps
 
 
+def _count_muon_transport(optimizer, reference):
+    """Count only each optimizer's own fused pass, excluding EP token transport and monitors."""
+    counts = {"orthogonalize": 0, "all_to_all": 0}
+    active = False
+    real_all_to_all = dist.all_to_all_single
+
+    def wrap(step, count_orthogonalize):
+        def counted_step():
+            nonlocal active
+            if count_orthogonalize:
+                counts["orthogonalize"] += 1
+            active = True
+            try:
+                step()
+            finally:
+                active = False
+        return counted_step
+
+    optimizer._orthogonalize = wrap(optimizer._orthogonalize, True)
+    if reference is not None:
+        reference[1]._orthogonalize = wrap(reference[1]._orthogonalize, False)
+
+    def counted_all_to_all(*args, **kwargs):
+        if active:
+            counts["all_to_all"] += 1
+        return real_all_to_all(*args, **kwargs)
+
+    return counts, counted_all_to_all
+
+
 def _run_subtest(
     *,
     name: str,
@@ -282,20 +312,8 @@ def _run_subtest(
         reference = (ref_model, *build_optimizer(ref_model, _build_optim_cfg(muon_arm, split_roles=False),
                                                 total_steps=steps, param_dtype="bf16"))
 
-    orthogonalize_calls = 0
-    all_to_all_calls = 0
-    real_orthogonalize = optimizer._orthogonalize
+    transport_counts, counted_all_to_all = _count_muon_transport(optimizer, reference)
     real_all_to_all = dist.all_to_all_single
-
-    def counted_orthogonalize():
-        nonlocal orthogonalize_calls
-        orthogonalize_calls += 1
-        real_orthogonalize()
-
-    def counted_all_to_all(*args, **kwargs):
-        nonlocal all_to_all_calls
-        all_to_all_calls += 1
-        return real_all_to_all(*args, **kwargs)
 
     fqn_sha256 = hashlib.sha256("\n".join(optimizer._muon_fqns).encode()).hexdigest()
     role_hyperparameters = {
@@ -304,7 +322,6 @@ def _run_subtest(
     }
     expected_all_to_all_calls = _expected_all_to_all_calls(optimizer, reference, steps)
     has_remote = optimizer.has_remote
-    optimizer._orthogonalize = counted_orthogonalize
     dist.all_to_all_single = counted_all_to_all
     monitor = DesyncMonitor(
         model,
@@ -425,8 +442,8 @@ def _run_subtest(
                     }
                     wb_payload.update({
                         "legacy_parity/weights_momenta_loss_bit_mismatches": float(legacy_parity_bit_mismatches),
-                        f"subtest_{name}/orthogonalize_calls": float(orthogonalize_calls),
-                        f"subtest_{name}/all_to_all_calls": float(all_to_all_calls),
+                        f"subtest_{name}/orthogonalize_calls": float(transport_counts["orthogonalize"]),
+                        f"subtest_{name}/all_to_all_calls": float(transport_counts["all_to_all"]),
                         **{f"lr/{g['role']}": float(g["lr"]) for g in optimizer.param_groups
                            if g.get("role", "").startswith("muon_")},
                         f"subtest_{name}/router_bias_diff": float(rec["max_rank_diff/router_bias"]),
@@ -483,15 +500,15 @@ def _run_subtest(
     passed = (all_finite and not violated and legacy_parity_bit_mismatches == 0
               and max_buf_diff == max_buf_bit_mismatches == max_param_bit_mismatches == 0
               and max_router_diff == max_param_rel == max_optim_diff == 0.0
-              and include_optimizer and orthogonalize_calls == steps
-              and all_to_all_calls == expected_all_to_all_calls)
+              and include_optimizer and transport_counts["orthogonalize"] == steps
+              and transport_counts["all_to_all"] == expected_all_to_all_calls)
     if not passed:
         raise RuntimeError(
             f"[Subtest {name}] MUON269_CERTIFICATION_FAILED: finite={all_finite}, violated={violated}, "
             f"parity_bits={legacy_parity_bit_mismatches}, buffer={max_buf_diff}, bits={max_buf_bit_mismatches}, "
             f"router={max_router_diff}, params={max_param_rel}, optimizer={max_optim_diff}, "
-            f"orthogonalize_calls={orthogonalize_calls}/{steps}, "
-            f"all_to_all_calls={all_to_all_calls}/{expected_all_to_all_calls}"
+            f"orthogonalize_calls={transport_counts['orthogonalize']}/{steps}, "
+            f"all_to_all_calls={transport_counts['all_to_all']}/{expected_all_to_all_calls}"
         )
     return {
         "name": name,
@@ -506,9 +523,9 @@ def _run_subtest(
         "muon_arm": muon_arm,
         "muon_canonical_fqn_sha256": fqn_sha256,
         "muon_role_hyperparameters": role_hyperparameters,
-        "fused_newton_schulz_calls": orthogonalize_calls,
+        "fused_newton_schulz_calls": transport_counts["orthogonalize"],
         "has_remote_transport": bool(has_remote),
-        "actual_all_to_all_calls": all_to_all_calls,
+        "actual_all_to_all_calls": transport_counts["all_to_all"],
         "expected_all_to_all_calls": expected_all_to_all_calls,
         "legacy_parity_weights_momenta_loss_bit_mismatches": legacy_parity_bit_mismatches,
         "all_finite": all_finite,
