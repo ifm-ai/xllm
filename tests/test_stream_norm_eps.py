@@ -77,11 +77,12 @@ def tensor_parallel():
     """Under torchrun, every test runs with tensor (default) or context parallel (STREAM_EPS_PARALLEL=cp) = the
     number of processes."""
     if WORLD > 1:
-        from xllm.distributed import initialize_model_parallel
+        from xllm.distributed import destroy_model_parallel, initialize_model_parallel
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         torch.distributed.init_process_group("nccl")
         initialize_model_parallel(WORLD // CP, CP, timeout=600)
         yield
+        destroy_model_parallel()
         torch.distributed.destroy_process_group()
     else:
         yield
@@ -186,8 +187,6 @@ def test_stream_vs_inbranch_norm_eps(base, norm):
 @pytest.mark.parametrize("norm", NORMS, ids=["rmsnorm", "layernorm"])
 @pytest.mark.parametrize("base", ARCHS, ids=ARCH_IDS)
 def test_training_matches_branch_scale(base, norm, fused):
-    if fused and WORLD // CP > 1 and base.arch == "hybrid":
-        pytest.xfail("GCABlockFunction mismatches RowParallelLinear wv under TP > 1 (ifm-ai/xllm#226)")
     base = replace(base, fused_block=fused, **norm)
     want_loss, want = loss_and_grads(base, branch_scale=C)
     got_loss, got = loss_and_grads(replace(base, embed_multiplier=M))
