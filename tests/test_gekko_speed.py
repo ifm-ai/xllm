@@ -412,8 +412,8 @@ def test(B: int, L: int, D: int, N: int, W: int, H: int, HKV: int, S: int, V: in
 
         y_grad = torch.randn(B, L, D, requires_grad=False, dtype=pt_dtype, device="cuda")
         out_grad = torch.randn(B, L, H, V, requires_grad=False, dtype=pt_dtype, device="cuda")
-        mem_grad = torch.zeros(B, HKV, S, V, requires_grad=False, dtype=pt_dtype, device="cuda")
-        lnt_grad = torch.zeros(B, HKV, S, requires_grad=False, dtype=pt_dtype, device="cuda")
+        mem_grad = torch.zeros(B, HKV, S, V, requires_grad=False, dtype=torch.float32, device="cuda")
+        lnt_grad = torch.zeros(B, HKV, S, requires_grad=False, dtype=torch.float32, device="cuda")
 
     epochs = 1000
     print(f"B={B}, L={L}, D={D}, N={N}, W={W}, H={H} ({HKV}), S={S}, V={V}, chunk={chunk_size}, AvgL={avg_len}, dtype={dtype}:")

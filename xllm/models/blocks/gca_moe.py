@@ -4,7 +4,6 @@ from torch import nn
 
 from xllm.modules import (
     GatedChunkAttention,
-    NormalizedMoE,
 )
 from xllm.config import ModelConf
 from xllm.metrics import health
@@ -12,7 +11,10 @@ from xllm.models.blocks.gca_ffn import (
     gca_num_params,
     gca_non_matmul_flops_per_token
 )
-from xllm.models.blocks.mha_moe import moe_num_params
+from xllm.models.blocks.mha_moe import (
+    moe_num_params,
+    build_moe_layer
+)
 
 
 class GekkoMoEBlock(nn.Module):
@@ -22,6 +24,7 @@ class GekkoMoEBlock(nn.Module):
         self.residual_func = cfg.residual_func
         self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
+        self.moe_latent_split = cfg.moe_latent_split
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
         self.recompute_kv = cfg.recompute_v
@@ -55,6 +58,7 @@ class GekkoMoEBlock(nn.Module):
             timenorm_num_groups=cfg.timenorm_num_groups,
             timenorm_beta1=cfg.timenorm_beta1,
             timenorm_beta2=cfg.timenorm_beta2,
+            timenorm_sgc=cfg.timenorm_sgc,
             timenorm_backend=cfg.timenorm_backend,
             timenorm_eps=cfg.timenorm_eps,
             rmsnorm_eps=cfg.rmsnorm_eps,
@@ -68,34 +72,7 @@ class GekkoMoEBlock(nn.Module):
             init_std=cfg.init_std,
         )
 
-        self.moe = NormalizedMoE(
-            layer_id=layer_id,
-            model_dim=cfg.model_dim,
-            expert_inter_dim=cfg.expert_inter_dim,
-            num_experts=cfg.num_experts,
-            num_activated_experts=cfg.num_activated_experts,
-            num_shared_experts=cfg.num_shared_experts,
-            expert_backend=cfg.moe_expert_backend,
-            permutation_backend=cfg.moe_permutation_backend,
-            router_score_func=cfg.moe_router_score_func,
-            router_bias=cfg.moe_router_bias,
-            router_bias_update_rate=cfg.moe_router_bias_update_rate,
-            router_scaling_factor=cfg.moe_router_scaling_factor,
-            dropout=cfg.dropout,
-            hidden_dropout=cfg.hidden_dropout,
-            norm_num_groups=cfg.layernorm_num_groups,
-            norm_affine=cfg.norm_affine,
-            layernorm_eps=cfg.layernorm_eps,
-            rmsnorm_eps=cfg.rmsnorm_eps,
-            stream_eps_scale=cfg.stream_eps_scale,
-            memory_efficient_norm=cfg.memory_efficient_norm,
-            apply_rmsnorm=cfg.apply_rmsnorm,
-            residual_func=cfg.residual_func,
-            residual_stream_width=cfg.residual_stream_width,
-            residual_heads=cfg.residual_heads,
-            init_mode=cfg.init_mode,
-            init_std=cfg.init_std,
-        )
+        self.moe = build_moe_layer(layer_id, cfg)
 
     def forward(
         self,
@@ -148,7 +125,8 @@ class GekkoMoEBlock(nn.Module):
         # MoE
         total_moe_params, activated_moe_params = moe_num_params(
             model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
-            self.apply_rmsnorm, self.residual_func, self.residual_stream_width, self.residual_heads
+            self.moe_latent_split, self.apply_rmsnorm, self.residual_func,
+            self.residual_stream_width, self.residual_heads
         )
 
         activated_params = gca_params + activated_moe_params

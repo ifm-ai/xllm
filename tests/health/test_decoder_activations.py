@@ -11,7 +11,7 @@ from tests.health.helpers import (
 )
 from xllm.config import ModelConf
 from xllm.metrics.health import HealthMetricCollector
-from xllm.modules.moe.moe import moe_layer_ids
+from xllm.modules.moe import moe_layer_ids
 
 MOE = dict(
     num_experts=4, num_activated_experts=2, expert_inter_dim=8, num_dense_layers=1,

@@ -53,10 +53,14 @@ def cpu_rms_norm_forward(self, x):
 
 
 def tiny_transformer(num_layers, **overrides):
-    """A real Transformer small enough for CPU: model_dim 8, 2 heads of 4, SwiGLU FFN of 16."""
+    """A real Transformer small enough for CPU: model_dim 8, 2 heads of 4, SwiGLU FFN of 16.
+
+    MoE and MoVA run on backends that need no CUDA; the defaults call F.grouped_mm and a triton kernel.
+    """
     cfg = dict(
         num_layers=num_layers, model_dim=8, num_heads=2, ffn_hidden_dim=16,
         apply_rmsnorm=True, swiglu=True, vocab_size=11, chunk_size=4,
+        moe_expert_backend="sequential", moe_permutation_backend="torch", mova_backend="sequential",
     )
     cfg.update(overrides)
     torch.manual_seed(0)
