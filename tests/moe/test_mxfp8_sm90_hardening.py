@@ -5093,6 +5093,7 @@ def test_r12_p0_p1_hardening_regression_cuda(monkeypatch):
                 "gA = torch.cuda.CUDAGraph(); bA, eA, rA, rstA = gA.capture_begin, gA.capture_end, gA.replay, gA.reset\n"
                 "gB = torch.cuda.CUDAGraph(); bB, eB, rB, rstB = gB.capture_begin, gB.capture_end, gB.replay, gB.reset\n"
                 "gC = torch.cuda.CUDAGraph(); bC, eC, rC, rstC = gC.capture_begin, gC.capture_end, gC.replay, gC.reset\n"
+                "gAdd = torch.cuda.CUDAGraph(); bAdd, eAdd = gAdd.capture_begin, gAdd.capture_end\n"
                 "gW = torch.cuda.CUDAGraph(); lW = gW.replay\n"
                 "from xllm.modules.moe import mxfp8_sm90 as sm90\n"
                 "s = torch.cuda.Stream(device=dev)\n"
@@ -5165,7 +5166,6 @@ def test_r12_p0_p1_hardening_regression_cuda(monkeypatch):
                 "except RuntimeError as e:\n"
                 "    assert 'modified by an inplace operation' in str(e), str(e)\n"
                 "# P1 #2: Pre-bound capture with fresh q + q.add_(1) + captured mul succeeds on Replay #1\n"
-                "gAdd = torch.cuda.CUDAGraph(); bAdd, eAdd = gAdd.capture_begin, gAdd.capture_end\n"
                 "x1.fill_(1.0)\n"
                 "pAdd = torch.ones((1, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)\n"
                 "with torch.cuda.stream(s):\n"
@@ -5284,9 +5284,9 @@ def test_r12_p0_p1_hardening_regression_cuda(monkeypatch):
         torch.cuda.synchronize()
         with torch.cuda.graph(g_w6, stream=s_cg):
             x_c6.copy_(twos_c6)
+        x_c6.fill_(1.0)
         with torch.cuda.graph(g_f6, stream=s_cg):
             y_c6 = sm90.sm90_mxfp8_linear_fn(x_c6, w_c6)
-        x_c6.fill_(1.0)
         g_f6.replay()
         torch.cuda.synchronize()
         loss_c6 = y_c6.sum()
@@ -5345,11 +5345,39 @@ def test_r12_p0_p1_hardening_regression_cuda(monkeypatch):
         x_p3.fill_(2.0)
         g_p3.replay()
         torch.cuda.synchronize()
-        loss_p3_d.backward()
+        loss_p3_d.backward(retain_graph=True)
         assert w_p3_d.grad is not None and (w_p3_d.grad == 1.0).all(), f"P1 #3 bad grad: {w_p3_d.grad[0, :4]}"
+        # Retain-graph Replay #3 must NOT discard snapshot; 2nd backward accumulates to 2.0, then Replay #4 releases
+        x_p3.fill_(3.0)
+        g_p3.replay()
+        torch.cuda.synchronize()
+        loss_p3_d.backward()
+        assert (w_p3_d.grad == 2.0).all(), f"P1 #3 retain_graph bad grad: {w_p3_d.grad[0, :4]}"
+        g_p3.replay()
+        torch.cuda.synchronize()
     finally:
         g_p3.reset()
         del g_p3
+
+    # Dedup hit verification: sibling linear projections inside sm90_act_qd_dedup_scope quantize x ONCE
+    x_dd = torch.randn((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    wq_dd = torch.randn((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    wk_dd = torch.randn((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    qd_calls = [0]
+    orig_qd_row = sm90.quant_dequant_1x32_row_bf16
+
+    def _counting_qd_row(*args, **kwargs):
+        qd_calls[0] += 1
+        return orig_qd_row(*args, **kwargs)
+
+    monkeypatch.setattr(sm90, "quant_dequant_1x32_row_bf16", _counting_qd_row)
+    try:
+        with sm90.sm90_act_qd_dedup_scope(x_dd):
+            _ = sm90.sm90_mxfp8_linear_fn(x_dd, wq_dd)
+            _ = sm90.sm90_mxfp8_linear_fn(x_dd, wk_dd)
+        assert qd_calls[0] == 1, f"Expected 1 deduped quant_dequant_1x32_row_bf16 call, got {qd_calls[0]}"
+    finally:
+        monkeypatch.setattr(sm90, "quant_dequant_1x32_row_bf16", orig_qd_row)
 
     # P1 #6: Higher-order differentiation (create_graph=True) on unquantized FP32 fallback without mutating precision
     prev_prec = torch.get_float32_matmul_precision()
