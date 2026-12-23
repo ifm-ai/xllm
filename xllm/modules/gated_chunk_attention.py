@@ -69,6 +69,7 @@ class GatedChunkAttention(nn.Module):
         timenorm_num_groups: Optional[int] = None,
         timenorm_beta1: float = 0.999,
         timenorm_beta2: float = 0.9999,
+        timenorm_sgc: Optional[float] = None,
         timenorm_backend: str = 'lookback',
         timenorm_eps: float = 1e-5,
         rmsnorm_eps: float = 1e-6,
@@ -123,7 +124,7 @@ class GatedChunkAttention(nn.Module):
         self.timenorm = TimestepDecayNorm(
             mdim, timenorm_num_groups, timenorm_beta1, timenorm_beta2,
             eps=timenorm_eps * stream_eps_scale, backend=timenorm_backend,
-            memory_efficient=memory_efficient_norm
+            memory_efficient=memory_efficient_norm, surprise_gain_control=timenorm_sgc
         )
 
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)

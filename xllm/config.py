@@ -200,7 +200,7 @@ class ModelConf(Config):
     moe_router_type: str = "topk"  # Router of the MoE: topk or dynamic
     num_values: int = 0  # Num of value projections available for routing to in MoVA. 0 means MoVA off. Requires using MoE as well when using MoVA.
     num_activated_values: int = 0  # Num of activated value projections per token (top-k) in MoVA
-    mova_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected experts. None means no scaling
+    mova_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected values. None means no scaling
     mova_backend: str = 'torch'  # sequential, nested, torch, or te
     num_experts: int = 0  # Num of experts to be routed in each MoE layer (not counting shared experts). 0 means using dense FFN
     num_activated_experts: int = 0  # Num of activated experts per token (top-k)
@@ -236,6 +236,7 @@ class ModelConf(Config):
     timenorm_num_groups: int = 32  # Num of groups of features used in timestep decay normalization in Gekko.
     timenorm_beta1: float = 0.999  # Used in timestep decay normalization.
     timenorm_beta2: float = 0.9999  # Used in timestep decay normalization.
+    timenorm_sgc: Optional[float] = None  # surprise gain control in timestep decay normalization
     timenorm_backend: str = 'lookback'  # cub or lookback
     layernorm_num_groups: int = 1  # Num of groups of features in LayerNorm/RMSNorm.
     memory_efficient_norm: bool = False  # Whether to use norm output for backward to save activation memory. Unsupported by 'cub' timestep norm backend.

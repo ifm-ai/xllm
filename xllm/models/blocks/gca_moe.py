@@ -57,6 +57,7 @@ class GekkoMoEBlock(nn.Module):
             timenorm_num_groups=cfg.timenorm_num_groups,
             timenorm_beta1=cfg.timenorm_beta1,
             timenorm_beta2=cfg.timenorm_beta2,
+            timenorm_sgc=cfg.timenorm_sgc,
             timenorm_backend=cfg.timenorm_backend,
             timenorm_eps=cfg.timenorm_eps,
             rmsnorm_eps=cfg.rmsnorm_eps,
