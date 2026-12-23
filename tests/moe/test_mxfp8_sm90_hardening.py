@@ -2861,8 +2861,8 @@ def test_r6_overlap_wgmma_ad_fallback_tf32_and_empty_sf_hardening(monkeypatch):
             f"TF32 truncated 1+2^-12 in grouped fallback: got {y_tf[0, 0].item()}"
         )
     finally:
-        torch.set_float32_matmul_precision(prev_prec)
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+        torch.set_float32_matmul_precision(prev_prec)
 
     # P1 #18 & P2 nit: Full empty packed SF shape validation & early pack_sf_128x4 out check
     q_em = torch.empty((2, 0, 32), device=dev, dtype=torch.uint8).view(torch.float8_e4m3fn)
@@ -3035,8 +3035,13 @@ def test_r7_p0_p1_p2_hardening_regression_cuda(monkeypatch):
     finally:
         sys.meta_path.remove(finder)
         sys.modules.pop(fake_mod_name, None)
+        import xllm.modules.moe as _moe_pkg
         if old_sys_mod is not None:
             sys.modules[fake_mod_name] = old_sys_mod
+            setattr(_moe_pkg, "mxfp8_sm90_wgmma", old_sys_mod)
+        else:
+            if hasattr(_moe_pkg, "mxfp8_sm90_wgmma"):
+                delattr(_moe_pkg, "mxfp8_sm90_wgmma")
         sm90._WGMMA_BACKEND_HOOKS.clear()
         sm90._WGMMA_BACKEND_HOOKS.update(old_hooks)
         sm90._WGMMA_BACKEND_CAPS.clear()
@@ -3301,8 +3306,8 @@ def test_r7_p0_p1_p2_hardening_regression_cuda(monkeypatch):
         )
         assert y_med.shape == (1, 31) and torch.get_float32_matmul_precision() == "medium"
     finally:
-        torch.set_float32_matmul_precision(prev_prec)
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+        torch.set_float32_matmul_precision(prev_prec)
 
     # P1 #12, #13 & 16B output-pitch guard: non-16B pitch falls back cleanly under torch & quack, and 4B-offset FP32 out succeeds
     monkeypatch.setenv("XLLM_SM90_MXFP8_GROUPED_BACKEND", "torch")
@@ -3513,6 +3518,434 @@ def test_r7_p0_p1_p2_hardening_regression_cuda(monkeypatch):
     finally:
         g_2l.reset()
         del g_2l
+
+
+@pytest.mark.skipif(not _is_supported_cuda_gpu(), reason="requires CUDA GPU with CC >= 8.9")
+def test_r8_p0_p1_hardening_regression_cuda(monkeypatch, tmp_path):
+    """Comprehensive regression suite covering all R8 P0 #1-#3, P1 #1-#14, and saved-tensor replay guards."""
+    import gc
+    import threading
+    import weakref
+    import triton
+    import triton.language as tl
+    import triton.knobs as _t_knobs
+
+    dev = torch.device("cuda:0")
+    s_cg = torch.cuda.Stream(device=dev)
+
+    # P0 #1: Direct 1x32 linear and grouped-linear .apply reject non-block-sized N (e.g. N=1)
+    x_p01 = torch.ones((1, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    w_p01 = torch.ones((1, 32), device=dev, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="divisible by 32"):
+        sm90._Sm90Mxfp8LinearFunc.apply(x_p01, w_p01, x_p01, False, False)
+    wg_p01 = torch.ones((1, 1, 32), device=dev, dtype=torch.bfloat16)
+    cu_p01 = torch.tensor([0, 1], device=dev, dtype=torch.int32)
+    with pytest.raises(ValueError, match="divisible by 32"):
+        sm90._Sm90Mxfp8GroupedLinearFunc.apply(x_p01, wg_p01, cu_p01, False, False, 0)
+
+    # P0 #2: Untrusted _cu_blks is ignored on quant_dequant_varlen_k_bf16 & fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16
+    x_p02 = torch.ones((2, 1), device=dev, dtype=torch.bfloat16)
+    cu_p02 = torch.tensor([0, 1, 2], device=dev, dtype=torch.int32)
+    bad_blks_zero = torch.zeros((3,), device=dev, dtype=torch.int32)
+    bad_blks_short = torch.zeros((1,), device=dev, dtype=torch.int32)
+    y_p02_a = sm90.quant_dequant_varlen_k_bf16(x_p02, cu_p02, _cu_blks=bad_blks_zero)
+    y_p02_b = sm90.quant_dequant_varlen_k_bf16(x_p02, cu_p02, _cu_blks=bad_blks_short)
+    assert torch.equal(y_p02_a, torch.ones_like(x_p02))
+    assert torch.equal(y_p02_b, torch.ones_like(x_p02))
+    g13_p02 = torch.ones((2, 64), device=dev, dtype=torch.bfloat16)
+    dh_p02 = torch.ones((2, 32), device=dev, dtype=torch.bfloat16)
+    h_ref, dgc_ref, dgr_ref = sm90.fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(g13_p02, dh_p02, cu_p02)
+    h_bad, dgc_bad, dgr_bad = sm90.fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(
+        g13_p02, dh_p02, cu_p02, _cu_blks=bad_blks_zero
+    )
+    assert torch.equal(h_bad, h_ref) and torch.equal(dgc_bad, dgc_ref) and torch.equal(dgr_bad, dgr_ref)
+
+    # P0 #3 & P1 #11: In-place tile_scales update invalidates cached packed scales, and malformed primary tile_scales rejected
+    q_p03 = torch.full((32, 32), 0x38, device=dev, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    ts_p03 = torch.full((1, 1), 127, device=dev, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    w_p03_init = sm90.MXFP8Weight32x32(qdata=q_p03, tile_scales=ts_p03)
+    w_p03 = sm90.MXFP8Weight32x32(
+        qdata=q_p03,
+        tile_scales=ts_p03,
+        fprop_sf_packed=w_p03_init.fprop_scale(),
+        dgrad_sf_packed=w_p03_init.dgrad_scale(),
+    )
+    assert sm90.unpack_sf_128x4(w_p03.fprop_scale(), 32, 1).view(torch.uint8)[0, 0].item() == 127
+    ts_p03.view(torch.uint8).fill_(128)
+    assert (w_p03.dequantize() == 2.0).all()
+    assert (sm90.unpack_sf_128x4(w_p03.fprop_scale(), 32, 1).view(torch.uint8) == 128).all()
+    assert (sm90.unpack_sf_128x4(w_p03.dgrad_scale(), 32, 1).view(torch.uint8) == 128).all()
+    w_bad_ts_fp = sm90.MXFP8Weight32x32(
+        qdata=torch.full((64, 32), 0x38, device=dev, dtype=torch.uint8).view(torch.float8_e4m3fn),
+        tile_scales=torch.full((1, 1), 127, device=dev, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+    )
+    with pytest.raises(ValueError, match="tile_scales shape"):
+        w_bad_ts_fp.fprop_scale()
+    w_bad_ts_dg = sm90.MXFP8Weight32x32(
+        qdata=torch.full((32, 64), 0x38, device=dev, dtype=torch.uint8).view(torch.float8_e4m3fn),
+        tile_scales=torch.full((1, 1), 127, device=dev, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+    )
+    with pytest.raises(ValueError, match="tile_scales shape"):
+        w_bad_ts_dg.dgrad_scale()
+
+    # P1 #1: Captured in-place op y1.add_(0) between chained layers succeeds on Replay #1 backward, fails on Replay #2
+    x_p1 = torch.ones((1, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    w1_p1 = torch.ones((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    w2_p1 = torch.ones((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    with torch.cuda.stream(s_cg):
+        _t1 = sm90.sm90_mxfp8_linear_fn(x_p1, w1_p1)
+        _ = sm90.sm90_mxfp8_linear_fn(_t1, w2_p1)
+    torch.cuda.synchronize()
+    g_p1 = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(g_p1, stream=s_cg):
+            y1_p1 = sm90.sm90_mxfp8_linear_fn(x_p1, w1_p1)
+            with torch.no_grad():
+                y1_p1.add_(0)
+            y2_p1 = sm90.sm90_mxfp8_linear_fn(y1_p1, w2_p1)
+        g_p1.replay()
+        torch.cuda.synchronize()
+        y2_p1.sum().backward()
+        assert x_p1.grad is not None and w1_p1.grad is not None and w2_p1.grad is not None
+        p_p1 = torch.ones_like(y2_p1, requires_grad=True)
+        loss_p1 = (p_p1 * y2_p1).sum()
+        g_p1.replay()
+        torch.cuda.synchronize()
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_p1.backward()
+    finally:
+        g_p1.reset()
+        del g_p1
+
+    # P1 #2: Live CUDA group_sizes mutated between Replay #1 (loss = y.sum()) and Replay #2 trips saved-tensor version check
+    x_p2 = torch.ones((1, 32), device=dev, dtype=torch.bfloat16)
+    w_p2 = torch.ones((2, 32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    gs_p2 = torch.tensor([1, 0], device=dev, dtype=torch.int32)
+    with torch.cuda.stream(s_cg):
+        _ = sm90.sm90_mxfp8_grouped_linear_fn(x_p2, w_p2, gs_p2)
+    torch.cuda.synchronize()
+    g_p2 = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(g_p2, stream=s_cg):
+            y_p2 = sm90.sm90_mxfp8_grouped_linear_fn(x_p2, w_p2, gs_p2)
+        g_p2.replay()
+        torch.cuda.synchronize()
+        loss_p2 = y_p2.sum()
+        gs_p2.copy_(torch.tensor([0, 1], device=dev, dtype=torch.int32))
+        g_p2.replay()
+        torch.cuda.synchronize()
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_p2.backward()
+    finally:
+        g_p2.reset()
+        del g_p2
+
+    # Extra saved-tensor replay check: non-contiguous x_c saved inside captured linear trips on Replay #2 even for y.sum()
+    x_nc_base = torch.ones((1, 64), device=dev, dtype=torch.bfloat16)
+    x_nc = x_nc_base[:, ::2]
+    w_nc = torch.ones((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    with torch.cuda.stream(s_cg):
+        _ = sm90.sm90_mxfp8_linear_fn(x_nc, w_nc)
+    torch.cuda.synchronize()
+    g_nc = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(g_nc, stream=s_cg):
+            y_nc = sm90.sm90_mxfp8_linear_fn(x_nc, w_nc)
+        g_nc.replay()
+        torch.cuda.synchronize()
+        loss_nc = y_nc.sum()
+        x_nc_base.fill_(2.0)
+        g_nc.replay()
+        torch.cuda.synchronize()
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_nc.backward()
+    finally:
+        g_nc.reset()
+        del g_nc
+
+    # P1 #3: Both grouped wgrad APIs classify caller-owned contiguous out as non-fresh (bumps on Replay #1)
+    lhs_p3 = torch.ones((1, 1), device=dev, dtype=torch.bfloat16)
+    rhs_p3 = torch.ones((1, 1), device=dev, dtype=torch.bfloat16)
+    cu_p3 = torch.tensor([0, 1], device=dev, dtype=torch.int32)
+    out_p3_hp = torch.zeros((1, 1, 1), device=dev, dtype=torch.float32)
+    qa_p3, sfa_p3 = sm90.quantize_varlen_k_packed_sm90(lhs_p3, cu_p3)
+    qb_p3, sfb_p3 = sm90.quantize_varlen_k_packed_sm90(rhs_p3, cu_p3)
+    out_p3_pk = torch.zeros((1, 1, 1), device=dev, dtype=torch.float32)
+    with torch.cuda.stream(s_cg):
+        _ = sm90.sm90_mxfp8_grouped_gemm_wgrad_hp(lhs_p3, rhs_p3, cu_p3, out_dtype=torch.float32, out=out_p3_hp.clone())
+        _ = sm90.sm90_mxfp8_grouped_gemm_wgrad(qa_p3, sfa_p3, qb_p3, sfb_p3, cu_p3, out_dtype=torch.float32, out=out_p3_pk.clone())
+    torch.cuda.synchronize()
+    g_p3 = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(g_p3, stream=s_cg):
+            sm90.sm90_mxfp8_grouped_gemm_wgrad_hp(lhs_p3, rhs_p3, cu_p3, out_dtype=torch.float32, out=out_p3_hp)
+            sm90.sm90_mxfp8_grouped_gemm_wgrad(qa_p3, sfa_p3, qb_p3, sfb_p3, cu_p3, out_dtype=torch.float32, out=out_p3_pk)
+        v_hp0 = out_p3_hp._version
+        v_pk0 = out_p3_pk._version
+        p_hp = torch.ones_like(out_p3_hp, requires_grad=True)
+        p_pk = torch.ones_like(out_p3_pk, requires_grad=True)
+        loss_hp = (p_hp * out_p3_hp).sum()
+        loss_pk = (p_pk * out_p3_pk).sum()
+        g_p3.replay()
+        torch.cuda.synchronize()
+        assert out_p3_hp._version > v_hp0 and out_p3_pk._version > v_pk0
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_hp.backward()
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_pk.backward()
+    finally:
+        g_p3.reset()
+        del g_p3
+
+    # P1 #4: Native wgmma hook returning wrapper-allocated fresh out works on Replay #1 backward, bumps on Replay #2
+    old_h4 = dict(sm90._WGMMA_BACKEND_HOOKS)
+    old_c4 = dict(sm90._WGMMA_BACKEND_CAPS)
+    old_r4 = dict(sm90._WGMMA_BACKEND_REGISTRY)
+    g_p4 = torch.cuda.CUDAGraph()
+    try:
+        monkeypatch.setenv("XLLM_SM90_MXFP8_GEMM_BACKEND", "wgmma")
+        sm90.register_sm90_wgmma_backend(
+            fwd=lambda *a, **kw: kw["out"].fill_(1.0),
+            dgrad=lambda *a, **kw: kw["out"].fill_(2.0),
+            supports_capability=lambda cap: True,
+        )
+        cu_p4 = torch.tensor([0, 2], device=dev, dtype=torch.int32)
+        aq_p4, asf_p4 = sm90.quantize_varlen_m_packed_sm90(torch.ones((2, 32), device=dev, dtype=torch.bfloat16), cu_p4)
+        w_p4 = sm90.quantize_mxfp8_weight_32x32(torch.ones((1, 32, 32), device=dev, dtype=torch.bfloat16))
+        with torch.cuda.stream(s_cg):
+            _ = sm90.sm90_mxfp8_grouped_gemm_fwd(aq_p4, asf_p4, w_p4, cu_p4, out_dtype=torch.float32)
+            _ = sm90.sm90_mxfp8_grouped_gemm_dgrad(aq_p4, asf_p4, w_p4, cu_p4, out_dtype=torch.float32)
+        torch.cuda.synchronize()
+        p_f4 = torch.ones((2, 32), device=dev, dtype=torch.float32, requires_grad=True)
+        p_d4 = torch.ones((2, 32), device=dev, dtype=torch.float32, requires_grad=True)
+        with torch.cuda.graph(g_p4, stream=s_cg):
+            rf4 = sm90.sm90_mxfp8_grouped_gemm_fwd(aq_p4, asf_p4, w_p4, cu_p4, out_dtype=torch.float32)
+            rd4 = sm90.sm90_mxfp8_grouped_gemm_dgrad(aq_p4, asf_p4, w_p4, cu_p4, out_dtype=torch.float32)
+            loss_f4 = (p_f4 * rf4).sum()
+            loss_d4 = (p_d4 * rd4).sum()
+        g_p4.replay()
+        torch.cuda.synchronize()
+        loss_f4.backward()
+        loss_d4.backward()
+        assert p_f4.grad is not None and (p_f4.grad == 1.0).all()
+        assert p_d4.grad is not None and (p_d4.grad == 2.0).all()
+        p_f4b = torch.ones((2, 32), device=dev, dtype=torch.float32, requires_grad=True)
+        loss_f4b = (p_f4b * rf4).sum()
+        g_p4.replay()
+        torch.cuda.synchronize()
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_f4b.backward()
+    finally:
+        g_p4.reset()
+        del g_p4
+        sm90._WGMMA_BACKEND_HOOKS.clear()
+        sm90._WGMMA_BACKEND_HOOKS.update(old_h4)
+        sm90._WGMMA_BACKEND_CAPS.clear()
+        sm90._WGMMA_BACKEND_CAPS.update(old_c4)
+        sm90._WGMMA_BACKEND_REGISTRY.clear()
+        sm90._WGMMA_BACKEND_REGISTRY.update(old_r4)
+        monkeypatch.delenv("XLLM_SM90_MXFP8_GEMM_BACKEND", raising=False)
+
+    # P1 #5: Rank-1 dbias is dy does NOT mutate dy._version during captured autograd.grad
+    x_p5 = torch.ones((32,), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    w_p5 = torch.ones((32, 32), device=dev, dtype=torch.bfloat16)
+    b_p5 = torch.ones((32,), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    dy_p5 = torch.ones((32,), device=dev, dtype=torch.bfloat16)
+    with torch.cuda.stream(s_cg):
+        _y5w = sm90.sm90_mxfp8_linear_fn(x_p5, w_p5, b_p5)
+        _ = torch.autograd.grad(_y5w, (x_p5, b_p5), dy_p5)
+    torch.cuda.synchronize()
+    p_p5 = torch.ones((32,), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    eager_loss_p5 = (p_p5 * dy_p5).sum()
+    v_dy5 = dy_p5._version
+    g_p5 = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(g_p5, stream=s_cg):
+            y_p5 = sm90.sm90_mxfp8_linear_fn(x_p5, w_p5, b_p5)
+            dx_p5, db_p5 = torch.autograd.grad(y_p5, (x_p5, b_p5), dy_p5)
+        assert dy_p5._version == v_dy5
+        g_p5.replay()
+        torch.cuda.synchronize()
+        assert dy_p5._version == v_dy5
+        eager_loss_p5.backward()
+        assert p_p5.grad is not None
+    finally:
+        g_p5.reset()
+        del g_p5
+
+    # P1 #6: Cross-thread relaxed capture does NOT retain strong graph ref on idle initiating thread A
+    s_p6 = torch.cuda.Stream(device=dev)
+    ev_p6_beg = threading.Event()
+    ev_p6_end = threading.Event()
+    ev_p6_rel = threading.Event()
+    p6_errs: list[BaseException] = []
+    g_p6_box: list[Any] = [torch.cuda.CUDAGraph()]
+    g_p6_ref = weakref.ref(g_p6_box[0])
+
+    def _p6_thread_a():
+        try:
+            torch.cuda.set_device(dev)
+            with torch.cuda.stream(s_p6):
+                g_p6_box[0].capture_begin(capture_error_mode="relaxed")
+            ev_p6_beg.set()
+            assert ev_p6_rel.wait(timeout=10.0)
+        except BaseException as exc:
+            p6_errs.append(exc)
+            ev_p6_beg.set()
+
+    def _p6_thread_b():
+        try:
+            torch.cuda.set_device(dev)
+            assert ev_p6_beg.wait(timeout=5.0)
+            with torch.cuda.stream(s_p6):
+                g_p6_box[0].capture_end()
+            g_p6_box[0].reset()
+            ev_p6_end.set()
+        except BaseException as exc:
+            p6_errs.append(exc)
+            ev_p6_end.set()
+
+    t_p6a = threading.Thread(target=_p6_thread_a)
+    t_p6b = threading.Thread(target=_p6_thread_b)
+    t_p6a.start()
+    t_p6b.start()
+    try:
+        assert ev_p6_end.wait(timeout=5.0)
+        t_p6b.join(timeout=5.0)
+        g_p6_box.clear()
+        gc.collect()
+        assert g_p6_ref() is None, "Initiating idle worker thread A retained strong reference to ended CUDAGraph"
+    finally:
+        ev_p6_rel.set()
+        t_p6a.join(timeout=5.0)
+        t_p6b.join(timeout=5.0)
+    assert p6_errs == []
+
+    # P1 #7: Rejected g.capture_end(unexpected=True) and g.reset(unexpected=True) preserve replay tracking
+    out_p7 = torch.ones((1, 4, 4), device=dev, dtype=torch.float32)
+    cu_p7 = torch.tensor([0, 0], device=dev, dtype=torch.int32)
+    with torch.cuda.stream(s_cg):
+        sm90.zero_empty_groups_triton(out_p7, cu_p7)
+    torch.cuda.synchronize()
+    g_p7 = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(s_cg):
+            g_p7.capture_begin()
+            with pytest.raises(TypeError):
+                g_p7.capture_end(unexpected=True)
+            sm90.zero_empty_groups_triton(out_p7, cu_p7)
+            g_p7.capture_end()
+        with pytest.raises(TypeError):
+            g_p7.reset(unexpected=True)
+        out_p7.fill_(1.0)
+        p_p7 = torch.ones_like(out_p7, requires_grad=True)
+        loss_p7 = (p_p7 * out_p7).sum()
+        g_p7.replay()
+        torch.cuda.synchronize()
+        assert (out_p7 == 0.0).all()
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_p7.backward()
+    finally:
+        g_p7.reset()
+        del g_p7
+
+    # P1 #8: Re-entering the same sm90_act_qd_dedup_scope() context cleans up BOTH inner and outer scopes
+    ctx_p8 = sm90.sm90_act_qd_dedup_scope()
+    with ctx_p8:
+        with ctx_p8:
+            assert len(sm90._SM90_ACT_QD_ACTIVE_SCOPES) >= 2
+    assert len(sm90._SM90_ACT_QD_ACTIVE_SCOPES) == 0
+    assert not getattr(sm90._SM90_ACT_QD_TLS, "scopes", None)
+
+    # P1 #9 & #10: Non-wrapping modular overlap proofs accept alternating packed (q, sf) and injective 3D (L, L, L)
+    d_p9 = 32896
+    s_p9 = 2 * d_p9 + 1
+    buf_p9 = torch.empty((8 * d_p9 + 3,), device=dev, dtype=torch.uint8)
+    q_p9 = buf_p9.as_strided((4, d_p9), (s_p9, 2), 0).view(torch.float8_e4m3fn)
+    sf_p9 = buf_p9.as_strided((1, 1, d_p9 // 128, 32, 4, 4), (0, 0, 256, 8, s_p9, 2), 1).view(torch.float8_e8m0fnu)
+    assert sm90._tensors_overlap_bytes_exact(q_p9, sf_p9) is False
+    x_p9 = torch.ones((4, d_p9), device=dev, dtype=torch.bfloat16)
+    q_out_p9, sf_out_p9 = sm90.quantize_varlen_m_packed_sm90(
+        x_p9, torch.tensor([0, 4], device=dev, dtype=torch.int32), out=(q_p9, sf_p9)
+    )
+    assert q_out_p9 is q_p9 and sf_out_p9 is sf_p9
+    del buf_p9, x_p9
+
+    l_p10 = 513
+    s_p10 = l_p10 * l_p10 + 1
+    t_p10 = torch.empty_strided((l_p10, l_p10, l_p10), (s_p10, s_p10 + 1, s_p10 + l_p10), device="meta")
+    assert sm90._tensor_has_internal_overlap(t_p10) is False
+
+    # P1 #12: Fast-launch cache hit honors Triton's changed-global check (raises RuntimeError like JITFunction.run)
+    import importlib.util
+
+    p12_src = tmp_path / "_p12_global_kernel.py"
+    p12_src.write_text(
+        "import triton\n"
+        "import triton.language as tl\n"
+        "V_P12 = tl.constexpr(1)\n"
+        "@triton.jit\n"
+        "def _p12_store_k(p):\n"
+        "    tl.store(p, V_P12)\n"
+    )
+    p12_spec = importlib.util.spec_from_file_location("_p12_global_kernel", p12_src)
+    assert p12_spec is not None and p12_spec.loader is not None
+    p12_mod = importlib.util.module_from_spec(p12_spec)
+    p12_spec.loader.exec_module(p12_mod)
+    k_p12 = p12_mod._p12_store_k
+    out_p12 = torch.zeros((1,), device=dev, dtype=torch.int32)
+    ck_p12 = (id(k_p12), dev.index, out_p12.dtype)
+    try:
+        sm90._triton_launch_1d(k_p12, 1, dev, ck_p12, (out_p12,), {"num_warps": 1})
+        assert out_p12.item() == 1
+        p12_mod.V_P12 = tl.constexpr(2)
+        with pytest.raises(RuntimeError, match="Global variable V_P12 has changed"):
+            sm90._triton_launch_1d(k_p12, 1, dev, ck_p12, (out_p12,), {"num_warps": 1})
+    finally:
+        sm90._TRITON_FAST_CACHE.pop(ck_p12, None)
+
+    # P1 #13: Callable recorder hook with `.calls = []` is treated as active on cache hits
+    _ = sm90.quant_dequant_1x32_row_bf16(torch.ones((1, 32), device=dev, dtype=torch.bfloat16))
+
+    class _CallableHookWithCalls:
+        def __init__(self):
+            self.calls: list[Any] = []
+
+        def __call__(self, meta):
+            self.calls.append(meta)
+
+    rec_hook = _CallableHookWithCalls()
+    prev_enter_hook = _t_knobs.runtime.launch_enter_hook
+    _t_knobs.runtime.launch_enter_hook = rec_hook
+    try:
+        _ = sm90.quant_dequant_1x32_row_bf16(torch.ones((1, 32), device=dev, dtype=torch.bfloat16))
+        assert len(rec_hook.calls) >= 1, "Callable launch_enter_hook with `.calls=[]` was skipped on cache hit"
+    finally:
+        _t_knobs.runtime.launch_enter_hook = prev_enter_hook
+
+    # P1 #14: PyTorch CUDA fallback in quantize_mxfp8_weight_32x32 records replay version tracking
+    w_p14 = torch.ones((32, 32), device=dev, dtype=torch.bfloat16)
+    monkeypatch.setattr(sm90, "triton", None)
+    g_p14 = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(s_cg):
+            _ = sm90.quantize_mxfp8_weight_32x32(w_p14)
+        torch.cuda.synchronize()
+        with torch.cuda.graph(g_p14, stream=s_cg):
+            wq_p14 = sm90.quantize_mxfp8_weight_32x32(w_p14)
+        g_p14.replay()
+        torch.cuda.synchronize()
+        vq0 = wq_p14.qdata._version
+        vs0 = wq_p14.tile_scales._version
+        w_p14.zero_()
+        g_p14.replay()
+        torch.cuda.synchronize()
+        assert wq_p14.qdata._version > vq0 and wq_p14.tile_scales._version > vs0
+    finally:
+        g_p14.reset()
+        del g_p14
+        monkeypatch.undo()
+
 
 
 
