@@ -92,7 +92,7 @@ class GCABlockFunction(torch.autograd.Function):
         timenorm_backend: str,
         wq: torch.Tensor,  # (s/MP, d)
         wk: torch.Tensor,  # (s/MP)
-        wv: torch.Tensor,  # (v/MP, d)
+        wv: torch.Tensor,  # (v, d/MP)
         bv: Optional[torch.Tensor],  # (v/MP)
         wr: torch.Tensor,  # (v/MP, d)
         br: Optional[torch.Tensor],  # (v/MP)
@@ -188,8 +188,8 @@ class GCABlockFunction(torch.autograd.Function):
             conv_state_k, conv_state_v = None, None
             handle_conv_k, handle_conv_v = None, None
 
-        # B x L x D
-        mx, tsn_count, tsn_mean, tsn_var, _, _ = timenorm_fwd(
+        # B x L x D/MP
+        mx_local, tsn_count, tsn_mean, tsn_var, _, _ = timenorm_fwd(
             x, bos_mask_curr, prev_count, prev_mean, prev_var, timenorm_w, timenorm_b,
             timenorm_local_groups, timenorm_beta1, timenorm_beta2, timenorm_eps, timenorm_backend
         )
@@ -201,7 +201,13 @@ class GCABlockFunction(torch.autograd.Function):
             handle1 = None
             handle2 = None
 
-        mx, _ = all_gather(mx, parallel_region='model', async_op=False)
+        # B x L x E/MP (wv is RowParallelLinear: D/MP -> V -> reduce_scatter to V/MP)
+        xv, _ = reduce_scatter(F.linear(mx_local, wv), parallel_region='model', async_op=False)
+        if bv is not None:
+            xv = xv + bv
+
+        mx, _ = all_gather(mx_local, parallel_region='model', async_op=False)
+        del mx_local
 
         # start to recv prev tensors for conv_q & awk
         if recv_from_prev:
@@ -216,8 +222,6 @@ class GCABlockFunction(torch.autograd.Function):
             handle_memory = None
             handle_lnt = None
 
-        # B x L x E
-        xv = F.linear(mx, wv, bv)
         if handle_conv_v is not None:
             handle_conv_v.wait()
         xv_, final_conv_state_v, _ = causal_conv1d_fwd(
@@ -420,7 +424,7 @@ class GCABlockFunction(torch.autograd.Function):
             timenorm_b,  # (d/MP)
             wq,  # (z/MP, d)
             wk,  # (z/MP)
-            wv,  # (v/MP, d)
+            wv,  # (v, d/MP)
             bv,  # (v/MP)
             wr,  # (v/MP, d)
             br,  # (v/MP)
@@ -509,7 +513,7 @@ class GCABlockFunction(torch.autograd.Function):
             timenorm_b,  # (d/MP)
             wq,  # (z/MP, d)
             wk,  # (z/MP)
-            wv,  # (v/MP, d)
+            wv,  # (v, d/MP)
             bv,  # (v/MP)
             wr,  # (v/MP, d)
             br,  # (v/MP)
@@ -612,8 +616,8 @@ class GCABlockFunction(torch.autograd.Function):
         out_grad, handle_out = all_gather(out_grad, parallel_region='model', async_op=True)
 
         # recompute mx
-        # B x L x D
-        mx, tsn_count, tsn_mean, tsn_var, cummean, cumrstd = timenorm_fwd(
+        # B x L x D/MP
+        mx_local, tsn_count, tsn_mean, tsn_var, cummean, cumrstd = timenorm_fwd(
             x, bos_mask_curr, prev_count, prev_mean, prev_var, timenorm_w, timenorm_b,
             timenorm_local_groups, timenorm_beta1, timenorm_beta2, timenorm_eps, timenorm_backend
         )
@@ -635,7 +639,7 @@ class GCABlockFunction(torch.autograd.Function):
             out_grad = reshape_gathered_tensor_along_specific_dim(out_grad, gather_dim=2)
 
         # gather mx
-        mx, handle_mx = all_gather(mx, parallel_region='model', async_op=True)
+        mx, handle_mx = all_gather(mx_local, parallel_region='model', async_op=True)
 
         out_grad = rearrange(out_grad, 'b l d -> (b l) d')
         xo_grad, fc1_w_grad, fc2_w_grad, fc3_w_grad, ffn_norm_w_grad, ffn_norm_b_grad = swiglu_backward(
@@ -667,7 +671,9 @@ class GCABlockFunction(torch.autograd.Function):
         # recompute kv
         if xv is None:
             assert xk is None
-            xv = F.linear(mx, wv, bv)
+            xv, _ = reduce_scatter(F.linear(mx_local, wv), parallel_region='model', async_op=False)
+            if bv is not None:
+                xv = xv + bv
             xk = F.linear(mx, wk, None)
         xv_, _, _ = causal_conv1d_fwd(
             xv, v_conv_w, None, conv_state_v, bos_mask_curr, False, 'silu',
@@ -951,31 +957,39 @@ class GCABlockFunction(torch.autograd.Function):
             mean_var_grad = None
             handle_tsn = None
 
-        # mx grad from qk
+        # bv grad is local (V/MP) before all-gathering xv_grad across TP
+        bv_grad = None if bv is None else xv_grad.flatten(end_dim=-2).sum(dim=0)
+        # wv is RowParallelLinear (parallel_output=True): gather xv_grad (B x L x V/MP -> B x L x V)
+        xv_grad, handle_xv = all_gather(xv_grad, parallel_region='model', async_op=True)
+
+        # mx grad from q, k, r (all take full gathered mx -> reduce_scatter to B x L x D/MP)
         xq_grad = rearrange(xq_grad, 'b l d -> (b l) d')
         xk_grad = rearrange(xk_grad, 'b l d -> (b l) d')
-        xv_grad = rearrange(xv_grad, 'b l d -> (b l) d')
         mx_grad = torch.addmm(mx_grad, xq_grad, wq, out=mx_grad)
         mx_grad = torch.addmm(mx_grad, xk_grad, wk, out=mx_grad)
-        mx_grad = torch.addmm(mx_grad, xv_grad, wv, out=mx_grad)
 
         # reduce mx grad
-        # B x L x D
+        # B x L x D -> B x L x D/MP
         mx_grad = rearrange(mx_grad, '(b l) d -> b l d', b=bsz)
+        if handle_xv is not None:
+            handle_xv.wait()
+            xv_grad = reshape_gathered_tensor_along_specific_dim(xv_grad, gather_dim=2)
         mx_grad, handle_mx = reduce_scatter(mx_grad, parallel_region='model', async_op=True)
 
         # grads for wo
         attn_flat = attn.flatten(end_dim=-2)
         wo_grad = xh_grad.flatten(end_dim=-2).t().matmul(attn_flat)
 
-        # grads for wk, wv & bv
+        # grads for wk, wv & input grad from wv (B x L x D/MP)
+        xv_grad = rearrange(xv_grad, 'b l d -> (b l) d')
         mx_flat = mx.flatten(end_dim=-2)
         wk_grad = torch.mm(xk_grad.t(), mx_flat)
-        wv_grad = torch.mm(xv_grad.t(), mx_flat)
-        bv_grad = None if bv is None else xv_grad.sum(dim=0)
+        wv_grad = torch.mm(xv_grad.t(), mx_local.flatten(end_dim=-2))
+        mx_v_grad = rearrange(torch.mm(xv_grad, wv), '(b l) d -> b l d', b=bsz)
 
         if handle_mx is not None:
             handle_mx.wait()
+        mx_grad = torch.add(mx_grad, mx_v_grad, out=mx_grad)
 
         if handle_tsn is not None:
             handle_tsn.wait()
