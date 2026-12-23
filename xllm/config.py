@@ -196,17 +196,23 @@ class ModelConf(Config):
     awm_orthogonal_update: bool = False  # Whether to apply orthogonal update when updating the memory in AWM
     apply_awm_gate: bool = False  # Whether to apply gating to AWM
     # MoE & MoVA
+    mova_router_type: str = "topk"  # Router of the MoVA: topk or dynamic
+    moe_router_type: str = "topk"  # Router of the MoE: topk or dynamic
     num_values: int = 0  # Num of value projections available for routing to in MoVA. 0 means MoVA off. Requires using MoE as well when using MoVA.
     num_activated_values: int = 0  # Num of activated value projections per token (top-k) in MoVA
+    mova_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected values. None means no scaling
     mova_backend: str = 'torch'  # sequential, nested, torch, or te
     num_experts: int = 0  # Num of experts to be routed in each MoE layer (not counting shared experts). 0 means using dense FFN
     num_activated_experts: int = 0  # Num of activated experts per token (top-k)
     num_shared_experts: int = 0  # Num of shared experts for each token, in addition to routed experts
     num_dense_layers: Optional[int] = None  # Number of initial dense layers. If None, defaults to 0 when MoE is enabled, otherwise to all layers.
     expert_inter_dim: int = 0  # Hidden dimension of the FFN in a single expert.
+    moe_latent_split: Optional[int] = None  # LatentMoE: routed experts run in a model_dim/split latent space, with split times the experts and top-k
     moe_router_score_func: str = 'sigmoid'  # sigmoid or softmax
-    moe_router_bias: bool = False  # Whether to include the router bias, only affects top-k selection.
+    moe_router_bias_update: Optional[str] = None  # Router bias update methods.
     moe_router_bias_update_rate: Optional[float] = None  # Update rate for the router bias during backprop
+    moe_router_bias_smebu_scaling_factor: Optional[float] = None  # SMEBU scaling factor
+    moe_router_bias_smebu_momentum: Optional[float] = None  # SMEBU momentum
     moe_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected experts. None means no scaling
     moe_expert_backend: str = 'torch'  # sequential, nested, torch, or te
     moe_permutation_backend: str = 'triton'  # Token permutation and unpermutation backend: torch or triton
@@ -230,6 +236,7 @@ class ModelConf(Config):
     timenorm_num_groups: int = 32  # Num of groups of features used in timestep decay normalization in Gekko.
     timenorm_beta1: float = 0.999  # Used in timestep decay normalization.
     timenorm_beta2: float = 0.9999  # Used in timestep decay normalization.
+    timenorm_sgc: Optional[float] = None  # surprise gain control in timestep decay normalization
     timenorm_backend: str = 'lookback'  # cub or lookback
     layernorm_num_groups: int = 1  # Num of groups of features in LayerNorm/RMSNorm.
     memory_efficient_norm: bool = False  # Whether to use norm output for backward to save activation memory. Unsupported by 'cub' timestep norm backend.
@@ -314,11 +321,25 @@ class ModelConf(Config):
             assert 0 < self.num_activated_experts <= self.num_experts
             assert self.num_dense_layers is None or self.num_dense_layers <= self.num_layers
             assert self.expert_inter_dim > 0
+            assert self.moe_router_type in ['topk', 'dynamic'], self.moe_router_type
+            assert self.mova_router_type in ['topk', 'dynamic'], self.mova_router_type
             assert self.moe_router_score_func in ['softmax', 'sigmoid']
-            if self.moe_router_bias:
+            if self.moe_router_type == 'dynamic' or self.mova_router_type == 'dynamic':
+                assert self.moe_router_bias_update == 'qb', 'dynamic routing requires QB'
+            if self.moe_router_bias_update is not None:
+                assert self.moe_router_bias_update in ["sign", "sign_ctr", "smebu", "qb"]
                 assert self.moe_router_bias_update_rate > 0.0, f"Invalid MoE router bias update rate: {self.moe_router_bias_update_rate}"
+                if self.moe_router_bias_update == "smebu":
+                    assert self.moe_router_bias_smebu_scaling_factor is not None
+                    assert self.moe_router_bias_smebu_momentum is not None
         else:
             assert self.num_dense_layers is None
+
+        if self.moe_latent_split is not None:
+            assert self.num_experts > 0, "LatentMoE requires routed experts."
+            assert isinstance(self.moe_latent_split, int) and self.moe_latent_split > 1
+            assert self.model_dim % self.moe_latent_split == 0
+            assert (self.model_dim // self.moe_latent_split) % self.layernorm_num_groups == 0
 
         assert self.timenorm_num_groups <= 256
 
