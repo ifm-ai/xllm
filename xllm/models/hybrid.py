@@ -197,7 +197,7 @@ class HybridModel(XLLModel):
             else:
                 streams, aux_loss, layer_cache = layer(*inputs)
 
-            health.record_activation(i, streams)
+            health.record_activation(i, streams, "post_ffn")
 
             if aux_loss is not None:
                 aux_loss_sum = aux_loss if aux_loss_sum is None else aux_loss_sum + aux_loss

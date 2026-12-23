@@ -113,6 +113,12 @@ def stats(metrics, prefix, names=("mean", "min", "max")):
     return [metrics[f"{prefix}/{name}"] for name in names]
 
 
+def record_layer(collector, layer_idx, x):
+    """Record x at both activation points of one layer, as its block and the layer loop do."""
+    for point in ("post_attention", "post_ffn"):
+        collector.record_activation(layer_idx, x, point)
+
+
 def make_layers_identity(model):
     # Zeroing each sublayer's output projection leaves only the residual, so every layer returns its input.
     with torch.no_grad():

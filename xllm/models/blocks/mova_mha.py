@@ -5,6 +5,7 @@ from torch import nn
 from xllm.modules import MoVAttention
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
+from xllm.metrics import health
 from xllm.models.fused_blocks import (
     TransformerMoVABlockFunction,
 )
@@ -174,6 +175,7 @@ class TransformerMoVABlock(nn.Module):
         streams, aux_loss_mova, cache = self.mova(
             streams, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache, moe_router_load_balancing_type
         )
+        health.record_activation(self.layer_id, streams, "post_attention")
         # MoE
         streams, aux_loss_moe = self.moe(streams, moe_router_load_balancing_type)
         aux_loss = None if aux_loss_mova is None else (aux_loss_mova + aux_loss_moe) * 0.5
