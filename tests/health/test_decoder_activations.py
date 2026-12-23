@@ -21,7 +21,11 @@ MOVA = dict(num_values=4, num_activated_values=2)  # MoVA layers carry an MoE to
 
 
 def _activations(metrics, layer_idx, point="post_ffn"):
-    return stats(metrics, f"activation_stats/layer_{layer_idx:03d}/{point}")
+    return stats(metrics, f"activation_stats/layer_{layer_idx:03d}/{point}", ("mean", "min", "max", "rms"))
+
+
+def _reference(x):
+    return [x.mean().item(), x.min().item(), x.max().item(), x.square().mean().sqrt().item()]
 
 
 def _layer_outputs(model, tokens=TOKENS):
@@ -32,7 +36,7 @@ def _layer_outputs(model, tokens=TOKENS):
         outputs = []
         for layer in model.layers:
             x, _, _ = layer(x, freqs_cis)
-            outputs.append([x.mean().item(), x.min().item(), x.max().item()])
+            outputs.append(_reference(x))
     return outputs
 
 
@@ -44,17 +48,17 @@ def _attention_outputs(model, tokens=TOKENS):
         outputs = []
         for layer in model.layers:
             y = (layer.mova(x, freqs_cis) if hasattr(layer, "mova") else layer.attention(x, freqs_cis))[0]
-            outputs.append([y.mean().item(), y.min().item(), y.max().item()])
+            outputs.append(_reference(y))
             x, _, _ = layer(x, freqs_cis)
     return outputs
 
 
-# Each case: embedding rows to set, input tokens, expected (mean, min, max) of the layer output.
+# Each case: embedding rows to set, input tokens, expected (mean, min, max, rms) of the layer output.
 HAND_COMPUTED_CASES = [
-    ({3: [1.0] * 8}, [[3]], (1.0, 1.0, 1.0)),
-    ({3: [-2.0] * 4 + [2.0] * 4}, [[3]], (0.0, -2.0, 2.0)),
-    ({3: [1.0] * 8, 4: [3.0] * 8}, [[3, 4]], (2.0, 1.0, 3.0)),
-    ({3: [0.5] * 8, 5: [-1.5] * 8}, [[3, 3], [5, 3]], (0.0, -1.5, 0.5)),
+    ({3: [1.0] * 8}, [[3]], (1.0, 1.0, 1.0, 1.0)),
+    ({3: [-2.0] * 4 + [2.0] * 4}, [[3]], (0.0, -2.0, 2.0, 2.0)),
+    ({3: [1.0] * 8, 4: [3.0] * 8}, [[3, 4]], (2.0, 1.0, 3.0, 5 ** 0.5)),
+    ({3: [0.5] * 8, 5: [-1.5] * 8}, [[3, 3], [5, 3]], (0.0, -1.5, 0.5, 0.75 ** 0.5)),
 ]
 REAL_WEIGHT_CONFIGS = [{}, {"qknorm": True}, {"apply_attn_gate": True}]
 

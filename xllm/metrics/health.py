@@ -364,7 +364,8 @@ class HealthMetricCollector:
             raise ValueError(f"Unknown router statistics families: {sorted(unknown)}")
         self.step: Optional[int] = None
         self.recording = False
-        self.decoder_layer_activation_records: Dict[str, Dict[int, _LocalStats]] = {}
+        # point -> layer -> (the activation's statistics, its sum of squares)
+        self.decoder_layer_activation_records: Dict[str, Dict[int, Tuple[_LocalStats, torch.Tensor]]] = {}
         self.query_key_stats_records: Dict[int, Dict[str, _LocalStats]] = {}
         self.gekko_stats_records: Dict[int, Dict[str, _LocalStats]] = {}
         # One block per parameter: (metric names, squared l2 of each logical matrix in it, dashboard prefix).
@@ -418,7 +419,8 @@ class HealthMetricCollector:
         if x.numel() == 0:
             raise RuntimeError(f"Empty activation tensor for layer {layer_idx} ({point})")
 
-        records[layer_idx] = self._local_stats(x)
+        squares = torch.linalg.vector_norm(x, dtype=torch.float32).square()
+        records[layer_idx] = self._local_stats(x), squares
 
     @torch.no_grad()
     def record_query_key_stats(
@@ -1015,11 +1017,10 @@ class HealthMetricCollector:
         for layer_idx in layers:
             layer = f"layer_{layer_idx:03d}"
             for point in _ACTIVATION_POINTS:
-                entries.append((
-                    f"activation_stats/{layer}/{point}",
-                    ("mean", "min", "max"),
-                    self.decoder_layer_activation_records[point][layer_idx],
-                ))
+                prefix = f"activation_stats/{layer}/{point}"
+                stats, squares = self.decoder_layer_activation_records[point][layer_idx]
+                entries.append((prefix, ("mean", "min", "max"), stats))
+                entries.append((prefix, ("rms",), (squares, *stats[1:])))
             if self.enable_query_key_stats:
                 qk_stats = self.query_key_stats_records[layer_idx]
                 for name in ("q", "k", *(("kq",) if "kq" in qk_stats else ())):
@@ -1100,6 +1101,8 @@ class HealthMetricCollector:
         ), dim=1).cpu().tolist()
         metrics = {}
         for (prefix, names, _), stats in zip(entries, values):
+            if names == ("rms",):
+                stats = [math.sqrt(stats[0])]
             metrics.update({
                 f"{prefix}/{name}": value for name, value in zip(names, stats)
             })

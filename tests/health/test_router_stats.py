@@ -168,7 +168,7 @@ def test_router_stats_ride_in_the_existing_sum_packet(monkeypatch):
     flush([("moe", 1, BASE | dict(aux_loss=torch.tensor(0.3)))])
 
     router_packet = len(LOADS) + 2 + 2  # loads, entropy sum and token count, aux sum and count
-    entries = 2 * 2  # two layers, two activation points each
+    entries = 2 * 2 * 2  # two layers, two activation points each, and the squares of each
     assert calls == [
         ("all_reduce", dist.ReduceOp.MAX, 1),
         ("reduce", dist.ReduceOp.SUM, 2 * entries + router_packet),  # sums and counts
