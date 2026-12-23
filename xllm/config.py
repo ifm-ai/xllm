@@ -127,6 +127,13 @@ class AdamWConf(Config):
 
 
 @dataclass
+class MuonRoleConf(Config):
+    """One Muon role's values. None: the corresponding optim.muon.* value."""
+    lr: Optional[float] = None
+    weight_decay: Optional[float] = None
+
+
+@dataclass
 class MuonConf(Config):
     # Muon: the linear weights in the blocks (optimizer=muon). Defaults = the gekko4-0.9B recipe (lr 1e-3, wd 0.1,
     # Kimi rms_norm scale, no Nesterov): best of the 16.8M-token-batch lr x wd sweeps.
@@ -137,11 +144,24 @@ class MuonConf(Config):
     per_head: bool = True  # orthogonalize attention weights per head; false merges heads into whole matrices (MoE experts stay per-expert)
     scale_shape: str = "block"  # shape whose fans give adjust_lr's scale: block (each Newton-Schulz block, e.g. one head) or whole (the whole weight)
     weight_decay: float = 0.1  # decoupled weight decay
+    attn: MuonRoleConf = field(default_factory=MuonRoleConf)
+    expert: MuonRoleConf = field(default_factory=MuonRoleConf)
+
+    def roles(self) -> Dict[str, "MuonRoleConf"]:
+        return {"attn": self.attn, "expert": self.expert}
+
+    def roles_set(self) -> bool:
+        return any(role != MuonRoleConf() for role in self.roles().values())
 
     def __post_init__(self):
         assert self.adjust_lr in ["spectral_norm", "rms_norm", "none"]
         assert self.scale_shape in ["block", "whole"]
         assert self.lr >= 0 and self.weight_decay >= 0
+        for name, role in self.roles().items():
+            for value_name in ("lr", "weight_decay"):
+                value = getattr(role, value_name)
+                if value is not None and not (math.isfinite(value) and value >= 0):
+                    raise ValueError(f"optim.muon.{name}.{value_name} must be finite and >= 0, got {value}")
 
 
 @dataclass
@@ -162,6 +182,8 @@ class OptimConf(Config):
         assert self.optimizer in ['adamw', 'muon']
         assert not self.adamw.roles_set() or self.optimizer == "muon", \
             "per-role AdamW values (--optim.adamw.<role>.*) require optim.optimizer=muon"
+        assert not self.muon.roles_set() or self.optimizer == "muon", \
+            "per-role Muon values (--optim.muon.<role>.*) require optim.optimizer=muon"
         assert self.scheduler in ['linear', 'cosine', 'constant', 'wsd']
         assert self.warmup >= 0
         if self.scheduler == 'wsd':

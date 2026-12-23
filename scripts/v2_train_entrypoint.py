@@ -134,6 +134,10 @@ SUPPORTED_KNOB_KEYS: frozenset[str] = frozenset(
         "cooldown_frac",
         "optimizer",
         "muon_momentum",
+        "muon_attn_lr",
+        "muon_attn_wd",
+        "muon_expert_lr",
+        "muon_expert_wd",
         "schedule",
         "init_std",
         "freeze_preln_gains",
@@ -1004,7 +1008,25 @@ def resolve_train_config(
     elif xllm_optimizer == "muon":
         muon_momentum = DEFAULT_MUON_MOMENTUM
 
+    muon_role_values = {}
+    for name, flag, upper in (
+        ("muon_attn_lr", "--optim.muon.attn.lr", 1.0),
+        ("muon_expert_lr", "--optim.muon.expert.lr", 1.0),
+        ("muon_attn_wd", "--optim.muon.attn.weight_decay", 10.0),
+        ("muon_expert_wd", "--optim.muon.expert.weight_decay", 10.0),
+    ):
+        value = knob_diff.get(name)
+        muon_role_values[name] = None
+        if name not in knob_diff:
+            continue
+        if xllm_optimizer == "adamw":
+            raise ValueError(f"knob_diff[{name!r}] is not supported when optimizer='adamw'")
+        if type(value) not in (int, float) or not math.isfinite(float(value)) or not 0.0 <= float(value) <= upper:
+            raise ValueError(f"knob_diff[{name!r}] must be finite in [0.0, {upper}], got {value!r}")
+        muon_role_values[name] = (float(value), flag)
+
     embed_mult = float(knob_diff.get("m_emb", math.sqrt(n_layers / 6.0)))
+
     parent_step = int(parent_info["parent_step"]) if is_fork else 0
     parent_tokens = int(parent_info["parent_tokens"]) if is_fork else 0
     d_tokens_fork = global_batch * seq_len * steps
@@ -1180,6 +1202,11 @@ def resolve_train_config(
             "--optim.adamw.weight_decay", wd_mat_str,
         ])
 
+    for name, value in muon_role_values.items():
+        if value is not None:
+            number, flag = value
+            train_args.extend([flag, f"{number:.8g}"])
+
     meta: dict[str, Any] = {
         "arch": arch_name,
         "is_moe": is_moe,
@@ -1219,6 +1246,7 @@ def resolve_train_config(
         "seed": seed,
         "optimizer": optimizer_knob,
         "muon_momentum": muon_momentum,
+        **{name: value[0] if value is not None else None for name, value in muon_role_values.items()},
         "schedule": schedule_knob,
         "wsd_decay_style": wsd_decay_style if is_wsd_schedule else None,
         "init_std": init_std,

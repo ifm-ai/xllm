@@ -17,6 +17,7 @@ Example: wk [8, 4] in 2 row Blocks of 4 rows on 3 ranks (torch.chunk: rows 0-2, 
     rank 1  rows 3-5  b1 | b2    block 1 = rows 4-7 = cat(b2, c), owner rank 1 (tie with rank 2)
     rank 2  rows 6-7  c          b1 and b2 are rank 1's slices of blocks 0 and 1
 """
+import hashlib
 import math
 from collections import Counter
 from logging import getLogger
@@ -31,7 +32,7 @@ from torch.optim.adamw import adamw
 
 from xllm.config import OptimConf
 
-from .muon_spec import Block, MuonSpec, box_index, name_pattern, split_muon_params
+from .muon_spec import Block, MuonSpec, box_index, canonical_muon_fqns, name_pattern, split_muon_params
 
 logger = getLogger()
 
@@ -108,7 +109,7 @@ def group_hparams(cfg: OptimConf, algorithm: str) -> dict:
 
 
 def muon_group(cfg: OptimConf, params: list) -> dict:
-    """The Muon matrices' param group, at optim.muon's values. Muon has no roles: one group, one set of values."""
+    """A Muon param group at optim.muon's base values; the role builder may override its LR and weight decay."""
     return dict(params=params, algorithm="muon", **group_hparams(cfg, "muon"))
 
 
@@ -125,6 +126,10 @@ def adamw_group(cfg: OptimConf, params: list, lr: float | None = None, eps: floa
     return group
 
 
+def canonical_muon_fqn_hash(model: nn.Module) -> str:
+    return hashlib.sha256("\n".join(canonical_muon_fqns(model)).encode()).hexdigest()
+
+
 class Muon(Optimizer):
     """Muon for FSDP2 parameters sharded on dim 0, with AdamW for the rest. Each step: momentum on every shard into
     bf16 update directions u; an all-to-all sends the remote blocks' slices to their owners while the local blocks
@@ -133,14 +138,27 @@ class Muon(Optimizer):
 
     def __init__(self, muon_params: list[nn.Parameter], specs: list[MuonSpec], adamw_params: list[nn.Parameter],
                  mesh: DeviceMesh, cfg: OptimConf, tp_group: dist.ProcessGroup | None = None,
-                 param_groups: list[dict] | None = None):
+                 param_groups: list[dict] | None = None, muon_fqns: list[str] | None = None):
         """specs[i]: muon_params[i]'s Blocks (register_muon); tp_group: the TP group, if any (params are then TP-local).
         param_groups: the optimizer's groups, the Muon group (of muon_params) first; roles build one per role
         (xllm/optim/roles.py). Default: the Muon group and one AdamW group, at the configured values."""
         if param_groups is None:
             param_groups = [muon_group(cfg, muon_params), adamw_group(cfg, adamw_params)]
-        assert param_groups[0]["algorithm"] == "muon" and len(param_groups[0]["params"]) == len(muon_params)
+        assert param_groups[0]["algorithm"] == "muon"
+        grouped_muon = [p for g in param_groups if g["algorithm"] == "muon" for p in g["params"]]
+        assert len(grouped_muon) == len(muon_params)
+        assert {id(p) for p in muon_params} == {id(p) for p in grouped_muon}
         super().__init__(param_groups, {"eps": cfg.adamw.epsilon})
+        self._muon_params = list(muon_params)
+        self._muon_index = {id(p): i for i, p in enumerate(muon_params)}  # identities only for this optimizer instance
+        self._muon_fqns = muon_fqns if muon_fqns is not None else [f"param_{i}" for i in range(len(muon_params))]
+        assert len(self._muon_fqns) == len(muon_params)
+        if muon_fqns is not None and dist.is_available() and dist.is_initialized():
+            hashes = [None] * dist.get_world_size()
+            dist.all_gather_object(hashes, hashlib.sha256("\n".join(muon_fqns).encode()).hexdigest())
+            if len(set(hashes)) != 1:
+                raise ValueError(f"Muon canonical FQN order differs across ranks: {hashes}")
+            logger.info(f"Muon canonical FQN SHA-256: {hashes[0]}")
         self._ranks(mesh, tp_group)
         self.w = [_local(p) for p in muon_params]  # shards: weights, momenta (state, from the first gradient), directions
         self.m: list[Tensor | None] = [None] * len(muon_params)
@@ -152,7 +170,7 @@ class Muon(Optimizer):
     def load_state_dict(self, state_dict: dict):
         super().load_state_dict(state_dict)
         self.m = [_local(self.state[p]["momentum"]) if "momentum" in self.state[p] else None
-                  for p in self.param_groups[0]["params"]]
+                  for p in self._muon_params]
 
     def _ranks(self, mesh: DeviceMesh, tp_group: dist.ProcessGroup | None):
         """The process group over the dp x TP plane that shards a weight, my rank in it, each rank's (dp index, tp index)."""
@@ -225,17 +243,19 @@ class Muon(Optimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        muon_groups = [g for g in self.param_groups if g["algorithm"] == "muon"]
+        live = [[self._muon_index[id(p)] for p in g["params"] if p.grad is not None] for g in muon_groups]
+        for g, indices in zip(muon_groups, live):
+            self._momentum(g, indices)
+        self._orthogonalize()
+        for g, indices in zip(muon_groups, live):
+            self._update(g, indices)
         for group in self.param_groups:
-            if group["algorithm"] == "muon":
-                self._muon_step(group)
-            else:
+            if group["algorithm"] != "muon":
                 self._adamw_step(group)
         return loss
 
-    def _muon_step(self, group: dict):
-        eps = NS_EPS
-        live = [i for i, p in enumerate(group["params"]) if p.grad is not None]
-        self._momentum(group, live)
+    def _orthogonalize(self):
         gather = None
         if self.has_remote:  # my slices of the remote blocks go to their owners while the local blocks are done
             xllm_ops.batched_copy_(self.mine_packed, self.mine)
@@ -243,23 +263,21 @@ class Muon(Optimizer):
                                             group=self.group, async_op=True)
         xllm_ops.batched_copy_(self.local_packed, self.local_views)
         for X in self.local:
-            X.copy_(newton_schulz(X, eps))
+            X.copy_(newton_schulz(X, NS_EPS))
         xllm_ops.batched_copy_(self.local_views, self.local_packed)
         if gather is not None:
             gather.wait()  # the stream waits for the collective; the CPU goes on
             xllm_ops.batched_copy_(self.theirs, self.theirs_packed)  # the remote blocks I own, assembled
             for X in self.remote:
-                X.copy_(newton_schulz(X, eps))
+                X.copy_(newton_schulz(X, NS_EPS))
             xllm_ops.batched_copy_(self.theirs_packed, self.theirs)  # and back the way they came
             dist.all_to_all_single(self.mine_buf, self.theirs_buf, self.mine_sizes, self.theirs_sizes, group=self.group)
             xllm_ops.batched_copy_(self.mine, self.mine_packed)
-        self._update(group, live)
-
     def _momentum(self, group: dict, live: list[int]):
         """m <- mu m + g on the shards (fp32); the bf16 directions (Nesterov: g + mu m) into u, for the params with a
         gradient (live). No gradient: zeros, no state, no decay (as with AdamW); the plan stays fixed."""
-        params = group["params"]
-        for i, p in enumerate(params):
+        params = {self._muon_index[id(p)]: p for p in group["params"]}
+        for i, p in params.items():
             if p.grad is None:
                 self.u[i].zero_()
             elif self.m[i] is None:
@@ -325,8 +343,8 @@ def _buffer(views: list[list[Tensor]]) -> tuple[list[Tensor], Tensor, list[Tenso
 
 def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
     """The model must be wrapped with FSDP2; Muon works over the shard dimension of the mesh its parameters live on.
-    With --optim.adamw.<role>.* set, AdamW steps one group per role (xllm/optim/roles.py) and Muon its matrices at
-    optim.muon's values; unset: the two plain groups."""
+    With --optim.adamw.<role>.* or --optim.muon.<role>.* set, one group per role (xllm/optim/roles.py);
+    unset: the two plain groups."""
     from xllm.distributed import get_model_parallel_group, get_model_parallel_world_size
     from xllm.modules.model_parallel import ColumnParallelLinear, RowParallelLinear
     tp = get_model_parallel_world_size()
@@ -352,11 +370,12 @@ def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
         logger.warning(f"Muon: unregistered weights use AdamW: {dict(missed)}")
     mesh = muon_params[0].device_mesh
     groups = None  # the two plain groups
-    if cfg.adamw.roles_set():
+    if cfg.adamw.roles_set() or cfg.muon.roles_set():
         from .roles import param_groups
         groups = param_groups(model, cfg, muon_params, adamw_params)
     optimizer = Muon(muon_params, specs, adamw_params, mesh if mesh.ndim == 1 else mesh["dp"], cfg,
-                     tp_group=get_model_parallel_group() if tp > 1 else None, param_groups=groups)
+                     tp_group=get_model_parallel_group() if tp > 1 else None, param_groups=groups,
+                     muon_fqns=canonical_muon_fqns(model))
     logger.info(f"Muon: {len(muon_params)} matrices / {len(optimizer.blocks)} blocks / "
                 f"{sum(p.numel() for p in muon_params)} params; AdamW: {len(adamw_params)} tensors / "
                 f"{sum(p.numel() for p in adamw_params)} params")

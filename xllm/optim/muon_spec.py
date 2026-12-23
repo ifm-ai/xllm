@@ -54,6 +54,7 @@ class MuonSpec:
     fan_in: tuple[str, ...]  # axes of the matrix columns, innermost in their dim
     sizes: dict[str, int]  # sizes of the inner axes; each dim's outermost axis is inferred
     tp_dim: int | None = None  # dim split over the tensor-parallel group, at its outermost axis
+    group: str | None = None  # optional Muon role: "attn" or "expert"; None preserves legacy grouping
 
     def __post_init__(self):
         axes = [a for dim in self.dims for a in dim]
@@ -131,8 +132,8 @@ class MuonSpec:
                 continue
             merged = dim[dim.index(axis):]
             if self.fan_out[0] in dim:
-                return MuonSpec(self.dims, merged, self.fan_in, dict(self.sizes), self.tp_dim)
-            return MuonSpec(self.dims, self.fan_out, merged, dict(self.sizes), self.tp_dim)
+                return MuonSpec(self.dims, merged, self.fan_in, dict(self.sizes), self.tp_dim, self.group)
+            return MuonSpec(self.dims, self.fan_out, merged, dict(self.sizes), self.tp_dim, self.group)
         return self
 
 
@@ -144,16 +145,16 @@ def _parse_layout(layout: str) -> tuple[tuple[str, ...], ...]:
 
 
 def muon_spec(layout: str = "o i", *, fan_out: str = "o", fan_in: str = "i", tp_dim: int | None = None,
-              **sizes: int) -> MuonSpec:
+              group: str | None = None, **sizes: int) -> MuonSpec:
     """A MuonSpec from a layout (see register_muon), e.g. muon_spec("(h d) m", fan_out="d", fan_in="m", d=64)."""
-    return MuonSpec(_parse_layout(layout), tuple(fan_out.split()), tuple(fan_in.split()), sizes, tp_dim)
+    return MuonSpec(_parse_layout(layout), tuple(fan_out.split()), tuple(fan_in.split()), sizes, tp_dim, group)
 
 
 _UNSET = object()
 
 
 def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", *,
-                  fan_out: str = "o", fan_in: str = "i", tp_dim=_UNSET, **sizes: int):
+                  fan_out: str = "o", fan_in: str = "i", tp_dim=_UNSET, group: str | None = None, **sizes: int):
     """Mark module.<name> as a Muon weight; call it in the module's __init__.
 
     layout: the axes of the weight's two dims, named as the forward rearranges them (parentheses
@@ -176,7 +177,7 @@ def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", 
         tp_dim = None
     assert tp_dim in (None, 0, 1), f"{where}: tp_dim must be 0, 1 or None, not {tp_dim!r}"
     try:
-        spec = muon_spec(layout, fan_out=fan_out, fan_in=fan_in, tp_dim=tp_dim, **sizes)
+        spec = muon_spec(layout, fan_out=fan_out, fan_in=fan_in, tp_dim=tp_dim, group=group, **sizes)
         spec.blocks(spec.global_shape(tuple(param.shape), tp))  # check the layout on the whole weight
     except AssertionError as e:
         raise AssertionError(f"{where}: {e}") from None
@@ -198,8 +199,16 @@ def split_muon_params(model: nn.Module):
     up by name. Returns the Muon params, their specs and name patterns, and the AdamW params."""
     registered = {id(getattr(m, name)): (spec, name_pattern(f"{fqn}.{name}".lstrip(".")))
                   for fqn, m in model.named_modules() for name, spec in vars(m).get("muon_specs", {}).items()}
-    muon_params = [p for p in model.parameters() if p.requires_grad and id(p) in registered]
-    adamw_params = [p for p in model.parameters() if p.requires_grad and id(p) not in registered]
+    named = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
+    muon_params = [p for name, p in named if id(p) in registered]
+    adamw_params = [p for name, p in named if id(p) not in registered]
     specs = [registered[id(p)][0] for p in muon_params]
     names = [registered[id(p)][1] for p in muon_params]
     return muon_params, specs, names, adamw_params
+
+
+def canonical_muon_fqns(model: nn.Module) -> list[str]:
+    """Full parameter names in named_parameters order; stable across optimizer construction and reload."""
+    registered = {id(getattr(m, name))
+                  for m in model.modules() for name in vars(m).get("muon_specs", {})}
+    return [fqn for fqn, p in model.named_parameters() if p.requires_grad and id(p) in registered]

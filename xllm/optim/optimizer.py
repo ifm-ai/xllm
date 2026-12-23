@@ -58,6 +58,12 @@ def restore_optimizer_config(optimizer, cfg: OptimConf):
     for group in optimizer.param_groups:
         if group["algorithm"] == "muon":
             configured = muon_group(cfg, [])
+            if group.get("role") in ("muon_attn", "muon_expert"):
+                role = getattr(cfg.muon, group["role"][len("muon_"):])
+                if role.lr is not None:
+                    configured["lr"] = role.lr
+                if role.weight_decay is not None:
+                    configured["weight_decay"] = role.weight_decay
             configured["eps"] = cfg.adamw.epsilon  # Muon's Newton-Schulz eps
         else:
             r = getattr(cfg.adamw, group["role"], AdamWRoleConf()) if "role" in group else AdamWRoleConf()

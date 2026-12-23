@@ -84,9 +84,9 @@ class Expert(nn.Module):
 
         # Muon (xllm/optim/muon.py): one Newton-Schulz block per expert, named as forward rearranges them
         # (experts are split over the tensor-parallel group along dim 0)
-        register_muon(self, "weight1", "(n s) d", fan_out="s", fan_in="d", s=self.inter_dim, tp_dim=0)
-        register_muon(self, "weight3", "(n s) d", fan_out="s", fan_in="d", s=self.inter_dim, tp_dim=0)
-        register_muon(self, "weight2", "(n s) d", fan_out="s", fan_in="d", s=self.model_dim, tp_dim=0)  # s = model dim here
+        register_muon(self, "weight1", "(n s) d", fan_out="s", fan_in="d", s=self.inter_dim, tp_dim=0, group="expert")
+        register_muon(self, "weight3", "(n s) d", fan_out="s", fan_in="d", s=self.inter_dim, tp_dim=0, group="expert")
+        register_muon(self, "weight2", "(n s) d", fan_out="s", fan_in="d", s=self.model_dim, tp_dim=0, group="expert")  # s = model dim here
 
     def forward(self, x: torch.Tensor, group_sizes: List[int]) -> torch.Tensor:
         w1 = rearrange(self.weight1, '(n s) d -> n s d', n=self.n_local_experts)

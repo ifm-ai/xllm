@@ -151,7 +151,7 @@ class NormalizedMoE(nn.Module):
 
         for fc, tp_dim in ((self.fc1, 1), (self.fc2, 0), (self.fc3, 1)):  # row, column, row parallel
             if fc is not None:
-                register_muon(fc, tp_dim=tp_dim)  # Muon, shared experts as whole matrices (xllm/optim/muon.py)
+                register_muon(fc, tp_dim=tp_dim, group="expert")  # shared experts use expert Muon hyperparameters
         register_role(self.norm, "weight", "hidden_vector")
         register_role(self.norm, "bias", "hidden_vector")
 

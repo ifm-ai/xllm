@@ -80,6 +80,22 @@ except:
 logger = getLogger()
 
 
+def muon_lr_metrics(param_groups):
+    group_lrs = {group.get("role") or group["algorithm"]: float(group["lr"]) for group in param_groups}
+    if "muon" in group_lrs:
+        curr_lr = group_lrs.pop("muon")
+        metrics = {"lr": curr_lr}
+    else:
+        role_lrs = {name: group_lrs.pop(name) for name in list(group_lrs) if name.startswith("muon_")}
+        if not role_lrs:
+            raise ValueError(f"Muon optimizer groups have no Muon learning rate: {sorted(group_lrs)}")
+        curr_lr = sum(role_lrs.values()) / len(role_lrs)
+        metrics = {f"lr/{name}": lr for name, lr in role_lrs.items()}
+        metrics.update({"lr/muon_min": min(role_lrs.values()), "lr/muon_max": max(role_lrs.values())})
+    metrics.update({f"{name}_lr": lr for name, lr in group_lrs.items()})
+    return metrics, curr_lr
+
+
 @dataclass
 class State:
     step: int
@@ -834,19 +850,17 @@ def main(cfg: TrainerConf):
             aux_losses.append(aux_loss)
         grad_norms.append(grad_norm)
         if cfg.optim.optimizer == "muon":
-            # muon and adamw, or with roles muon and one AdamW group per role
-            group_lrs = {group.get("role") or group["algorithm"]: float(group["lr"]) for group in optimizer.param_groups}
-            curr_lr = group_lrs.pop("muon")
+            optim_lr_metrics, curr_lr = muon_lr_metrics(optimizer.param_groups)
         else:
             curr_lr = float(optimizer.param_groups[0]["lr"])
+            optim_lr_metrics = {"lr": curr_lr}
         assert math.isfinite(curr_loss), f"loss is not finite:{curr_loss}"
 
         n_tokens = float(cfg.global_batch_size) * cfg.seq_len / 1e9 * state.step
 
         optim_metrics = {
             "step": state.step,
-            "lr": curr_lr,
-            **({f"{name}_lr": lr for name, lr in group_lrs.items()} if cfg.optim.optimizer == "muon" else {}),
+            **optim_lr_metrics,
             "avg_loss": reduce_scalar(curr_loss, op='mean'),
             "max_loss": reduce_scalar(curr_loss, op='max'),
         }
