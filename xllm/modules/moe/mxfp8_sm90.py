@@ -111,6 +111,11 @@ _CG_REPLAY_STATE: Optional[Dict[str, Any]] = None
 _CG_ACTIVE_BY_DEV: Dict[int, Any] = {}
 _CG_REPLAY_GEN: List[int] = [0]
 _CAPTURE_SUPPRESS_TLS = threading.local()
+_triton_mm_f32_ieee_kernel: Any = None
+_SAVED_HOOKS_ENABLED_FN = (
+    getattr(getattr(torch._C, "_autograd", None), "_are_saved_tensors_default_hooks_enabled", None)
+    or getattr(getattr(torch._C, "_autograd", None), "_is_saved_tensors_default_hooks_enabled", None)
+)
 
 
 class _SuppressCaptureRecordingCtx:
@@ -862,34 +867,194 @@ def _get_active_capture_replay_cnts(device: torch.device, *, _dev_ready: bool = 
     return tuple(cnts)
 
 
+def _align_bytes_copy(t: Tensor) -> Tensor:
+    """Copy a misaligned multi-byte tensor via a 1-byte uint8 view to avoid unaligned GPU element loads."""
+    el = max(1, int(t.element_size()))
+    if el <= 1 or t.numel() == 0 or (t.data_ptr() % el) == 0:
+        return t
+    was_neg = bool(t.is_neg())
+    base = torch._neg_view(t) if was_neg else t
+    b_shape = (*base.shape, el)
+    b_stride = (*(int(s) * el for s in base.stride()), 1)
+    b_off = int(base.storage_offset()) * el
+    u8 = torch.empty((0,), dtype=torch.uint8, device=base.device).set_(
+        base.untyped_storage(), b_off, b_shape, b_stride
+    )
+    aligned_u8 = u8.contiguous()
+    if (aligned_u8.data_ptr() % el) != 0:
+        aligned_u8 = aligned_u8.clone()
+    out = aligned_u8.reshape(-1).view(base.dtype).reshape(base.shape)
+    return -out if was_neg else out
+
+
 def _normalize_unpacked_saved(t: Tensor, dev: torch.device) -> Tensor:
     """Ensure a tensor recovered from ``ctx.saved_tensors`` (possibly via ``saved_tensors_hooks``) is contiguous, resolved, aligned, and on ``dev``."""
-    if not t.is_neg() and t.is_contiguous() and t.device == dev and (t.data_ptr() % max(1, t.element_size())) == 0:
+    el = max(1, int(t.element_size()))
+    if not t.is_neg() and t.is_contiguous() and t.device == dev and (t.data_ptr() % el) == 0:
         return t
-    out = _to_contiguous_resolved(t)
+    if t.numel() == 0:
+        if t.device == dev and t.is_contiguous() and not t.is_neg():
+            return t
+        return torch.empty(t.shape, dtype=t.dtype, device=dev)
+    out = _align_bytes_copy(t) if (el > 1 and (t.data_ptr() % el) != 0) else t
+    out = _to_contiguous_resolved(out)
     if out.device != dev:
         out = out.to(device=dev)
-    if not out.is_contiguous() or (out.data_ptr() % max(1, out.element_size())) != 0:
-        out = out.clone()
+    if (out.data_ptr() % el) != 0:
+        out = _align_bytes_copy(out)
+    if not out.is_contiguous():
+        out = out.contiguous()
     return out
+
+
+class _UnregCaptureGuard:
+    """Tracks replay count for an autograd node captured outside wrapped ``CUDAGraph.capture_begin``."""
+
+    __slots__ = ("bound_cnt", "unreg_snap", "__weakref__")
+
+    def __init__(self, unreg_snap: Dict[int, int]) -> None:
+        self.bound_cnt: Optional[List[int]] = None
+        self.unreg_snap: Dict[int, int] = unreg_snap
+
+
+class _EagerSavedHolder:
+    """Tracks live eager autograd saved CUDA tensors for pre-``CUDAGraph.replay()`` snapshotting."""
+
+    __slots__ = ("tensors", "weak_specs", "snaps", "snap_events", "__weakref__")
+
+    def __init__(
+        self,
+        tensors: Optional[Tuple[Optional[Tensor], ...]],
+        weak_specs: Optional[Tuple[Optional[Tuple[Any, ...]], ...]] = None,
+    ) -> None:
+        self.tensors = tensors
+        self.weak_specs = weak_specs
+        self.snaps: Optional[Tuple[Optional[Tensor], ...]] = None
+        self.snap_events: Optional[Dict[int, Any]] = None
+
+    def resolve_live_tensors(self) -> Optional[Tuple[Optional[Tensor], ...]]:
+        if self.tensors is not None:
+            return self.tensors
+        if self.weak_specs is None:
+            return None
+        resolved: list[Optional[Tensor]] = []
+        any_live = False
+        for spec in self.weak_specs:
+            if spec is None:
+                resolved.append(None)
+                continue
+            w_t, w_base, shape, stride, off, dtype, is_neg = spec
+            t = w_t() if w_t is not None else None
+            if t is None and w_base is not None:
+                base = w_base()
+                if base is not None and base.is_cuda:
+                    try:
+                        st = base.untyped_storage()
+                        if int(st.nbytes()) > 0:
+                            v = torch.empty((0,), dtype=dtype, device=base.device).set_(
+                                st, off, shape, stride
+                            )
+                            t = torch._neg_view(v) if is_neg else v
+                    except Exception:
+                        t = None
+            if t is not None and t.is_cuda and t.numel() > 0:
+                resolved.append(t)
+                any_live = True
+            else:
+                resolved.append(None)
+        return tuple(resolved) if any_live else None
+
+
+def _saved_tensors_hooks_active() -> bool:
+    fn = _SAVED_HOOKS_ENABLED_FN
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return False
+
+
+def _register_eager_saved_holder(tensors: Tuple[Optional[Tensor], ...]) -> Optional[_EagerSavedHolder]:
+    """Register live eager CUDA saved tensors so any intervening ``CUDAGraph.replay()`` snapshots them first."""
+    state = _CG_REPLAY_STATE
+    if state is None:
+        return None
+    if _SAVED_HOOKS_ENABLED_FN is not None and _saved_tensors_hooks_active():
+        specs: list[Optional[Tuple[Any, ...]]] = []
+        has_live = False
+        for t in tensors:
+            if t is None or not t.is_cuda or t.numel() == 0:
+                specs.append(None)
+                continue
+            has_live = True
+            base = t
+            while base._base is not None:
+                base = base._base
+            try:
+                w_t = weakref.ref(t)
+            except TypeError:
+                w_t = None
+            try:
+                w_base = weakref.ref(base) if base is not t else None
+            except TypeError:
+                w_base = None
+            specs.append((w_t, w_base, tuple(t.shape), tuple(t.stride()), int(t.storage_offset()), t.dtype, bool(t.is_neg())))
+        if not has_live:
+            return None
+        holder = _EagerSavedHolder(None, tuple(specs))
+    else:
+        holder = _EagerSavedHolder(tensors, None)
+    wref = weakref.ref(holder, state["evict_eager_holder"])
+    with state["eager_lock"]:
+        state["live_eager_holders"].add(wref)
+    return holder
+
+
+def _wait_eager_holder_events(holder: _EagerSavedHolder, dev: torch.device) -> None:
+    events = holder.snap_events
+    if not events or dev.type != "cuda":
+        return
+    d_idx = dev.index if dev.index is not None else _CUDA_GET_DEVICE()
+    ev = events.get(d_idx)
+    if ev is not None:
+        try:
+            torch.cuda.current_stream(dev).wait_event(ev)
+        except Exception:
+            pass
 
 
 def _capture_replay_guard_state(
     device: torch.device, *, _dev_ready: bool = False
-) -> Tuple[Tuple[List[int], ...], int]:
-    """Capture registered graph replay counters or fallback process replay generation during CUDA Graph capture."""
+) -> Tuple[Tuple[List[int], ...], Optional[_UnregCaptureGuard]]:
+    """Capture registered graph replay counters or per-unregistered-graph guard during CUDA Graph capture."""
     if getattr(_CAPTURE_SUPPRESS_TLS, "depth", 0) > 0:
-        return (), -1
+        return (), None
     if device.type != "cuda" or not _is_cuda_stream_capturing(device, _dev_ready=_dev_ready):
-        return (), -1
+        return (), None
     cnts = _get_active_capture_replay_cnts(device, _dev_ready=_dev_ready)
     if cnts:
-        return cnts, -1
-    return (), _CG_REPLAY_GEN[0]
+        return cnts, None
+    state = _CG_REPLAY_STATE
+    if state is None:
+        return (), None
+    t_dev = device.index if device.index is not None else _CUDA_GET_DEVICE()
+    t_stream = (
+        int(_CUDA_GET_RAW_STREAM(t_dev))
+        if callable(_CUDA_GET_RAW_STREAM)
+        else int(torch.cuda.current_stream(device).cuda_stream)
+    )
+    with state["lock"]:
+        u_snap = {gid: int(rec[1][0]) for gid, rec in state["unreg_graph_replays"].items()}
+        guard = _UnregCaptureGuard(u_snap)
+        state["unreg_guards"].append((t_dev, t_stream, weakref.ref(guard)))
+    return (), guard
 
 
-def _check_cg_replay_cnts(cnts: Tuple[List[int], ...], unreg_gen: int = -1) -> None:
-    """Fail closed if a captured autograd node is backpropagated after >= 2 replays."""
+def _check_cg_replay_cnts(
+    cnts: Tuple[List[int], ...], unreg_guard: Optional[_UnregCaptureGuard] = None
+) -> None:
+    """Fail closed if a captured autograd node is backpropagated after >= 2 replays of its graph."""
     if cnts:
         for rc in cnts:
             if rc[0] > 1:
@@ -897,23 +1062,35 @@ def _check_cg_replay_cnts(cnts: Tuple[List[int], ...], unreg_gen: int = -1) -> N
                     "One of the variables needed for gradient computation has been modified by an "
                     "inplace operation (captured CUDA Graph replayed again before backward)."
                 )
-    if unreg_gen >= 0 and (_CG_REPLAY_GEN[0] - unreg_gen) > 1:
-        raise RuntimeError(
-            "One of the variables needed for gradient computation has been modified by an "
-            "inplace operation (captured CUDA Graph replayed again before backward)."
-        )
+    if unreg_guard is not None:
+        if unreg_guard.bound_cnt is not None:
+            if unreg_guard.bound_cnt[0] > 1:
+                raise RuntimeError(
+                    "One of the variables needed for gradient computation has been modified by an "
+                    "inplace operation (captured CUDA Graph replayed again before backward)."
+                )
+            return
+        state = _CG_REPLAY_STATE
+        if state is not None:
+            with state["lock"]:
+                for gid, (_, rc) in state["unreg_graph_replays"].items():
+                    if (rc[0] - unreg_guard.unreg_snap.get(gid, 0)) > 1:
+                        raise RuntimeError(
+                            "One of the variables needed for gradient computation has been modified by an "
+                            "inplace operation (captured CUDA Graph replayed again before backward)."
+                        )
 
 
 def _register_autograd_cg_replay_guard(t: Optional[Tensor]) -> None:
     """Attach a zero-overhead backward hook on a captured autograd output to catch >= 2 replays."""
     if t is None or not isinstance(t, Tensor) or not t.requires_grad or not t.is_cuda:
         return
-    cnts, unreg_gen = _capture_replay_guard_state(t.device)
-    if not cnts and unreg_gen < 0:
+    cnts, unreg_guard = _capture_replay_guard_state(t.device)
+    if not cnts and unreg_guard is None:
         return
 
     def _guard_hook(grad: Tensor) -> Tensor:
-        _check_cg_replay_cnts(cnts, unreg_gen)
+        _check_cg_replay_cnts(cnts, unreg_guard)
         return grad
 
     t.register_hook(_guard_hook)
@@ -948,7 +1125,7 @@ def _record_graph_mutated_tensor(t: Optional[Tensor], *, fresh: bool = False) ->
     every subsequent replay (and Replay #1 for caller-owned ``fresh=False`` buffers) bumps ``t._version``.
     """
     state = _CG_REPLAY_STATE
-    if state is None or not state["active_by_dev"] or getattr(_CAPTURE_SUPPRESS_TLS, "depth", 0) > 0:
+    if state is None or getattr(_CAPTURE_SUPPRESS_TLS, "depth", 0) > 0:
         return
     if t is None or not isinstance(t, Tensor) or t.is_inference() or t.numel() == 0 or not t.is_cuda:
         return
@@ -958,8 +1135,6 @@ def _record_graph_mutated_tensor(t: Optional[Tensor], *, fresh: bool = False) ->
     t_stream = int(_CUDA_GET_RAW_STREAM(t_dev)) if callable(_CUDA_GET_RAW_STREAM) else int(torch.cuda.current_stream(t.device).cuda_stream)
 
     targets_g, zero_st = _resolve_active_capture_graphs(state, t_dev, t_stream)
-    if not targets_g:
-        return
 
     v_owner = t
     while v_owner._base is not None:
@@ -981,21 +1156,47 @@ def _record_graph_mutated_tensor(t: Optional[Tensor], *, fresh: bool = False) ->
     bv = _make_version_bump_view(t, zero_storage=zero_st)
     cap_ver = int(bv._version)
     with state["lock"]:
+        if not targets_g:
+            unreg_views = state["unreg_bump_views"]
+            u_snap = {gid: int(rec[1][0]) for gid, rec in state["unreg_graph_replays"].items()}
+            eff_fresh = bool(fresh)
+            if st_key is not None:
+                for rec in unreg_views:
+                    if rec[3] == st_key and rec[4] == t_dev and rec[5] == t_stream:
+                        if fresh and not rec[1]:
+                            rec[1] = True
+                        elif rec[1]:
+                            eff_fresh = True
+            for rec in unreg_views:
+                if rec[8] == tid and rec[4] == t_dev and rec[5] == t_stream:
+                    prev_w = rec[9]
+                    if prev_w is not None and prev_w() is v_owner:
+                        if eff_fresh and not rec[1]:
+                            rec[1] = True
+                        return
+            unreg_views.append(
+                [bv, eff_fresh, cap_ver, st_key, t_dev, t_stream, u_snap, zero_st is not None, tid, t_weak]
+            )
+            return
         graph_records = state["graph_records"]
         for g in targets_g:
             entry = graph_records.get(id(g))
             if entry is None:
                 continue
-            g_ref, bump_views, live_seen, _replay_cnt, fresh_storages = entry
+            g_ref, bump_views, live_seen, _replay_cnt, fresh_storages, storage_indices = entry
             if g_ref() is not g:
                 continue
+            if fresh and st_key is not None:
+                fresh_storages.add(st_key)
+                for old_idx in storage_indices.get(st_key, ()):
+                    old_bv, old_fresh, old_ver = bump_views[old_idx]
+                    if not old_fresh:
+                        bump_views[old_idx] = (old_bv, True, old_ver)
             prev_rec = live_seen.get(tid)
             if prev_rec is not None:
                 prev_w, prev_idx = prev_rec
                 if prev_w() is v_owner:
                     if fresh:
-                        if st_key is not None:
-                            fresh_storages.add(st_key)
                         prev_bv, prev_fresh, prev_ver = bump_views[prev_idx]
                         if not prev_fresh:
                             bump_views[prev_idx] = (prev_bv, True, prev_ver)
@@ -1006,6 +1207,8 @@ def _record_graph_mutated_tensor(t: Optional[Tensor], *, fresh: bool = False) ->
             idx = len(bump_views)
             if t_weak is not None:
                 live_seen[tid] = (t_weak, idx)
+            if st_key is not None:
+                storage_indices.setdefault(st_key, []).append(idx)
             bump_views.append((bv, eff_fresh, cap_ver))
 
 
@@ -1056,25 +1259,36 @@ def _finalize_wgmma_hook_return(
                         is_wrapper_fresh = True
                 except Exception:
                     pass
+        ret_clean = _FWD_AD_MOD.unpack_dual(ret).primal if (_FWD_AD_MOD._current_level >= 0 and _has_forward_ad_tangent(ret)) else ret
+        if ret_clean.requires_grad:
+            ret_clean = ret_clean.detach()
         if is_wrapper_fresh:
-            _record_graph_mutated_tensor(ret, fresh=True)
-            return ret
-        _mark_tensor_mutated(ret)
+            _record_graph_mutated_tensor(ret_clean, fresh=True)
+            return ret_clean
+        _mark_tensor_mutated(ret_clean)
         if _is_cuda_stream_capturing(expected_device):
-            out_fresh = ret.clone()
+            with torch.no_grad():
+                out_fresh = ret_clean.clone()
             _record_graph_mutated_tensor(out_fresh, fresh=True)
             return out_fresh
-        return ret
+        return ret_clean
     if ret is out:
+        if out.requires_grad or (_FWD_AD_MOD._current_level >= 0 and _has_forward_ad_tangent(out)):
+            raise RuntimeError("wgmma hook must not attach autograd tracking to caller-supplied `out`")
         _mark_tensor_mutated(out)
         return out
     # Mark ``ret`` as mutated too so a reused persistent hook workspace returned on an earlier
     # out=None call still trips PyTorch's saved-tensor version check when overwritten here.
     _mark_tensor_mutated(ret)
-    src = ret if ret.dtype == out.dtype else ret.to(dtype=out.dtype)
-    if _tensors_overlap_bytes(out, src):
-        src = src.clone()
-    out.copy_(src)
+    with torch.no_grad():
+        src = _FWD_AD_MOD.unpack_dual(ret).primal if (_FWD_AD_MOD._current_level >= 0 and _has_forward_ad_tangent(ret)) else ret
+        if src.requires_grad:
+            src = src.detach()
+        if src.dtype != out.dtype:
+            src = src.to(dtype=out.dtype)
+        if _tensors_overlap_bytes(out, src):
+            src = src.clone()
+        out.copy_(src)
     _record_graph_mutated_tensor(out)
     return out
 
@@ -1281,9 +1495,41 @@ def _tensor_has_internal_overlap(t: Tensor) -> bool:
                     g_ij = math.gcd(dims[i_c][0], dims[j_c][0])
                     if g_ij > 1:
                         cands.add(g_ij)
+            def _frac_knapsack_max_int(
+                items: list[Tuple[int, int, int]], cap: int
+            ) -> int:
+                """Exact integer floor of max(sum q_i * w_i) s.t. 0 <= w_i <= u_i, sum r_i * w_i == cap."""
+                if cap <= 0:
+                    return 0
+                # Sort descending by exact ratio q_i / r_i (r_i > 0) using pure integer cross-product.
+                ordered = list(items)
+                for ii in range(1, len(ordered)):
+                    cur = ordered[ii]
+                    jj = ii - 1
+                    while jj >= 0 and ordered[jj][0] * cur[1] < cur[0] * ordered[jj][1]:
+                        ordered[jj + 1] = ordered[jj]
+                        jj -= 1
+                    ordered[jj + 1] = cur
+                rem = cap
+                total = 0
+                for q_i, r_i, u_i in ordered:
+                    max_r = u_i * r_i
+                    if rem >= max_r:
+                        total += u_i * q_i
+                        rem -= max_r
+                        if rem == 0:
+                            break
+                    else:
+                        total += (q_i * rem) // r_i
+                        rem = 0
+                        break
+                return total
+
             for m_c in sorted(cands):
                 for mode in (0, 1):
                     r_dims_c: list[Tuple[int, int]] = []
+                    r_items_max: list[Tuple[int, int, int]] = []
+                    r_items_min: list[Tuple[int, int, int]] = []
                     z_dims_c: list[Tuple[int, int]] = []
                     r_span_c = 0
                     q_extreme_sum = 0
@@ -1294,12 +1540,16 @@ def _tensor_has_internal_overlap(t: Tensor) -> bool:
                         else:
                             if mode == 1 and r_d * 2 > m_c:
                                 r_abs = m_c - r_d
-                                q_extreme_sum -= (sz_d - 1) * (st_d // m_c + 1)
+                                q_eff = -(st_d // m_c + 1)
                             else:
                                 r_abs = r_d
-                                q_extreme_sum += (sz_d - 1) * (st_d // m_c)
+                                q_eff = st_d // m_c
+                            b_d = sz_d - 1
+                            q_extreme_sum += b_d * q_eff
                             r_dims_c.append((r_abs, sz_d))
-                            r_span_c += (sz_d - 1) * r_abs
+                            r_items_max.append((q_eff, r_abs, 2 * b_d))
+                            r_items_min.append((-q_eff, r_abs, 2 * b_d))
+                            r_span_c += b_d * r_abs
                     if r_dims_c and z_dims_c:
                         if r_span_c < m_c:
                             if (
@@ -1307,19 +1557,31 @@ def _tensor_has_internal_overlap(t: Tensor) -> bool:
                                 and _prove_injective_mod_decomp(z_dims_c, depth + 1) is True
                             ):
                                 return True
-                        elif r_span_c == m_c:
-                            q_r_total = q_extreme_sum + 1
-                            z_span_c = sum((sz_z - 1) * q_z for q_z, sz_z in z_dims_c)
-                            boundary_impossible = abs(q_r_total) > z_span_c
-                            if not boundary_impossible and len(z_dims_c) == 1:
-                                q0, n0 = z_dims_c[0]
-                                boundary_impossible = (q_r_total % q0 != 0) or (abs(q_r_total // q0) >= n0)
-                            if boundary_impossible:
-                                if (
-                                    _prove_injective_mod_decomp(r_dims_c, depth + 1) is True
-                                    and _prove_injective_mod_decomp(z_dims_c, depth + 1) is True
-                                ):
-                                    return True
+                        else:
+                            k_max = r_span_c // m_c
+                            if k_max <= 64:
+                                z_span_c = sum((sz_z - 1) * q_z for q_z, sz_z in z_dims_c)
+                                g_z = 0
+                                for q_z, _ in z_dims_c:
+                                    g_z = math.gcd(g_z, q_z)
+                                all_k_impossible = True
+                                for k_val in range(1, k_max + 1):
+                                    slack_k = r_span_c - k_val * m_c
+                                    max_w_int = _frac_knapsack_max_int(r_items_max, slack_k)
+                                    min_w_int = -_frac_knapsack_max_int(r_items_min, slack_k)
+                                    min_q = (k_val + q_extreme_sum) - max_w_int
+                                    max_q = (k_val + q_extreme_sum) - min_w_int
+                                    lo_z = max(min_q, -z_span_c)
+                                    hi_z = min(max_q, z_span_c)
+                                    if lo_z <= hi_z and (g_z <= 1 or (hi_z // g_z) * g_z >= lo_z):
+                                        all_k_impossible = False
+                                        break
+                                if all_k_impossible:
+                                    if (
+                                        _prove_injective_mod_decomp(r_dims_c, depth + 1) is True
+                                        and _prove_injective_mod_decomp(z_dims_c, depth + 1) is True
+                                    ):
+                                        return True
             return None
 
     decomp_res = _prove_injective_mod_decomp(pos_dims)
@@ -1675,11 +1937,31 @@ def _tensors_overlap_bytes_exact(target: Tensor, *others: Optional[Tensor]) -> b
                         for f in (2, 3, 4):
                             if st_b % f == 0 and st_b // f > 1:
                                 mods_nw.add(st_b // f)
+                diff_g = 0
                 for i_s in range(len(all_st)):
                     for j_s in range(i_s + 1, len(all_st)):
                         g_ij = math.gcd(all_st[i_s], all_st[j_s])
                         if g_ij > 1:
                             mods_nw.add(g_ij)
+                        if len(all_st) <= 12:
+                            d_ij = abs(all_st[i_s] - all_st[j_s])
+                            if d_ij > 1:
+                                mods_nw.add(d_ij)
+                                diff_g = math.gcd(diff_g, d_ij)
+                                for f in (2, 3, 4, 5, 6, 8, 10, 12, 16):
+                                    if d_ij % f == 0 and d_ij // f > 1:
+                                        mods_nw.add(d_ij // f)
+                            s_ij = all_st[i_s] + all_st[j_s]
+                            if s_ij > 1:
+                                mods_nw.add(s_ij)
+                                for f in (2, 3, 4, 6, 8):
+                                    if s_ij % f == 0 and s_ij // f > 1:
+                                        mods_nw.add(s_ij // f)
+                if diff_g > 1:
+                    mods_nw.add(diff_g)
+                    for f in (2, 3, 4, 5, 6, 8, 10, 12, 16):
+                        if diff_g % f == 0 and diff_g // f > 1:
+                            mods_nw.add(diff_g // f)
                 for m_nw in mods_nw:
                     for mode in (0, 1):
                         rem1: list[Tuple[int, int]] = []
@@ -1921,87 +2203,89 @@ def _validate_gemm_out(
 
 @contextlib.contextmanager
 def _ieee_fp32_matmul_context(device: torch.device) -> Generator[None, None, None]:
-    """Disable autocast and CUDA TF32 so FP32 matmuls execute in strict IEEE-754 FP32."""
+    """Disable ambient autocast without mutating process-wide CUDA TF32/FP32 precision knobs."""
     with torch.amp.autocast(device_type=device.type, enabled=False):
-        if device.type != "cuda":
-            yield
-            return
-        with _IEEE_FP32_LOCK:
-            matmul_cfg = torch.backends.cuda.matmul
-            get_f32 = getattr(torch, "get_float32_matmul_precision", None)
-            set_f32 = getattr(torch, "set_float32_matmul_precision", None)
-            # Snapshot ALL precision knobs BEFORE modifying any knob so ``medium``/``high``/raw-TF32
-            # policies are restored without internal cublas/mkldnn enum desynchronization.
-            prev_global_prec: Optional[str] = None
-            if callable(get_f32) and callable(set_f32):
-                try:
-                    prev_global_prec = get_f32()
-                except Exception:
-                    prev_global_prec = None
-            prev_tf32: Optional[bool] = None
-            tf32_api_failed = False
-            try:
-                prev_tf32 = bool(matmul_cfg.allow_tf32)
-            except Exception:
-                tf32_api_failed = True
-                prev_tf32 = None
-            prev_prec: Optional[str] = None
-            if hasattr(matmul_cfg, "fp32_precision"):
-                try:
-                    p_val = matmul_cfg.fp32_precision
-                    if isinstance(p_val, str):
-                        prev_prec = p_val
-                except Exception:
-                    prev_prec = None
-
-            changed_global = False
-            changed_tf32 = False
-            changed_prec = False
-            if prev_global_prec is not None and prev_global_prec != "highest" and callable(set_f32):
-                try:
-                    set_f32("highest")
-                    changed_global = True
-                except Exception:
-                    pass
-            if not tf32_api_failed:
-                try:
-                    if bool(matmul_cfg.allow_tf32):
-                        matmul_cfg.allow_tf32 = False
-                        changed_tf32 = True
-                except Exception:
-                    tf32_api_failed = True
-            if prev_prec is not None and prev_prec not in ("ieee", "none"):
-                try:
-                    cur_prec = matmul_cfg.fp32_precision
-                    if isinstance(cur_prec, str) and cur_prec not in ("ieee", "none"):
-                        matmul_cfg.fp32_precision = "ieee"
-                        changed_prec = True
-                except Exception:
-                    pass
-            try:
-                yield
-            finally:
-                if changed_prec and prev_prec is not None:
-                    try:
-                        matmul_cfg.fp32_precision = prev_prec
-                    except Exception:
-                        pass
-                if changed_tf32:
-                    try:
-                        matmul_cfg.allow_tf32 = True
-                    except Exception:
-                        pass
-                if changed_global and prev_global_prec is not None and callable(set_f32):
-                    try:
-                        set_f32(prev_global_prec)
-                    except Exception:
-                        pass
+        yield
 
 
 def _mm_f32_exact(a: Tensor, b: Tensor, out: Optional[Tensor] = None) -> Tensor:
-    """Execute exact IEEE FP32 ``torch.mm`` immune to ambient ``torch.amp.autocast`` and TF32."""
+    """Execute exact IEEE-754 FP32 matmul immune to autocast and process-wide TF32 settings."""
     _require_aligned_tensor("a", a)
     _require_aligned_tensor("b", b)
+    if a.ndim != 2 or b.ndim != 2:
+        raise ValueError(f"Expected 2D matrices for _mm_f32_exact, got {tuple(a.shape)} and {tuple(b.shape)}")
+    m, k = int(a.shape[0]), int(a.shape[1])
+    kb, n = int(b.shape[0]), int(b.shape[1])
+    if k != kb:
+        raise ValueError(f"Matrix dim mismatch: a={tuple(a.shape)}, b={tuple(b.shape)}")
+    _assert_same_device("a", a, "b", b)
+    if out is not None:
+        _require_aligned_tensor("out", out)
+        _assert_same_device("a", a, "out", out)
+        if out.dtype != torch.float32:
+            raise ValueError(f"Expected float32 out for _mm_f32_exact, got {out.dtype}")
+        if tuple(out.shape) != (m, n):
+            raise ValueError(f"Expected out shape {(m, n)}, got {tuple(out.shape)}")
+    if m == 0 or n == 0:
+        if out is not None:
+            return out
+        return torch.empty((m, n), dtype=torch.float32, device=a.device)
+    if k == 0:
+        if out is not None:
+            _zero_tensor_logical(out)
+            return out
+        return torch.zeros((m, n), dtype=torch.float32, device=a.device)
+    if a.is_cuda and triton is not None and _triton_mm_f32_ieee_kernel is not None:
+        with _maybe_cuda_device(a.device):
+            af = _to_contiguous_resolved(a) if a.is_neg() else a
+            if af.dtype != torch.float32:
+                af = af.float()
+            bf = _to_contiguous_resolved(b) if b.is_neg() else b
+            if bf.dtype != torch.float32:
+                bf = bf.float()
+            need_stage = out is not None and (
+                out.is_neg()
+                or _tensor_has_internal_overlap(out)
+                or _tensors_overlap_bytes(out, af)
+                or _tensors_overlap_bytes(out, bf)
+            )
+            dst = (
+                torch.empty((m, n), dtype=torch.float32, device=a.device)
+                if (out is None or need_stage)
+                else out
+            )
+            block_m = 32
+            block_n = 32
+            block_k = 16
+            num_pid_m = triton.cdiv(m, block_m)
+            num_pid_n = triton.cdiv(n, block_n)
+            _triton_mm_f32_ieee_kernel[(num_pid_m * num_pid_n,)](
+                af,
+                bf,
+                dst,
+                m,
+                n,
+                k,
+                num_pid_n,
+                int(af.stride(0)),
+                int(af.stride(1)),
+                int(bf.stride(0)),
+                int(bf.stride(1)),
+                int(dst.stride(0)),
+                int(dst.stride(1)),
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                BLOCK_K=block_k,
+                num_warps=4,
+                num_stages=2,
+            )
+            if out is not None:
+                if need_stage:
+                    out.copy_(dst)
+                else:
+                    _mark_tensor_mutated(out, _record_capture=False)
+                return out
+            return dst
     with _ieee_fp32_matmul_context(a.device):
         af = a if a.dtype == torch.float32 else a.float()
         bf = b if b.dtype == torch.float32 else b.float()
@@ -2806,19 +3090,6 @@ class MXFP8Weight32x32:
     dgrad_sf_packed: Optional[Tensor] = None
     qdata_t: Optional[Tensor] = None
     packed_sf_pad_byte: int = 0
-    _tile_scales_init_ver: int = field(init=False, repr=False, compare=False)
-    _fprop_sf_init_ver: int = field(init=False, repr=False, compare=False)
-    _dgrad_sf_init_ver: int = field(init=False, repr=False, compare=False)
-    _replay_gen_init: int = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        ts_ver = _safe_tensor_version(self.tile_scales) if isinstance(self.tile_scales, Tensor) else -1
-        fp_ver = _safe_tensor_version(self.fprop_sf_packed) if isinstance(self.fprop_sf_packed, Tensor) else -1
-        dg_ver = _safe_tensor_version(self.dgrad_sf_packed) if isinstance(self.dgrad_sf_packed, Tensor) else -1
-        object.__setattr__(self, "_tile_scales_init_ver", ts_ver)
-        object.__setattr__(self, "_fprop_sf_init_ver", fp_ver)
-        object.__setattr__(self, "_dgrad_sf_init_ver", dg_ver)
-        object.__setattr__(self, "_replay_gen_init", _CG_REPLAY_GEN[0])
 
     @property
     def shape(self) -> Tuple[int, ...]:
@@ -2865,43 +3136,27 @@ class MXFP8Weight32x32:
             if k % MXFP8_BLOCK_SIZE != 0:
                 raise ValueError(f"qdata last dim ({k}) must be divisible by {MXFP8_BLOCK_SIZE}")
         exp_sf = (e, _ceil_div(mn, SF_TILE_M), _ceil_div(k // MXFP8_BLOCK_SIZE, SF_TILE_K), 32, 4, 4)
+        sf_e8: Optional[Tensor] = None
         if self.fprop_sf_packed is not None:
             sf_e8 = _as_e8m0(self.fprop_sf_packed)
             _assert_same_device("qdata", self.qdata, "fprop_sf_packed", sf_e8)
             sf_6d = sf_e8.unsqueeze(0) if sf_e8.ndim == 5 else sf_e8
             if sf_e8.ndim not in (5, 6) or tuple(sf_6d.shape) != exp_sf:
                 raise ValueError(f"Expected fprop_sf_packed shape {exp_sf}, got {tuple(sf_e8.shape)}")
-            if self.tile_scales is None:
-                can_reuse = (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte
-            else:
-                capturing_ts = self.tile_scales.is_cuda and _is_cuda_stream_capturing(self.tile_scales.device)
-                no_replay = (not self.tile_scales.is_cuda) or (_CG_REPLAY_GEN[0] == self._replay_gen_init)
-                can_reuse = (
-                    not capturing_ts
-                    and no_replay
-                    and self._tile_scales_init_ver >= 0
-                    and _safe_tensor_version(self.tile_scales) == self._tile_scales_init_ver
-                    and self._fprop_sf_init_ver >= 0
-                    and _safe_tensor_version(self.fprop_sf_packed) == self._fprop_sf_init_ver
-                    and (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte
-                )
-            if can_reuse:
-                cached_ret = self.fprop_sf_packed
-                if is_2d and cached_ret.ndim == 6:
-                    cached_ret = cached_ret.squeeze(0)
-                elif (not is_2d) and cached_ret.ndim == 5:
-                    cached_ret = cached_ret.unsqueeze(0)
-                return cached_ret
         if sc_e8 is None:
-            if self.fprop_sf_packed is None:
+            if sf_e8 is None:
                 raise ValueError("MXFP8Weight32x32 has tile_scales=None and missing fprop_sf_packed")
-            src_packed = self.fprop_sf_packed
+            src_packed = sf_e8
             if is_2d and src_packed.ndim == 6:
                 src_packed = src_packed.squeeze(0)
             elif (not is_2d) and src_packed.ndim == 5:
                 src_packed = src_packed.unsqueeze(0)
+            if (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte:
+                return src_packed
             sc_2d = unpack_sf_128x4(src_packed, mn, k // MXFP8_BLOCK_SIZE)
             return pack_sf_128x4(sc_2d, pad_byte=sf_pad_byte)
+        # Always materialize from authoritative primary ``tile_scales`` so packed scales can never
+        # go stale under storage aliases, concurrent threads, or unwrapped/pre-bound graph replays.
         sc_2d = (
             sc_e8.contiguous()
             .view(torch.uint8)
@@ -2929,41 +3184,23 @@ class MXFP8Weight32x32:
             if m % MXFP8_BLOCK_SIZE != 0:
                 raise ValueError(f"qdata dim -2 ({m}) must be divisible by {MXFP8_BLOCK_SIZE}")
         exp_sf = (e, _ceil_div(k, SF_TILE_M), _ceil_div(m // MXFP8_BLOCK_SIZE, SF_TILE_K), 32, 4, 4)
+        sf_e8: Optional[Tensor] = None
         if self.dgrad_sf_packed is not None:
             sf_e8 = _as_e8m0(self.dgrad_sf_packed)
             _assert_same_device("qdata", self.qdata, "dgrad_sf_packed", sf_e8)
             sf_6d = sf_e8.unsqueeze(0) if sf_e8.ndim == 5 else sf_e8
             if sf_e8.ndim not in (5, 6) or tuple(sf_6d.shape) != exp_sf:
                 raise ValueError(f"Expected dgrad_sf_packed shape {exp_sf}, got {tuple(sf_e8.shape)}")
-            if self.tile_scales is None:
-                can_reuse = (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte
-            else:
-                capturing_ts = self.tile_scales.is_cuda and _is_cuda_stream_capturing(self.tile_scales.device)
-                no_replay = (not self.tile_scales.is_cuda) or (_CG_REPLAY_GEN[0] == self._replay_gen_init)
-                can_reuse = (
-                    not capturing_ts
-                    and no_replay
-                    and self._tile_scales_init_ver >= 0
-                    and _safe_tensor_version(self.tile_scales) == self._tile_scales_init_ver
-                    and self._dgrad_sf_init_ver >= 0
-                    and _safe_tensor_version(self.dgrad_sf_packed) == self._dgrad_sf_init_ver
-                    and (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte
-                )
-            if can_reuse:
-                cached_ret = self.dgrad_sf_packed
-                if is_2d and cached_ret.ndim == 6:
-                    cached_ret = cached_ret.squeeze(0)
-                elif (not is_2d) and cached_ret.ndim == 5:
-                    cached_ret = cached_ret.unsqueeze(0)
-                return cached_ret
         if sc_e8 is None:
-            if self.dgrad_sf_packed is None:
+            if sf_e8 is None:
                 raise ValueError("MXFP8Weight32x32 has tile_scales=None and missing dgrad_sf_packed")
-            src_packed = self.dgrad_sf_packed
+            src_packed = sf_e8
             if is_2d and src_packed.ndim == 6:
                 src_packed = src_packed.squeeze(0)
             elif (not is_2d) and src_packed.ndim == 5:
                 src_packed = src_packed.unsqueeze(0)
+            if (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte:
+                return src_packed
             sc_2d = unpack_sf_128x4(src_packed, k, m // MXFP8_BLOCK_SIZE)
             return pack_sf_128x4(sc_2d, pad_byte=sf_pad_byte)
         sc_2d = (
@@ -3138,6 +3375,55 @@ if triton is not None:
             min_v = tl.cast(-1, tl.int64) - tl.cast(9223372036854775807, tl.int64)
         safe = tl.where(raw_i64 == min_v, tl.cast(0, tl.int64), raw_i64)
         return tl.where(raw_i64 == min_v, raw_i64, tl.cast(0, tl.int64) - safe)
+
+    @triton.jit
+    def _triton_mm_f32_ieee_kernel(
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        M: tl.int64,
+        N: tl.int64,
+        K: tl.int64,
+        num_pid_n: tl.int64,
+        stride_am: tl.int64,
+        stride_ak: tl.int64,
+        stride_bk: tl.int64,
+        stride_bn: tl.int64,
+        stride_cm: tl.int64,
+        stride_cn: tl.int64,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        pid_m = pid // num_pid_n
+        pid_n = pid % num_pid_n
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+        mask_m = offs_m < M
+        mask_n = offs_n < N
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        a_base = a_ptr + offs_m[:, None] * stride_am
+        b_base = b_ptr + offs_n[None, :] * stride_bn
+        k = tl.cast(0, tl.int64)
+        while k < K:
+            k_idx = k + offs_k
+            mask_k = k_idx < K
+            a_tile = tl.load(
+                a_base + k_idx[None, :] * stride_ak,
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            )
+            b_tile = tl.load(
+                b_base + k_idx[:, None] * stride_bk,
+                mask=mask_k[:, None] & mask_n[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(a_tile, b_tile, acc, input_precision="ieee")
+            k += BLOCK_K
+        c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+        tl.store(c_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
 
     @triton.jit(debug=True)
     def _validate_and_narrow_cu_seqlens_i32_kernel(
@@ -8279,13 +8565,10 @@ class _ActQdDedupScope:
 class _Sm90ActQdDedupScopeCtx:
     """Lightweight re-entrant context manager for ``sm90_act_qd_dedup_scope`` (zero generator overhead)."""
 
-    __slots__ = ("_tensors", "_scope", "_stack", "_extra")
+    __slots__ = ("_tensors",)
 
     def __init__(self, tensors: Tuple[Tensor, ...]) -> None:
         self._tensors = tensors
-        self._scope: Optional[_ActQdDedupScope] = None
-        self._stack: Optional[List[_ActQdDedupScope]] = None
-        self._extra: Optional[List[Tuple[_ActQdDedupScope, List[_ActQdDedupScope]]]] = None
 
     def __enter__(self) -> None:
         tensors = self._tensors
@@ -8321,60 +8604,58 @@ class _Sm90ActQdDedupScopeCtx:
         if stack is None:
             stack = []
             _SM90_ACT_QD_TLS.scopes = stack
+        ctx_map = getattr(_SM90_ACT_QD_TLS, "ctx_scopes", None)
+        if ctx_map is None:
+            ctx_map = {}
+            _SM90_ACT_QD_TLS.ctx_scopes = ctx_map
+        cid = id(self)
+        added_global = False
+        pushed_stack = False
         try:
             with _SM90_ACT_QD_LOCK:
-                if self._scope is None:
-                    self._scope = scope
-                    self._stack = stack
-                else:
-                    extra = self._extra
-                    if extra is None:
-                        extra = []
-                        self._extra = extra
-                    extra.append((scope, stack))
                 _SM90_ACT_QD_ACTIVE_SCOPES.add(scope)
+                added_global = True
             stack.append(scope)
+            pushed_stack = True
+            entries = ctx_map.get(cid)
+            if entries is None:
+                ctx_map[cid] = [scope]
+            else:
+                entries.append(scope)
         except BaseException:
-            self.__exit__(None, None, None)
+            if pushed_stack and stack and stack[-1] is scope:
+                stack.pop()
+            if added_global:
+                with _SM90_ACT_QD_LOCK:
+                    scope.closed = True
+                    scope.slots.clear()
+                    _SM90_ACT_QD_ACTIVE_SCOPES.discard(scope)
             raise
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        cur_stack = getattr(_SM90_ACT_QD_TLS, "scopes", None)
-        with _SM90_ACT_QD_LOCK:
-            scope: Optional[_ActQdDedupScope] = None
-            stack: Optional[List[_ActQdDedupScope]] = None
-            extra = self._extra
-            if extra:
-                if cur_stack is not None:
-                    for i in range(len(extra) - 1, -1, -1):
-                        if extra[i][1] is cur_stack:
-                            scope, stack = extra.pop(i)
-                            break
-                if scope is None:
-                    if self._scope is not None and (cur_stack is None or self._stack is cur_stack):
-                        scope = self._scope
-                        stack = self._stack
-                        self._scope, self._stack = extra.pop()
-                    else:
-                        scope, stack = extra.pop()
-            else:
-                scope = self._scope
-                stack = self._stack
-                self._scope = None
-                self._stack = None
-            if scope is not None:
-                scope.closed = True
-                scope.slots.clear()
-                _SM90_ACT_QD_ACTIVE_SCOPES.discard(scope)
-        if scope is None or stack is None:
+        ctx_map = getattr(_SM90_ACT_QD_TLS, "ctx_scopes", None)
+        if not ctx_map:
             return
-        if stack and stack[-1] is scope:
-            stack.pop()
-        else:
-            for i in range(len(stack) - 1, -1, -1):
-                if stack[i] is scope:
-                    stack.pop(i)
-                    break
+        cid = id(self)
+        entries = ctx_map.get(cid)
+        if not entries:
+            return
+        scope = entries.pop()
+        if not entries:
+            ctx_map.pop(cid, None)
+        with _SM90_ACT_QD_LOCK:
+            scope.closed = True
+            scope.slots.clear()
+            _SM90_ACT_QD_ACTIVE_SCOPES.discard(scope)
+        stack = getattr(_SM90_ACT_QD_TLS, "scopes", None)
+        if stack:
+            if stack[-1] is scope:
+                stack.pop()
+            else:
+                for i in range(len(stack) - 1, -1, -1):
+                    if stack[i] is scope:
+                        stack.pop(i)
+                        break
 
 
 def sm90_act_qd_dedup_scope(*tensors: Tensor) -> _Sm90ActQdDedupScopeCtx:
@@ -8419,8 +8700,32 @@ def _cleanup_sm90_act_qd_cache_at_exit() -> None:
     state = _CG_REPLAY_STATE
     if state is not None:
         with state["lock"]:
-            if state["graph_records"]:
+            if (
+                state["graph_records"]
+                or state.get("unreg_bump_views")
+                or state.get("live_eager_holders")
+            ):
                 had_entries = True
+            eager_lock = state.get("eager_lock")
+            holders_set = state.get("live_eager_holders")
+            if holders_set is not None:
+                if eager_lock is not None:
+                    with eager_lock:
+                        h_refs = list(holders_set)
+                        holders_set.clear()
+                else:
+                    h_refs = list(holders_set)
+                    holders_set.clear()
+                for ref in h_refs:
+                    h = ref()
+                    if h is not None:
+                        h.tensors = None
+                        h.weak_specs = None
+                        h.snaps = None
+                        h.snap_events = None
+            state.get("unreg_bump_views", []).clear()
+            state.get("unreg_guards", []).clear()
+            state.get("unreg_graph_replays", {}).clear()
             state["graph_records"].clear()
             state["active_by_dev"].clear()
             state["active_tokens"].clear()
@@ -8463,8 +8768,19 @@ def _install_cuda_graph_replay_hooks() -> None:
                 "replay_gen": [0],
                 "zero_storages": {},
                 "graph_records": {},
+                "unreg_bump_views": [],
+                "unreg_guards": [],
+                "unreg_graph_replays": {},
+                "eager_lock": threading.Lock(),
+                "live_eager_holders": set(),
                 "clear_callbacks": weakref.WeakSet(),
             }
+
+            def _evict_eager_holder(ref: Any) -> None:
+                with state["eager_lock"]:
+                    state["live_eager_holders"].discard(ref)
+
+            state["evict_eager_holder"] = _evict_eager_holder
 
             def _evict_record(gid: int, ref: Any) -> None:
                 with state["lock"]:
@@ -8476,6 +8792,12 @@ def _install_cuda_graph_replay_hooks() -> None:
                         if tok is not None:
                             state["active_tokens"].discard(tok)
 
+            def _evict_unreg_graph(gid: int, ref: Any) -> None:
+                with state["lock"]:
+                    u_entry = state["unreg_graph_replays"].get(gid)
+                    if u_entry is not None and u_entry[0] is ref:
+                        state["unreg_graph_replays"].pop(gid, None)
+
             def _clear_all_subscribers() -> None:
                 with state["lock"]:
                     cbs = list(state["clear_callbacks"])
@@ -8485,25 +8807,108 @@ def _install_cuda_graph_replay_hooks() -> None:
                     except Exception:
                         pass
 
+            def _snapshot_live_eager_holders() -> None:
+                holders_set = state["live_eager_holders"]
+                if not holders_set:
+                    return
+                with state["eager_lock"]:
+                    refs = list(holders_set)
+                if not refs:
+                    return
+                with torch.inference_mode(False), torch.no_grad():
+                    for ref in refs:
+                        h = ref()
+                        if h is None or h.snaps is not None:
+                            continue
+                        src_tensors = h.resolve_live_tensors()
+                        if src_tensors is None:
+                            continue
+                        snaps: list[Optional[Tensor]] = []
+                        events: Dict[int, Any] = {}
+                        for t in src_tensors:
+                            if t is None or not t.is_cuda or t.numel() == 0:
+                                snaps.append(None)
+                                continue
+                            t_dev = t.device
+                            d_idx = t_dev.index if t_dev.index is not None else _CUDA_GET_DEVICE()
+                            with _maybe_cuda_device(t_dev):
+                                t_snap = _to_contiguous_resolved(t).clone() if t.is_neg() else t.clone()
+                                snaps.append(t_snap)
+                                ev = torch.cuda.Event()
+                                ev.record(torch.cuda.current_stream(t_dev))
+                                events[d_idx] = ev
+                        with state["lock"]:
+                            if h.snaps is None:
+                                h.snaps = tuple(snaps)
+                                h.snap_events = events
+
             def _bump_graph_targets(graph_obj: Any) -> None:
                 gid = id(graph_obj)
+                is_registered = False
+                views_snapshot: list[Tuple[Tensor, bool, int]] = []
+                rc = 0
+                unreg_snapshot: list[list[Any]] = []
                 with state["lock"]:
                     entry = state["graph_records"].get(gid)
-                    if entry is None:
-                        return
-                    g_ref, bump_views, _, replay_cnt, _ = entry
-                    if g_ref() is not graph_obj:
-                        state["graph_records"].pop(gid, None)
-                        return
-                    replay_cnt[0] += 1
-                    rc = replay_cnt[0]
-                    views_snapshot = list(bump_views)
+                    if entry is not None:
+                        if entry[0]() is graph_obj:
+                            is_registered = True
+                            entry[3][0] += 1
+                            rc = entry[3][0]
+                            views_snapshot = list(entry[1])
+                        else:
+                            state["graph_records"].pop(gid, None)
+                    if not is_registered:
+                        u_entry = state["unreg_graph_replays"].get(gid)
+                        if u_entry is None or u_entry[0]() is not graph_obj:
+                            try:
+                                ug_ref = weakref.ref(graph_obj, lambda r, k=gid: _evict_unreg_graph(k, r))
+                            except TypeError:
+                                ug_ref = None
+                            rc = 1
+                            if ug_ref is not None:
+                                state["unreg_graph_replays"][gid] = (ug_ref, [1])
+                        else:
+                            u_entry[1][0] += 1
+                            rc = u_entry[1][0]
+                        unreg_snapshot = list(state["unreg_bump_views"])
+                if is_registered:
+                    with torch.inference_mode(False), torch.no_grad():
+                        for bv, is_fresh, cap_ver in views_snapshot:
+                            try:
+                                if is_fresh and rc == 1 and int(bv._version) == cap_ver:
+                                    continue
+                                bv.zero_()
+                            except Exception:
+                                pass
+                    return
+                if not unreg_snapshot:
+                    return
                 with torch.inference_mode(False), torch.no_grad():
-                    for bv, is_fresh, cap_ver in views_snapshot:
+                    for rec in unreg_snapshot:
+                        bv, is_fresh, cap_ver, _st_key, t_dev, _t_stream, u_snap, detached, _tid, _tw = rec
                         try:
-                            if is_fresh and rc == 1 and int(bv._version) == cap_ver:
+                            delta = rc - u_snap.get(gid, 0)
+                            if is_fresh and delta <= 1 and int(bv._version) == cap_ver:
                                 continue
                             bv.zero_()
+                            if not detached:
+                                with state["lock"]:
+                                    zero_st = state["zero_storages"].get(t_dev)
+                                if zero_st is None and not _is_cuda_stream_capturing(torch.device("cuda", t_dev)):
+                                    zero_st = torch.empty(
+                                        (0,), dtype=torch.uint8, device=torch.device("cuda", t_dev)
+                                    ).untyped_storage()
+                                    with state["lock"]:
+                                        zero_st = state["zero_storages"].setdefault(t_dev, zero_st)
+                                if zero_st is not None:
+                                    try:
+                                        vh = bv.detach()
+                                        vh.set_(zero_st, 0, (0,), (1,))
+                                        rec[0] = vh
+                                        rec[7] = True
+                                    except Exception:
+                                        pass
                         except Exception:
                             pass
 
@@ -8544,11 +8949,17 @@ def _install_cuda_graph_replay_hooks() -> None:
                         state["graph_stream"][gid] = (cur_dev, cur_stream)
                         dev_list = state["active_by_dev"].setdefault(cur_dev, [])
                         dev_list.append((g_ref, cur_stream, cap_token))
-                        state["graph_records"][gid] = (g_ref, [], {}, [0], set())
+                        state["graph_records"][gid] = (g_ref, [], {}, [0], set(), {})
                     stack.append((g_ref, cur_dev, cur_stream, cap_token))
                 return ret
 
-            def _retire_capture(graph_obj: Any, *, finalize_versions: bool) -> None:
+            def _retire_capture(
+                graph_obj: Any,
+                *,
+                finalize_versions: bool,
+                pre_dev: Optional[int] = None,
+                pre_stream: Optional[int] = None,
+            ) -> None:
                 gid = id(graph_obj)
                 removed_dev: Optional[int] = None
                 stack = getattr(state["tls"], "stack", None)
@@ -8584,17 +8995,64 @@ def _install_cuda_graph_replay_hooks() -> None:
                                     dev_list.pop(i)
                             if not dev_list:
                                 state["active_by_dev"].pop(d_key, None)
-                    if finalize_versions:
-                        entry = state["graph_records"].get(gid)
-                        if entry is not None and entry[0]() is graph_obj:
+                    entry = state["graph_records"].get(gid)
+                    if entry is not None and entry[0]() is graph_obj:
+                        if finalize_versions:
                             bump_views = entry[1]
                             for idx, (bv, is_fresh, _old_ver) in enumerate(bump_views):
                                 try:
                                     bump_views[idx] = (bv, is_fresh, int(bv._version))
                                 except Exception:
                                     pass
+                    elif pre_dev is not None and pre_stream is not None:
+                        # Promote unregistered capture records (e.g. pre-import bound capture_begin)
+                        # on this stream directly into a first-class per-graph record!
+                        rem_views = []
+                        matched_views = []
+                        for rec in state["unreg_bump_views"]:
+                            if rec[4] == pre_dev and rec[5] == pre_stream:
+                                matched_views.append(rec)
+                            else:
+                                rem_views.append(rec)
+                        state["unreg_bump_views"][:] = rem_views
+                        rem_guards = []
+                        matched_guards = []
+                        for g_dev, g_stream, g_wref in state["unreg_guards"]:
+                            g_obj = g_wref()
+                            if g_obj is None:
+                                continue
+                            if g_dev == pre_dev and g_stream == pre_stream:
+                                matched_guards.append(g_obj)
+                            else:
+                                rem_guards.append((g_dev, g_stream, g_wref))
+                        state["unreg_guards"][:] = rem_guards
+                        if finalize_versions and (matched_views or matched_guards):
+                            try:
+                                g_ref = weakref.ref(graph_obj, lambda r, k=gid: _evict_record(k, r))
+                            except TypeError:
+                                g_ref = None
+                            if g_ref is not None:
+                                promoted_views: list[Tuple[Tensor, bool, int]] = []
+                                for rec in matched_views:
+                                    bv_u, is_fresh_u = rec[0], rec[1]
+                                    try:
+                                        v_now = int(bv_u._version)
+                                    except Exception:
+                                        v_now = rec[2]
+                                    promoted_views.append((bv_u, is_fresh_u, v_now))
+                                replay_cnt = [0]
+                                state["graph_records"][gid] = (g_ref, promoted_views, {}, replay_cnt, set(), {})
+                                for g_obj in matched_guards:
+                                    g_obj.bound_cnt = replay_cnt
 
             def _wrapped_capture_end(self, *args: Any, **kwargs: Any):
+                pre_end_dev: Optional[int] = None
+                pre_end_stream: Optional[int] = None
+                try:
+                    pre_end_dev = torch.cuda.current_device()
+                    pre_end_stream = int(torch.cuda.current_stream(pre_end_dev).cuda_stream)
+                except Exception:
+                    pass
                 try:
                     ret = orig_end(self, *args, **kwargs)
                 except BaseException as exc:
@@ -8612,12 +9070,23 @@ def _install_cuda_graph_replay_hooks() -> None:
                             pass
                     if still_capturing:
                         raise
-                    _retire_capture(self, finalize_versions=False)
+                    _retire_capture(
+                        self,
+                        finalize_versions=False,
+                        pre_dev=pre_end_dev,
+                        pre_stream=pre_end_stream,
+                    )
                     raise
-                _retire_capture(self, finalize_versions=True)
+                _retire_capture(
+                    self,
+                    finalize_versions=True,
+                    pre_dev=pre_end_dev,
+                    pre_stream=pre_end_stream,
+                )
                 return ret
 
             def _wrapped_replay(self, *args: Any, **kwargs: Any):
+                _snapshot_live_eager_holders()
                 _clear_all_subscribers()
                 ret = orig_replay(self, *args, **kwargs)
                 with state["lock"]:
@@ -8637,6 +9106,9 @@ def _install_cuda_graph_replay_hooks() -> None:
                         entry = state["graph_records"].get(gid)
                         if entry is not None and entry[0]() is self:
                             state["graph_records"].pop(gid, None)
+                        u_entry = state["unreg_graph_replays"].get(gid)
+                        if u_entry is not None and u_entry[0]() is self:
+                            state["unreg_graph_replays"].pop(gid, None)
                     return ret
 
                 cg_cls.reset = _wrapped_reset  # type: ignore[method-assign]
@@ -8646,6 +9118,16 @@ def _install_cuda_graph_replay_hooks() -> None:
         with state["lock"]:
             state["clear_callbacks"].add(clear_sm90_act_qd_cache)
             replay_gen = state.setdefault("replay_gen", [0])
+            state.setdefault("unreg_bump_views", [])
+            state.setdefault("unreg_guards", [])
+            state.setdefault("unreg_graph_replays", {})
+            state.setdefault("eager_lock", threading.Lock())
+            state.setdefault("live_eager_holders", set())
+            if "evict_eager_holder" not in state:
+                def _evict_eager_holder_fallback(ref: Any, st: Dict[str, Any] = state) -> None:
+                    with st["eager_lock"]:
+                        st["live_eager_holders"].discard(ref)
+                state["evict_eager_holder"] = _evict_eager_holder_fallback
         _CG_REPLAY_STATE = state
         _CG_ACTIVE_BY_DEV = state["active_by_dev"]
         _CG_REPLAY_GEN = replay_gen
@@ -9000,14 +9482,23 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
             if bias is not None:
                 out = out + bias
         if fwd_capturing:
-            if _CG_ACTIVE_BY_DEV:
-                _record_graph_mutated_tensor(out, fresh=True)
-                if not _shares_version_counter(x_2d, x_in):
-                    _record_graph_mutated_tensor(x_2d, fresh=True)
-            ctx._cg_replay_cnts, ctx._cg_unreg_gen = _capture_replay_guard_state(dev)
+            _record_graph_mutated_tensor(out, fresh=True)
+            if not _shares_version_counter(x_2d, x_in):
+                _record_graph_mutated_tensor(x_2d, fresh=True)
+            ctx._cg_replay_cnts, ctx._cg_unreg_guard = _capture_replay_guard_state(dev)
+            ctx._cg_eager_holder = None
         else:
             ctx._cg_replay_cnts = ()
-            ctx._cg_unreg_gen = -1
+            ctx._cg_unreg_guard = None
+            need_dx_fwd = bool(ctx.needs_input_grad[0])
+            need_dw_fwd = bool(ctx.needs_input_grad[1])
+            ctx._cg_eager_holder = (
+                _register_eager_saved_holder(
+                    (x_2d if need_dw_fwd else None, weight if need_dx_fwd else None)
+                )
+                if (need_dx_fwd or need_dw_fwd)
+                else None
+            )
 
         ctx.save_for_backward(x_2d, weight)
         ctx.orig_shape = orig_shape
@@ -9024,8 +9515,8 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: Tensor):
-        if ctx._cg_replay_cnts or ctx._cg_unreg_gen >= 0:
-            _check_cg_replay_cnts(ctx._cg_replay_cnts, ctx._cg_unreg_gen)
+        if ctx._cg_replay_cnts or ctx._cg_unreg_guard is not None:
+            _check_cg_replay_cnts(ctx._cg_replay_cnts, ctx._cg_unreg_guard)
         x_2d, weight = ctx.saved_tensors
         dev = x_2d.device
         x_dtype = ctx.x_dtype
@@ -9045,16 +9536,28 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
         if not (need_dx or need_dw or need_dbias):
             return (None, None, None, None, None) if n_inputs == 5 else (None, None, None, None, None, None)
 
+        holder = getattr(ctx, "_cg_eager_holder", None)
+        if holder is not None and holder.snaps is not None:
+            _wait_eager_holder_events(holder, dev)
+            if holder.snaps[0] is not None:
+                x_2d = holder.snaps[0]
+            if holder.snaps[1] is not None:
+                weight = holder.snaps[1]
+
         dbias: Optional[Tensor] = None
         dx: Optional[Tensor] = None
         dw: Optional[Tensor] = None
+        bwd_capturing = False
         with _maybe_cuda_device(dev), _suppress_internal_capture_recording():
+            bwd_capturing = _is_cuda_stream_capturing(dev, _dev_ready=True)
             if need_dw:
                 x_2d = _normalize_unpacked_saved(x_2d, dev)
             if w_hat is not None:
-                if _is_cuda_stream_capturing(dev, _dev_ready=True) or _safe_tensor_version(weight) != ctx.w_version:
+                if bwd_capturing or _safe_tensor_version(weight) != ctx.w_version:
                     w_hat = None
                     flag_w = None
+            if need_dx:
+                weight = _normalize_unpacked_saved(weight, dev)
             if need_dbias:
                 db = _reduce_grad_to_shape(dy, ctx.bias_shape)
                 dbias = db if db.dtype == ctx.bias_dtype else db.to(dtype=ctx.bias_dtype)
@@ -9140,7 +9643,7 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
                         _dev_ready=True,
                     )
                     del dy_col, x_col
-        if _CG_ACTIVE_BY_DEV:
+        if bwd_capturing:
             _record_graph_mutated_tensor(dx, fresh=True)
             _record_graph_mutated_tensor(dw, fresh=True)
             if dbias is not None and not _shares_version_counter(dbias, dy):
@@ -9149,6 +9652,124 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
         if n_inputs == 5:
             return dx, dw, None, None, None
         return dx, dw, None, None, None, dbias
+
+
+class _LinearFallbackMatmulFunc(torch.autograd.Function):
+    """Exact IEEE-754 FP32 / non-TF32 fallback dense matmul ``X @ W^T`` with CUDAGraph safety."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, weight: Tensor) -> Tensor:
+        _assert_same_device("x", x, "weight", weight)
+        dev = x.device
+        orig_shape = tuple(x.shape)
+        k = int(orig_shape[-1])
+        n = int(weight.shape[0])
+        m = int(orig_shape[0]) if x.ndim == 2 else int(math.prod(orig_shape[:-1]))
+        use_f32 = (x.dtype == torch.float32) or (x.dtype != weight.dtype)
+        dev_ctx = _maybe_cuda_device(dev) if dev.type == "cuda" else _NULL_CTX
+        with dev_ctx, _suppress_internal_capture_recording():
+            fwd_capturing = dev.type == "cuda" and _is_cuda_stream_capturing(dev, _dev_ready=True)
+            x_c = _to_contiguous_resolved(x)
+            x_2d = x_c if x_c.ndim == 2 else x_c.view(m, k)
+            w_c = _to_contiguous_resolved(weight)
+            if m == 0 or n == 0:
+                y_2d = torch.empty((m, n), dtype=x.dtype, device=dev)
+            elif k == 0:
+                y_2d = torch.zeros((m, n), dtype=x.dtype, device=dev)
+            elif use_f32:
+                y_f32 = _mm_f32_exact(x_2d, w_c.t())
+                y_2d = y_f32 if y_f32.dtype == x.dtype else y_f32.to(dtype=x.dtype)
+            else:
+                with torch.amp.autocast(device_type=dev.type, enabled=False):
+                    y_2d = torch.mm(x_2d, w_c.t())
+            out = y_2d if len(orig_shape) == 2 else y_2d.view(*orig_shape[:-1], n)
+        if fwd_capturing:
+            _record_graph_mutated_tensor(out, fresh=True)
+            if not _shares_version_counter(x_2d, x):
+                _record_graph_mutated_tensor(x_2d, fresh=True)
+            ctx._cg_replay_cnts, ctx._cg_unreg_guard = _capture_replay_guard_state(dev)
+            ctx._cg_eager_holder = None
+        else:
+            ctx._cg_replay_cnts = ()
+            ctx._cg_unreg_guard = None
+            need_dx_fwd = bool(ctx.needs_input_grad[0])
+            need_dw_fwd = bool(ctx.needs_input_grad[1])
+            ctx._cg_eager_holder = (
+                _register_eager_saved_holder(
+                    (x_2d if need_dw_fwd else None, weight if need_dx_fwd else None)
+                )
+                if (dev.type == "cuda" and (need_dx_fwd or need_dw_fwd))
+                else None
+            )
+        ctx.save_for_backward(x_2d, weight)
+        ctx.orig_shape = orig_shape
+        ctx.x_dtype = x.dtype
+        ctx.w_dtype = weight.dtype
+        ctx.use_f32 = use_f32
+        ctx.m = m
+        ctx.k = k
+        ctx.n = n
+        return out
+
+    @staticmethod
+    def backward(ctx, dy: Tensor):
+        if ctx._cg_replay_cnts or ctx._cg_unreg_guard is not None:
+            _check_cg_replay_cnts(ctx._cg_replay_cnts, ctx._cg_unreg_guard)
+        x_2d, weight = ctx.saved_tensors
+        dev = x_2d.device
+        _assert_same_device("x", x_2d, "dy", dy)
+        _assert_supported_mxfp8_dtype("dy", dy)
+        _require_aligned_tensor("dy", dy)
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        if not (need_dx or need_dw):
+            return None, None
+        holder = getattr(ctx, "_cg_eager_holder", None)
+        if holder is not None and holder.snaps is not None:
+            _wait_eager_holder_events(holder, dev)
+            if holder.snaps[0] is not None:
+                x_2d = holder.snaps[0]
+            if holder.snaps[1] is not None:
+                weight = holder.snaps[1]
+        dx: Optional[Tensor] = None
+        dw: Optional[Tensor] = None
+        bwd_capturing = False
+        dev_ctx = _maybe_cuda_device(dev) if dev.type == "cuda" else _NULL_CTX
+        with dev_ctx, _suppress_internal_capture_recording():
+            bwd_capturing = dev.type == "cuda" and _is_cuda_stream_capturing(dev, _dev_ready=True)
+            dy_res = _to_contiguous_resolved(dy)
+            dy_2d = dy_res if dy_res.ndim == 2 else dy_res.view(ctx.m, ctx.n)
+            if need_dx:
+                if ctx.m == 0 or ctx.k == 0:
+                    dx = torch.empty(ctx.orig_shape, dtype=ctx.x_dtype, device=dev)
+                elif ctx.n == 0:
+                    dx = torch.zeros(ctx.orig_shape, dtype=ctx.x_dtype, device=dev)
+                else:
+                    w_in = _normalize_unpacked_saved(weight, dev)
+                    if ctx.use_f32:
+                        dx_f32 = _mm_f32_exact(dy_2d, w_in)
+                        dx_2d = dx_f32 if dx_f32.dtype == ctx.x_dtype else dx_f32.to(dtype=ctx.x_dtype)
+                    else:
+                        with torch.amp.autocast(device_type=dev.type, enabled=False):
+                            dx_2d = torch.mm(dy_2d, w_in)
+                    dx = dx_2d if dx_2d.shape == ctx.orig_shape else dx_2d.view(ctx.orig_shape)
+            if need_dw:
+                if ctx.n == 0 or ctx.k == 0:
+                    dw = torch.empty((ctx.n, ctx.k), dtype=ctx.w_dtype, device=dev)
+                elif ctx.m == 0:
+                    dw = torch.zeros((ctx.n, ctx.k), dtype=ctx.w_dtype, device=dev)
+                else:
+                    x_in = _normalize_unpacked_saved(x_2d, dev)
+                    if ctx.use_f32:
+                        dw_f32 = _mm_f32_exact(dy_2d.t(), x_in)
+                        dw = dw_f32 if dw_f32.dtype == ctx.w_dtype else dw_f32.to(dtype=ctx.w_dtype)
+                    else:
+                        with torch.amp.autocast(device_type=dev.type, enabled=False):
+                            dw = torch.mm(dy_2d.t(), x_in)
+        if bwd_capturing:
+            _record_graph_mutated_tensor(dx, fresh=True)
+            _record_graph_mutated_tensor(dw, fresh=True)
+        return dx, dw
 
 
 def _linear_fallback(x: Tensor, weight: Tensor, bias: Optional[Tensor] = None) -> Tensor:
@@ -9161,33 +9782,20 @@ def _linear_fallback(x: Tensor, weight: Tensor, bias: Optional[Tensor] = None) -
     _require_aligned_tensor("weight", weight)
     if bias is not None:
         _require_aligned_tensor("bias", bias)
-    if x.dtype != weight.dtype:
-        with _ieee_fp32_matmul_context(x.device):
-            xf = x if x.dtype == torch.float32 else x.float()
-            wf = weight if weight.dtype == torch.float32 else weight.float()
-            if xf is not x:
-                _record_graph_mutated_tensor(xf, fresh=True)
-            if wf is not weight:
-                _record_graph_mutated_tensor(wf, fresh=True)
-            y = F.linear(xf, wf, None)
-        out = y if y.dtype == x.dtype else y.to(dtype=x.dtype)
-        res = out + bias if bias is not None else out
+    if _FWD_AD_MOD._current_level >= 0:
+        for nm, t_chk in (("x", x), ("weight", weight), ("bias", bias)):
+            if _has_forward_ad_tangent(t_chk):
+                raise RuntimeError(
+                    f"`_linear_fallback` does not support forward-mode automatic differentiation on `{nm}` "
+                    f"(dual tensor with tangent detected)."
+                )
+    out = _LinearFallbackMatmulFunc.apply(x, weight)
+    if bias is not None:
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            res = out + bias
         _record_graph_mutated_tensor(res, fresh=True)
-        _register_autograd_cg_replay_guard(res)
         return res
-    if x.dtype == torch.float32:
-        with _ieee_fp32_matmul_context(x.device):
-            out = F.linear(x, weight, None)
-            res = out + bias if bias is not None else out
-        _record_graph_mutated_tensor(res, fresh=True)
-        _register_autograd_cg_replay_guard(res)
-        return res
-    with torch.amp.autocast(device_type=x.device.type, enabled=False):
-        out = F.linear(x, weight, None)
-        res = out + bias if bias is not None else out
-    _record_graph_mutated_tensor(res, fresh=True)
-    _register_autograd_cg_replay_guard(res)
-    return res
+    return out
 
 
 def sm90_mxfp8_linear_fn(
@@ -9321,14 +9929,23 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
                 _dev_ready=True,
             )
         if fwd_capturing:
-            if _CG_ACTIVE_BY_DEV:
-                _record_graph_mutated_tensor(y, fresh=True)
-                if not _shares_version_counter(x_c, x):
-                    _record_graph_mutated_tensor(x_c, fresh=True)
-            ctx._cg_replay_cnts, ctx._cg_unreg_gen = _capture_replay_guard_state(dev)
+            _record_graph_mutated_tensor(y, fresh=True)
+            if not _shares_version_counter(x_c, x):
+                _record_graph_mutated_tensor(x_c, fresh=True)
+            ctx._cg_replay_cnts, ctx._cg_unreg_guard = _capture_replay_guard_state(dev)
+            ctx._cg_eager_holder = None
         else:
             ctx._cg_replay_cnts = ()
-            ctx._cg_unreg_gen = -1
+            ctx._cg_unreg_guard = None
+            need_dx_fwd = bool(ctx.needs_input_grad[0])
+            need_dw_fwd = bool(ctx.needs_input_grad[1])
+            ctx._cg_eager_holder = (
+                _register_eager_saved_holder(
+                    (x_c if need_dw_fwd else None, w if need_dx_fwd else None, cu_i32)
+                )
+                if (need_dx_fwd or need_dw_fwd)
+                else None
+            )
 
         ctx.save_for_backward(x_c, w, cu_i32)
         ctx.x_dtype = x_dtype
@@ -9342,8 +9959,8 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: Tensor):
-        if ctx._cg_replay_cnts or ctx._cg_unreg_gen >= 0:
-            _check_cg_replay_cnts(ctx._cg_replay_cnts, ctx._cg_unreg_gen)
+        if ctx._cg_replay_cnts or ctx._cg_unreg_guard is not None:
+            _check_cg_replay_cnts(ctx._cg_replay_cnts, ctx._cg_unreg_guard)
         x_c, w, cu_seqlens_m = ctx.saved_tensors
         dev = x_c.device
         _assert_same_device("x_c", x_c, "dy", dy)
@@ -9360,25 +9977,39 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
         if not (need_dx or need_dw):
             return None, None, None, None, None, None
 
+        holder = getattr(ctx, "_cg_eager_holder", None)
+        if holder is not None and holder.snaps is not None:
+            _wait_eager_holder_events(holder, dev)
+            if holder.snaps[0] is not None:
+                x_c = holder.snaps[0]
+            if holder.snaps[1] is not None:
+                w = holder.snaps[1]
+            if holder.snaps[2] is not None:
+                cu_seqlens_m = holder.snaps[2]
+
         x_c = _normalize_unpacked_saved(x_c, dev)
         dy_c = _to_contiguous_resolved(dy)
         total_rows = int(x_c.shape[0])
+        cu_seqlens_m = _normalize_unpacked_saved(cu_seqlens_m, dev)
         if (
-            not cu_seqlens_m.is_contiguous()
-            or cu_seqlens_m.is_neg()
-            or cu_seqlens_m.dtype != torch.int32
-            or cu_seqlens_m.device != dev
+            cu_seqlens_m.dtype != torch.int32
+            or cu_seqlens_m.ndim != 1
+            or int(cu_seqlens_m.numel()) < 1
         ):
             cu_seqlens_m = _cu_to_i32(cu_seqlens_m, dev, expected_total_rows=total_rows)
         num_e = int(cu_seqlens_m.numel()) - 1
 
         dx: Optional[Tensor] = None
         dw: Optional[Tensor] = None
+        bwd_capturing = False
         with _maybe_cuda_device(dev), _suppress_internal_capture_recording(), _trust_validated_cu(cu_seqlens_m, total_rows):
+            bwd_capturing = _is_cuda_stream_capturing(dev, _dev_ready=True)
             if w_hat is not None:
-                if _is_cuda_stream_capturing(dev, _dev_ready=True) or _safe_tensor_version(w) != ctx.w_version:
+                if bwd_capturing or _safe_tensor_version(w) != ctx.w_version:
                     w_hat = None
                     flag_w = None
+            if need_dx:
+                w = _normalize_unpacked_saved(w, dev)
             cu_blks = _compute_varlen_k_cu_blks_i32(cu_seqlens_m, _dev_ready=True) if (need_dw and num_e > 1) else None
             flags = _alloc_boundary_flag(dev, 2)
             flag_dx, flag_dw = flags[0:1], flags[1:2]
@@ -9465,7 +10096,7 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
                 )
                 dw = dw_3d.reshape(w.shape) if ctx.w_was_2d else dw_3d
                 del dy_col, x_col
-        if _CG_ACTIVE_BY_DEV:
+        if bwd_capturing:
             _record_graph_mutated_tensor(dx, fresh=True)
             _record_graph_mutated_tensor(dw, fresh=True)
 
@@ -9659,15 +10290,35 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                     _dev_ready=True,
                 )
         if fwd_capturing:
-            if _CG_ACTIVE_BY_DEV:
-                _record_graph_mutated_tensor(y, fresh=True)
-                _record_graph_mutated_tensor(g13, fresh=True)
-                if not _shares_version_counter(x_c, x):
-                    _record_graph_mutated_tensor(x_c, fresh=True)
-            ctx._cg_replay_cnts, ctx._cg_unreg_gen = _capture_replay_guard_state(dev)
+            _record_graph_mutated_tensor(y, fresh=True)
+            _record_graph_mutated_tensor(g13, fresh=True)
+            if not _shares_version_counter(x_c, x):
+                _record_graph_mutated_tensor(x_c, fresh=True)
+            ctx._cg_replay_cnts, ctx._cg_unreg_guard = _capture_replay_guard_state(dev)
+            ctx._cg_eager_holder = None
         else:
             ctx._cg_replay_cnts = ()
-            ctx._cg_unreg_gen = -1
+            ctx._cg_unreg_guard = None
+            need_dx_f = bool(ctx.needs_input_grad[0])
+            need_w2_f = bool(ctx.needs_input_grad[1])
+            need_w1_f = (w13 is None) and bool(ctx.needs_input_grad[2])
+            need_w3_f = (w13 is None) and bool(ctx.needs_input_grad[3])
+            need_w13_f = bool(ctx.needs_input_grad[4] if w13 is not None else (need_w1_f or need_w3_f))
+            ctx._cg_eager_holder = (
+                _register_eager_saved_holder(
+                    (
+                        x_c if need_w13_f else None,
+                        g13,
+                        cu_i32,
+                        w2 if (need_dx_f or need_w13_f) else None,
+                        w1 if (need_dx_f and w1 is not None) else None,
+                        w3 if (need_dx_f and w3 is not None) else None,
+                        w13 if (need_dx_f and w13 is not None) else None,
+                    )
+                )
+                if (need_dx_f or need_w2_f or need_w13_f)
+                else None
+            )
         cached_w2 = w2_hat if can_cache_w2 else None
         cached_w2_flag = flag_w2 if can_cache_w2 else None
         del h_hat, w2_hat, w2_3d, w2_in
@@ -9700,8 +10351,8 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: Tensor):
-        if ctx._cg_replay_cnts or ctx._cg_unreg_gen >= 0:
-            _check_cg_replay_cnts(ctx._cg_replay_cnts, ctx._cg_unreg_gen)
+        if ctx._cg_replay_cnts or ctx._cg_unreg_guard is not None:
+            _check_cg_replay_cnts(ctx._cg_replay_cnts, ctx._cg_unreg_guard)
         x_c, g13, cu_seqlens_m, w2, w1_s, w3_s, w13_s = ctx.saved_tensors
         _assert_same_device("x_c", x_c, "dy", dy)
         _assert_supported_mxfp8_dtype("dy", dy)
@@ -9733,13 +10384,31 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
             return None, None, None, None, None, None, None, None, None
 
         dev = x_c.device
+        holder = getattr(ctx, "_cg_eager_holder", None)
+        if holder is not None and holder.snaps is not None:
+            _wait_eager_holder_events(holder, dev)
+            if holder.snaps[0] is not None:
+                x_c = holder.snaps[0]
+            if holder.snaps[1] is not None:
+                g13 = holder.snaps[1]
+            if holder.snaps[2] is not None:
+                cu_seqlens_m = holder.snaps[2]
+            if holder.snaps[3] is not None:
+                w2 = holder.snaps[3]
+            if holder.snaps[4] is not None:
+                w1 = holder.snaps[4]
+            if holder.snaps[5] is not None:
+                w3 = holder.snaps[5]
+            if holder.snaps[6] is not None:
+                w13 = holder.snaps[6]
+
         x_c = _normalize_unpacked_saved(x_c, dev)
         g13 = _normalize_unpacked_saved(g13, dev)
+        cu_seqlens_m = _normalize_unpacked_saved(cu_seqlens_m, dev)
         if (
-            not cu_seqlens_m.is_contiguous()
-            or cu_seqlens_m.is_neg()
-            or cu_seqlens_m.dtype != torch.int32
-            or cu_seqlens_m.device != dev
+            cu_seqlens_m.dtype != torch.int32
+            or cu_seqlens_m.ndim != 1
+            or int(cu_seqlens_m.numel()) < 1
         ):
             cu_seqlens_m = _cu_to_i32(cu_seqlens_m, dev, expected_total_rows=rows)
         dy_c = _to_contiguous_resolved(dy)
@@ -9749,9 +10418,10 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
         dw13: Optional[Tensor] = None
         dx: Optional[Tensor] = None
 
+        bwd_capturing = False
         with _maybe_cuda_device(dev), _suppress_internal_capture_recording(), _trust_validated_cu(cu_seqlens_m, rows):
+            bwd_capturing = _is_cuda_stream_capturing(dev, _dev_ready=True)
             if cached_w2 is not None or cached_w13 is not None:
-                bwd_capturing = _is_cuda_stream_capturing(dev, _dev_ready=True)
                 if cached_w2 is not None and (bwd_capturing or _safe_tensor_version(w2) != ctx.w2_ver):
                     cached_w2 = None
                     cached_w2_flag = None
@@ -9765,6 +10435,16 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                 ):
                     cached_w13 = None
                     cached_w13_flag = None
+            if need_dx or need_w13:
+                w2 = _normalize_unpacked_saved(w2, dev)
+            if need_dx:
+                if ctx.has_w13 and w13 is not None:
+                    w13 = _normalize_unpacked_saved(w13, dev)
+                else:
+                    if w1 is not None:
+                        w1 = _normalize_unpacked_saved(w1, dev)
+                    if w3 is not None:
+                        w3 = _normalize_unpacked_saved(w3, dev)
             cu_blks = _compute_varlen_k_cu_blks_i32(cu_seqlens_m, _dev_ready=True) if rows > 0 else None
             b_flags = _alloc_boundary_flag(dev, 8)
             f_dy_col, f_dy_row, f_w2, f_x_col, f_w13 = (
@@ -9964,7 +10644,7 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                 del w13_dg_hat, w13_3d, w13_in
             del dg13_row_hat, dh
 
-        if _CG_ACTIVE_BY_DEV:
+        if bwd_capturing:
             _record_graph_mutated_tensor(dx, fresh=True)
             _record_graph_mutated_tensor(dw2, fresh=True)
             _record_graph_mutated_tensor(dw1, fresh=True)
@@ -10224,15 +10904,30 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
             ctx.cached_w1_flag = f_w1 if can_cache_w1 else None
             del w1_hat
         if fwd_capturing:
-            if _CG_ACTIVE_BY_DEV:
-                _record_graph_mutated_tensor(out, fresh=True)
-                _record_graph_mutated_tensor(preact, fresh=True)
-                if not _shares_version_counter(x_c, x_in):
-                    _record_graph_mutated_tensor(x_c, fresh=True)
-            ctx._cg_replay_cnts, ctx._cg_unreg_gen = _capture_replay_guard_state(dev)
+            _record_graph_mutated_tensor(out, fresh=True)
+            _record_graph_mutated_tensor(preact, fresh=True)
+            if not _shares_version_counter(x_c, x_in):
+                _record_graph_mutated_tensor(x_c, fresh=True)
+            ctx._cg_replay_cnts, ctx._cg_unreg_guard = _capture_replay_guard_state(dev)
+            ctx._cg_eager_holder = None
         else:
             ctx._cg_replay_cnts = ()
-            ctx._cg_unreg_gen = -1
+            ctx._cg_unreg_guard = None
+            need_x_f = bool(ctx.needs_input_grad[0])
+            need_w0_f = bool(ctx.needs_input_grad[1])
+            need_w1_f = bool(ctx.needs_input_grad[2])
+            ctx._cg_eager_holder = (
+                _register_eager_saved_holder(
+                    (
+                        x_c if need_w0_f else None,
+                        preact,
+                        w0 if need_x_f else None,
+                        w1,
+                    )
+                )
+                if (need_x_f or need_w0_f or need_w1_f)
+                else None
+            )
 
         ctx.save_for_backward(x_c, preact, w0, w1)
         ctx.orig_shape = orig_shape
@@ -10243,8 +10938,8 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: Tensor):
-        if ctx._cg_replay_cnts or ctx._cg_unreg_gen >= 0:
-            _check_cg_replay_cnts(ctx._cg_replay_cnts, ctx._cg_unreg_gen)
+        if ctx._cg_replay_cnts or ctx._cg_unreg_guard is not None:
+            _check_cg_replay_cnts(ctx._cg_replay_cnts, ctx._cg_unreg_guard)
         x_c, preact, w0, w1 = ctx.saved_tensors
         dev = x_c.device
         _assert_same_device("x_c", x_c, "dy", dy)
@@ -10266,20 +10961,36 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
         if not (need_x or need_w0 or need_w1):
             return None, None, None, None
 
+        holder = getattr(ctx, "_cg_eager_holder", None)
+        if holder is not None and holder.snaps is not None:
+            _wait_eager_holder_events(holder, dev)
+            if holder.snaps[0] is not None:
+                x_c = holder.snaps[0]
+            if holder.snaps[1] is not None:
+                preact = holder.snaps[1]
+            if holder.snaps[2] is not None:
+                w0 = holder.snaps[2]
+            if holder.snaps[3] is not None:
+                w1 = holder.snaps[3]
+
         dx: Optional[Tensor] = None
         dw0: Optional[Tensor] = None
         dw1: Optional[Tensor] = None
+        bwd_capturing = False
         with _maybe_cuda_device(dev), _suppress_internal_capture_recording():
+            bwd_capturing = _is_cuda_stream_capturing(dev, _dev_ready=True)
             x_c = _normalize_unpacked_saved(x_c, dev)
             preact = _normalize_unpacked_saved(preact, dev)
             if w0_hat is not None or w1_hat is not None:
-                bwd_capturing = _is_cuda_stream_capturing(dev, _dev_ready=True)
                 if w0_hat is not None and (bwd_capturing or _safe_tensor_version(w0) != ctx.w0_ver):
                     w0_hat = None
                     w0_flag = None
                 if w1_hat is not None and (bwd_capturing or _safe_tensor_version(w1) != ctx.w1_ver):
                     w1_hat = None
                     w1_flag = None
+            w1 = _normalize_unpacked_saved(w1, dev)
+            if need_x:
+                w0 = _normalize_unpacked_saved(w0, dev)
             m = int(x_c.shape[0])
             n = int(w1.shape[0])
             dy_res = _to_contiguous_resolved(dy)
@@ -10423,7 +11134,7 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
                 )
                 del x_col
             del dpre_col, dpre_f32
-        if _CG_ACTIVE_BY_DEV:
+        if bwd_capturing:
             _record_graph_mutated_tensor(dx, fresh=True)
             _record_graph_mutated_tensor(dw0, fresh=True)
             _record_graph_mutated_tensor(dw1, fresh=True)

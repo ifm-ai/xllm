@@ -4622,6 +4622,456 @@ def test_r10_p0_p1_p2_hardening_regression_cuda(monkeypatch):
     assert "return" in hints_1 and "cnts" in hints_2
 
 
+@pytest.mark.skipif(not _is_supported_cuda_gpu(), reason="requires CUDA GPU with CC >= 8.9")
+def test_r11_p0_p1_hardening_regression_cuda(monkeypatch):
+    """Comprehensive regression suite covering all R11 P0 #1-#8 and P1 #1-#6."""
+    import subprocess
+    import sys
+    import threading
+    import typing
+
+    dev = torch.device("cuda:0")
+    s_cg = torch.cuda.Stream(device=dev)
+    W = sm90.MXFP8Weight32x32
+
+    # P0 #1: Misaligned int32 cu_seqlens_m and weight from saved_tensors_hooks must align safely before Triton
+    def _misalign_copy(t: Tensor) -> Tensor:
+        raw_u8 = t.contiguous().reshape(-1).view(torch.uint8)
+        buf = torch.empty(raw_u8.numel() + 1, dtype=torch.uint8, device=t.device)
+        buf[1:].copy_(raw_u8)
+        out_mis = torch.empty((0,), dtype=t.dtype, device=t.device).set_(
+            buf.untyped_storage()[1:], 0, tuple(t.shape), tuple(t.stride())
+        )
+        assert (out_mis.data_ptr() % max(1, t.element_size())) != 0
+        return out_mis
+
+    x_g1 = torch.ones((2, 32), device=dev, dtype=torch.bfloat16)
+    w_g1 = torch.ones((2, 32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    with torch.autograd.graph.saved_tensors_hooks(
+        lambda t: t.detach(),
+        lambda t: _misalign_copy(t) if t.dtype == torch.int32 else t,
+    ):
+        y_g1 = sm90.sm90_mxfp8_grouped_linear_fn(x_g1, w_g1, [1, 1])
+        y_g1.sum().backward()
+    assert w_g1.grad is not None and (w_g1.grad == 1.0).all()
+
+    w2_e1 = torch.ones((2 * 32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    w13_e1 = torch.ones((2 * 64, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    w2_e1_ref = w2_e1.detach().clone().requires_grad_(True)
+    w13_e1_ref = w13_e1.detach().clone().requires_grad_(True)
+    sm90.sm90_mxfp8_grouped_experts_fn(x_g1, [1, 1], 2, w2_e1_ref, w13=w13_e1_ref).sum().backward()
+    with torch.autograd.graph.saved_tensors_hooks(
+        lambda t: t.detach(),
+        lambda t: _misalign_copy(t) if t.dtype == torch.int32 else t,
+    ):
+        sm90.sm90_mxfp8_grouped_experts_fn(x_g1, [1, 1], 2, w2_e1, w13=w13_e1).sum().backward()
+    assert torch.equal(w2_e1.grad, w2_e1_ref.grad) and torch.equal(w13_e1.grad, w13_e1_ref.grad)
+
+    x_d1 = torch.ones((2, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    w_d1 = torch.ones((32, 32), device=dev, dtype=torch.bfloat16)
+    with torch.autograd.graph.saved_tensors_hooks(
+        lambda t: t.detach(),
+        lambda t: _misalign_copy(t) if tuple(t.shape) == (32, 32) else t,
+    ):
+        sm90.sm90_mxfp8_linear_fn(x_d1, w_d1).sum().backward()
+    assert x_d1.grad is not None and (x_d1.grad == 32.0).all()
+
+    # P0 #2: Nested use of shared dedup context across two threads closes inner scope strictly LIFO
+    x_nest = torch.ones((1, 32), device=dev, dtype=torch.bfloat16)
+    w_id = torch.eye(32, device=dev, dtype=torch.bfloat16)
+    cm_nest = sm90.sm90_act_qd_dedup_scope(x_nest)
+    ev_a_entered = threading.Event()
+    ev_b_nested = threading.Event()
+    ev_a_exited = threading.Event()
+    nest_errs: list[BaseException] = []
+
+    def _nest_thread_b():
+        try:
+            torch.cuda.set_device(dev)
+            assert ev_a_entered.wait(timeout=5.0)
+            with cm_nest:
+                with cm_nest:
+                    y_inner = sm90.sm90_mxfp8_linear_fn(x_nest, w_id)
+                    assert (y_inner == 1.0).all()
+                    ev_b_nested.set()
+                    assert ev_a_exited.wait(timeout=5.0)
+                # Exited B_inner while still inside B_outer (which never cached x_nest)
+                alias_n = torch.empty((0,), device=dev, dtype=torch.bfloat16).set_(
+                    x_nest.untyped_storage(), 0, x_nest.shape, x_nest.stride()
+                )
+                alias_n.fill_(2.0)
+                y_outer = sm90.sm90_mxfp8_linear_fn(x_nest, w_id)
+                assert (y_outer == 2.0).all(), f"Stale inner dedup slot leaked into outer scope: got {y_outer[0, 0].item()}"
+        except BaseException as exc:
+            nest_errs.append(exc)
+            ev_b_nested.set()
+
+    tb_n = threading.Thread(target=_nest_thread_b)
+    tb_n.start()
+    try:
+        with cm_nest:
+            ev_a_entered.set()
+            assert ev_b_nested.wait(timeout=5.0)
+        ev_a_exited.set()
+    finally:
+        ev_a_entered.set()
+        ev_a_exited.set()
+        tb_n.join(timeout=5.0)
+    assert nest_errs == [], f"Nested multi-thread dedup context error: {nest_errs}"
+
+    # P0 #3: Pre-import bound g.replay mutating tile_scales still reflects live scales in fprop_scale/dgrad_scale
+    proc_p03 = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import torch\n"
+                "dev = torch.device('cuda:0')\n"
+                "g = torch.cuda.CUDAGraph()\n"
+                "launch = g.replay\n"
+                "from xllm.modules.moe import mxfp8_sm90 as sm90\n"
+                "s = torch.cuda.Stream(device=dev)\n"
+                "src = torch.full((1, 1), 127, dtype=torch.uint8, device=dev)\n"
+                "ts = torch.empty_like(src)\n"
+                "with torch.cuda.graph(g, stream=s):\n"
+                "    ts.copy_(src)\n"
+                "launch()\n"
+                "torch.cuda.synchronize()\n"
+                "q = torch.full((32, 32), 0x38, dtype=torch.uint8, device=dev)\n"
+                "base = sm90.MXFP8Weight32x32(q, ts)\n"
+                "w = sm90.MXFP8Weight32x32(q, ts, fprop_sf_packed=base.fprop_scale(), dgrad_sf_packed=base.dgrad_scale())\n"
+                "src.fill_(128)\n"
+                "launch()\n"
+                "torch.cuda.synchronize()\n"
+                "assert w.dequantize()[0, 0].item() == 2.0\n"
+                "assert (sm90.unpack_sf_128x4(w.fprop_scale(), 32, 1).view(torch.uint8) == 128).all()\n"
+                "assert (sm90.unpack_sf_128x4(w.dgrad_scale(), 32, 1).view(torch.uint8) == 128).all()\n"
+                "g.reset()\n"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_p03.returncode == 0, f"P0 #3 pre-bound replay failed: {proc_p03.stdout} {proc_p03.stderr}"
+
+    # P0 #4, P0 #5 & P1 #3: Eager storage-alias writes (CPU & CUDA) and uint8 packed-cache dtype invariance
+    for test_dev in (torch.device("cpu"), dev):
+        q_al = torch.full((32, 32), 0x38, dtype=torch.uint8, device=test_dev)
+        ts_al = torch.full((1, 1), 127, dtype=torch.uint8, device=test_dev)
+        base_al = W(q_al, ts_al)
+        w_al = W(
+            q_al,
+            ts_al,
+            fprop_sf_packed=base_al.fprop_scale().view(torch.uint8),
+            dgrad_sf_packed=base_al.dgrad_scale().view(torch.uint8),
+        )
+        fp_pre = w_al.fprop_scale()
+        dg_pre = w_al.dgrad_scale()
+        assert fp_pre.dtype == torch.float8_e8m0fnu and dg_pre.dtype == torch.float8_e8m0fnu
+        assert fp_pre.float()[0, 0, 0, 0, 0].item() == 1.0
+        # Packed-only container with uint8 packed field must also return canonical float8_e8m0fnu
+        w_po_u8 = W(
+            q_al,
+            None,
+            fprop_sf_packed=base_al.fprop_scale().view(torch.uint8),
+            dgrad_sf_packed=base_al.dgrad_scale().view(torch.uint8),
+        )
+        assert w_po_u8.fprop_scale().dtype == torch.float8_e8m0fnu
+        assert w_po_u8.dgrad_scale().dtype == torch.float8_e8m0fnu
+        # Value-preserving mutation keeps identical dtype & logical value
+        ts_al.fill_(127)
+        assert w_al.fprop_scale().dtype == torch.float8_e8m0fnu
+        assert w_al.dgrad_scale().dtype == torch.float8_e8m0fnu
+        # Independent PyTorch storage alias mutation (version counter unchanged on ts_al!)
+        alias_ts = torch.empty((0,), dtype=torch.uint8, device=test_dev).set_(
+            ts_al.untyped_storage(), 0, (1, 1), (1, 1)
+        )
+        alias_ts.fill_(128)
+        assert w_al.dequantize()[0, 0].item() == 2.0
+        assert (sm90.unpack_sf_128x4(w_al.fprop_scale(), 32, 1).view(torch.uint8) == 128).all()
+        assert (sm90.unpack_sf_128x4(w_al.dgrad_scale(), 32, 1).view(torch.uint8) == 128).all()
+
+    # P0 #6 & P1 #2: Unregistered capture downstream version tracking + unrelated graph replay isolation
+    for prebind_end in (False, True):
+        proc_unreg2 = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import torch\n"
+                    "dev = torch.device('cuda:0')\n"
+                    "g_q = torch.cuda.CUDAGraph()\n"
+                    "begin_q = g_q.capture_begin\n"
+                    f"end_q = g_q.capture_end if {prebind_end!r} else None\n"
+                    "g_l = torch.cuda.CUDAGraph()\n"
+                    "begin_l = g_l.capture_begin\n"
+                    f"end_l = g_l.capture_end if {prebind_end!r} else None\n"
+                    "from xllm.modules.moe import mxfp8_sm90 as sm90\n"
+                    "s = torch.cuda.Stream(device=dev)\n"
+                    "xq = torch.ones((1, 32), device=dev, dtype=torch.bfloat16)\n"
+                    "xl = torch.ones((1, 32), device=dev, dtype=torch.bfloat16)\n"
+                    "wl = torch.ones((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)\n"
+                    "with torch.cuda.stream(s):\n"
+                    "    _ = sm90.quant_dequant_1x32_row_bf16(xq)\n"
+                    "    _ = sm90.sm90_mxfp8_linear_fn(xl.clone(), wl)\n"
+                    "torch.cuda.synchronize()\n"
+                    "# P0 #6: unregistered capture of quant_dequant + downstream PyTorch mul\n"
+                    "with torch.cuda.stream(s):\n"
+                    "    begin_q()\n"
+                    "    q = sm90.quant_dequant_1x32_row_bf16(xq)\n"
+                    "    end_q() if end_q is not None else g_q.capture_end()\n"
+                    "g_q.replay()\n"
+                    "torch.cuda.synchronize()\n"
+                    "p = torch.ones((1, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)\n"
+                    "loss_q = (p * q).sum()\n"
+                    "xq.fill_(2.0)\n"
+                    "g_q.replay()\n"
+                    "torch.cuda.synchronize()\n"
+                    "try:\n"
+                    "    loss_q.backward()\n"
+                    "    raise SystemExit('P0_6_UNEXPECTED_SUCCESS')\n"
+                    "except RuntimeError as e:\n"
+                    "    if 'modified by an inplace operation' not in str(e):\n"
+                    "        raise SystemExit(f'P0_6_WRONG_ERR: {e}')\n"
+                    "# P1 #2: unregistered linear capture + unrelated registered graph replay must NOT reject valid backward\n"
+                    "with torch.cuda.stream(s):\n"
+                    "    begin_l()\n"
+                    "    yl = sm90.sm90_mxfp8_linear_fn(xl.clone(), wl)\n"
+                    "    end_l() if end_l is not None else g_l.capture_end()\n"
+                    "g_other = torch.cuda.CUDAGraph()\n"
+                    "z_dst = torch.empty((1, 32), device=dev, dtype=torch.bfloat16)\n"
+                    "z_src = torch.ones((1, 32), device=dev, dtype=torch.bfloat16)\n"
+                    "with torch.cuda.graph(g_other, stream=s):\n"
+                    "    z_dst.copy_(z_src)\n"
+                    "g_l.replay()\n"
+                    "g_other.replay()\n"
+                    "g_other.replay()\n"
+                    "torch.cuda.synchronize()\n"
+                    "yl.sum().backward()\n"
+                    "assert wl.grad is not None and (wl.grad == 1.0).all(), f'bad grad {wl.grad[0, :4]}'\n"
+                    "g_q.reset(); g_l.reset(); g_other.reset()\n"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_unreg2.returncode == 0, (
+            f"P0 #6 / P1 #2 (prebind_end={prebind_end}) failed: {proc_unreg2.stdout} {proc_unreg2.stderr}"
+        )
+
+    # P0 #7: Eager MXFP8 forward (dense, fallback, grouped, experts, tanh-gelu) protected against intervening CUDAGraph.replay()
+    src_e = torch.ones((1, 32), device=dev, dtype=torch.bfloat16)
+    x_e = torch.empty_like(src_e)
+    g_e = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(g_e, stream=s_cg):
+            x_e.copy_(src_e)
+        g_e.replay()
+        torch.cuda.synchronize()
+
+        # Dense 2D + retain_graph=True
+        w_e = torch.ones((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+        loss_e = sm90.sm90_mxfp8_linear_fn(x_e, w_e).sum()
+        # 3D contiguous view sharing storage with x_e
+        w_e3 = torch.ones((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+        loss_e3 = sm90.sm90_mxfp8_linear_fn(x_e.view(1, 1, 32), w_e3).sum()
+        # Fallback unaligned linear
+        w_efb = torch.ones((31, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+        loss_efb = sm90.sm90_mxfp8_linear_fn(x_e, w_efb).sum()
+        # Grouped linear
+        w_egl = torch.ones((1, 32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+        loss_egl = sm90.sm90_mxfp8_grouped_linear_fn(x_e, w_egl, [1]).sum()
+        # Tanh-GELU MLP
+        w0_em = torch.ones((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+        w1_em = torch.ones((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+        w0_em_ref = w0_em.detach().clone().requires_grad_(True)
+        w1_em_ref = w1_em.detach().clone().requires_grad_(True)
+        sm90.sm90_mxfp8_tanh_gelu_mlp_fn(x_e.clone(), w0_em_ref, w1_em_ref).sum().backward()
+        loss_em = sm90.sm90_mxfp8_tanh_gelu_mlp_fn(x_e, w0_em, w1_em).sum()
+
+        src_e.fill_(2.0)
+        g_e.replay()
+        torch.cuda.synchronize()
+        assert (x_e == 2.0).all()
+
+        loss_e.backward(retain_graph=True)
+        assert w_e.grad is not None and (w_e.grad == 1.0).all(), f"Expected 1.0 grad, got {w_e.grad[0, :4]}"
+        w_e.grad = None
+        loss_e.backward()
+        assert w_e.grad is not None and (w_e.grad == 1.0).all()
+        loss_e3.backward()
+        assert w_e3.grad is not None and (w_e3.grad == 1.0).all()
+        loss_efb.backward()
+        assert w_efb.grad is not None and (w_efb.grad == 1.0).all()
+        loss_egl.backward()
+        assert w_egl.grad is not None and (w_egl.grad == 1.0).all()
+        loss_em.backward()
+        assert torch.equal(w0_em.grad, w0_em_ref.grad) and torch.equal(w1_em.grad, w1_em_ref.grad)
+
+        # Native PyTorch eager in-place mutation still raises RuntimeError even after a disjoint graph replay
+        w_eip = torch.ones((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+        loss_eip = sm90.sm90_mxfp8_linear_fn(x_e, w_eip).sum()
+        g_e.replay()
+        torch.cuda.synchronize()
+        x_e.fill_(3.0)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_eip.backward()
+    finally:
+        g_e.reset()
+        del g_e
+
+    # P0 #8: FP32 GEMM never mutates process-wide float32_matmul_precision and preserves strict IEEE-754 FP32
+    prev_prec = torch.get_float32_matmul_precision()
+    prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.set_float32_matmul_precision("medium")
+        # Mantissa bit 2^-22 is truncated by TF32 (10-bit mantissa) but preserved by IEEE FP32!
+        a_ie = torch.tensor([[1.0 + 2.0**-22, -1.0]], device=dev, dtype=torch.float32)
+        b_ie = torch.tensor([[1.0], [1.0]], device=dev, dtype=torch.float32)
+        y_ie = sm90._mm_f32_exact(a_ie, b_ie)
+        assert y_ie.item() == 2.0**-22, f"Expected exact IEEE 2^-22, got {y_ie.item()}"
+        # NaN / Inf propagation in Triton IEEE FP32 GEMM with unaligned K=1
+        y_inf = sm90._mm_f32_exact(
+            torch.tensor([[float("inf")]], device=dev, dtype=torch.float32),
+            torch.tensor([[1.0]], device=dev, dtype=torch.float32),
+        )
+        assert torch.isposinf(y_inf).all()
+        y_nan = sm90._mm_f32_exact(
+            torch.tensor([[float("inf")]], device=dev, dtype=torch.float32),
+            torch.tensor([[0.0]], device=dev, dtype=torch.float32),
+        )
+        assert torch.isnan(y_nan).all()
+        assert torch.get_float32_matmul_precision() == "medium"
+        assert bool(torch.backends.cuda.matmul.allow_tf32) is True
+
+        # Concurrent precision update by Thread B must never be clobbered by Thread A's FP32 fallback
+        torch.set_float32_matmul_precision("high")
+        a_f1 = torch.ones((1, 1), device=dev, dtype=torch.float32, requires_grad=True)
+        w_f1 = torch.full((1, 1), 1.0 + 2.0**-22, device=dev, dtype=torch.float32, requires_grad=True)
+        ev_start = threading.Event()
+        t_errs: list[BaseException] = []
+
+        def _prec_thread_b():
+            try:
+                assert ev_start.wait(timeout=5.0)
+                torch.set_float32_matmul_precision("medium")
+            except BaseException as exc:
+                t_errs.append(exc)
+
+        tb_p = threading.Thread(target=_prec_thread_b)
+        tb_p.start()
+        ev_start.set()
+        for _ in range(20):
+            y_f1 = sm90.sm90_mxfp8_linear_fn(a_f1, w_f1)
+            assert y_f1.item() == 1.0 + 2.0**-22
+        tb_p.join(timeout=5.0)
+        assert t_errs == []
+        assert torch.get_float32_matmul_precision() == "medium"
+        y_f1.sum().backward()
+        assert a_f1.grad is not None and a_f1.grad.item() == 1.0 + 2.0**-22
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+        torch.set_float32_matmul_precision(prev_prec)
+
+    # P1 #1 & P1 #6: WGMMA hook mutating kw["out"] + returning out.detach(), AND returning Parameter with untracked out
+    if tuple(torch.cuda.get_device_capability(dev)) >= (9, 0):
+        old_h = dict(sm90._WGMMA_BACKEND_HOOKS)
+        old_c = dict(sm90._WGMMA_BACKEND_CAPS)
+        old_r = dict(sm90._WGMMA_BACKEND_REGISTRY)
+        try:
+            monkeypatch.setenv("XLLM_SM90_MXFP8_GEMM_BACKEND", "wgmma")
+            cu_zero = torch.tensor([0, 0], device=dev, dtype=torch.int32)
+            param_ws = torch.nn.Parameter(torch.ones((1, 1, 1), device=dev, dtype=torch.float32))
+
+            def _hook_inplace_then_detach(*a, **kw):
+                sm90.zero_empty_groups_triton(kw["out"], cu_zero)
+                return kw["out"].detach()
+
+            def _hook_wgrad_param(*a, **kw):
+                return param_ws
+
+            sm90.register_sm90_wgmma_backend(
+                fwd=_hook_inplace_then_detach,
+                wgrad=_hook_wgrad_param,
+                supports_capability=lambda cap: True,
+            )
+            cu1 = torch.tensor([0, 1], device=dev, dtype=torch.int32)
+            aq1, asf1 = sm90.quantize_varlen_m_packed_sm90(torch.ones((1, 32), device=dev, dtype=torch.bfloat16), cu1)
+            w1_z = sm90.quantize_mxfp8_weight_32x32(torch.zeros((1, 32, 32), device=dev, dtype=torch.bfloat16))
+            lhs1 = torch.ones((1, 1), device=dev, dtype=torch.bfloat16)
+            qa1, sfa1 = sm90.quantize_varlen_k_packed_sm90(lhs1, cu1)
+            qb1, sfb1 = sm90.quantize_varlen_k_packed_sm90(lhs1, cu1)
+            # P1 #6: Parameter hook return must NEVER attach requires_grad to caller's out or out=None return
+            out_untracked = torch.zeros((1, 1, 1), device=dev, dtype=torch.float32)
+            r_wg1 = sm90.sm90_mxfp8_grouped_gemm_wgrad(qa1, sfa1, qb1, sfb1, cu1, out=out_untracked)
+            assert r_wg1 is out_untracked and not out_untracked.requires_grad and out_untracked.grad_fn is None
+            assert out_untracked.item() == 1.0
+            r_wg2 = sm90.sm90_mxfp8_grouped_gemm_wgrad(qa1, sfa1, qb1, sfb1, cu1, out=out_untracked)
+            assert r_wg2 is out_untracked and not out_untracked.requires_grad and out_untracked.item() == 1.0
+            r_wg_none = sm90.sm90_mxfp8_grouped_gemm_wgrad(qa1, sfa1, qb1, sfb1, cu1, out_dtype=torch.float32)
+            assert not r_wg_none.requires_grad and r_wg_none.grad_fn is None and r_wg_none.item() == 1.0
+
+            # P1 #1: Hook mutating kw["out"] in-place then returning kw["out"].detach() succeeds on Replay #1 & fails on Replay #2
+            with torch.cuda.stream(s_cg):
+                _ = sm90.sm90_mxfp8_grouped_gemm_fwd(aq1, asf1, w1_z, cu1, out_dtype=torch.float32)
+            torch.cuda.synchronize()
+            p_d = torch.ones((1, 32), device=dev, dtype=torch.float32, requires_grad=True)
+            g_det = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(g_det, stream=s_cg):
+                    r_det = sm90.sm90_mxfp8_grouped_gemm_fwd(aq1, asf1, w1_z, cu1, out_dtype=torch.float32)
+                    loss_det = (p_d * r_det).sum()
+                g_det.replay()
+                torch.cuda.synchronize()
+                loss_det.backward()
+                assert p_d.grad is not None and (p_d.grad == 0.0).all()
+                p_d2 = torch.ones((1, 32), device=dev, dtype=torch.float32, requires_grad=True)
+                loss_det2 = (p_d2 * r_det).sum()
+                g_det.replay()
+                torch.cuda.synchronize()
+                with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                    loss_det2.backward()
+            finally:
+                g_det.reset()
+                del g_det
+        finally:
+            sm90._WGMMA_BACKEND_HOOKS.clear()
+            sm90._WGMMA_BACKEND_HOOKS.update(old_h)
+            sm90._WGMMA_BACKEND_CAPS.clear()
+            sm90._WGMMA_BACKEND_CAPS.update(old_c)
+            sm90._WGMMA_BACKEND_REGISTRY.clear()
+            sm90._WGMMA_BACKEND_REGISTRY.update(old_r)
+            monkeypatch.delenv("XLLM_SM90_MXFP8_GEMM_BACKEND", raising=False)
+
+    # P1 #4: Exact byte-overlap check proves disjoint via pairwise stride differences (11265, 7169, 5121) mod 1024
+    buf_p4 = torch.zeros(2_270_526, dtype=torch.uint8, device=dev)
+    q_p4 = buf_p4.as_strided((64, 128, 128), (11265, 7169, 5121)).view(torch.float8_e4m3fn)
+    off_p4 = (1 << 20) + 512
+    flag_p4 = buf_p4[off_p4 : off_p4 + 4].view(torch.int32)
+    assert sm90._tensors_overlap_bytes_exact(q_p4, flag_p4) is False
+    sc_p4 = torch.full((64, 4, 4), 127, dtype=torch.uint8, device=dev)
+    out_p4 = sm90.dequant_weight_32x32_bf16(q_p4, sc_p4, _boundary_flag=flag_p4)
+    assert out_p4.shape == (64, 128, 128)
+    del buf_p4
+
+    # P1 #5: Internal-overlap check proves injective via multi-k fractional knapsack up to exact collision threshold
+    l_p5 = 1025
+    for s_ok in (l_p5 * l_p5 - 2, l_p5 * l_p5 - l_p5):
+        t_ok = torch.empty_strided((l_p5, l_p5, l_p5), (s_ok, s_ok + 1, s_ok + l_p5), device="meta")
+        assert sm90._tensor_has_internal_overlap(t_ok) is False, f"Expected injective for S={s_ok}"
+    s_coll = l_p5 * l_p5 - l_p5 - 1
+    t_coll = torch.empty_strided((l_p5, l_p5, l_p5), (s_coll, s_coll + 1, s_coll + l_p5), device="meta")
+    assert sm90._tensor_has_internal_overlap(t_coll) is True
+
+    # Type hints still resolve cleanly on updated capture/check signatures
+    assert "return" in typing.get_type_hints(sm90._capture_replay_guard_state)
+    assert "unreg_guard" in typing.get_type_hints(sm90._check_cg_replay_cnts)
+
+
+
 
 
 
