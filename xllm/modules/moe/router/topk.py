@@ -237,7 +237,7 @@ class TopKRouter(Router):
         self.smebu_momentum = smebu_momentum
 
         self.init_std = init_std
-        init_fn = get_init_fn('gaussian', dim=self.model_dim, std=init_std)
+        init_fn = get_init_fn('gaussian', dim=self.in_features, std=init_std)
         # Initialize weight.
         master_weight = torch.empty(num_experts, in_features, dtype=self.weight.dtype, requires_grad=False)
         init_fn(master_weight)
