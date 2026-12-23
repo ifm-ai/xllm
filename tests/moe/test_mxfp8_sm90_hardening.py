@@ -3432,5 +3432,41 @@ def test_r7_p0_p1_p2_hardening_regression_cuda(monkeypatch):
     finally:
         _t_knobs.runtime.launch_enter_hook.remove(_cnt_hook)
 
+    # Expanded scalar weights (2-byte storage, stride=(0, 0)) must materialize safely in grouped experts & grouped linear
+    for use_32 in (False, True):
+        x_exp = torch.randn((8, 32), device=dev, dtype=torch.bfloat16, requires_grad=True)
+        s_w13 = torch.tensor(0.5, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        s_w2 = torch.tensor(0.25, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        w13_exp = s_w13.expand(2 * 2 * 32, 32)
+        w2_exp = s_w2.expand(2 * 32, 32)
+        gs_exp = torch.tensor([4, 4], device=dev, dtype=torch.int32)
+        y_exp_s = sm90.sm90_mxfp8_grouped_experts_fn(
+            x_exp, gs_exp, 2, w2_exp, w13=w13_exp, use_32x32_weights=use_32, cache_mxfp8_weights=use_32
+        )
+        y_exp_c = sm90.sm90_mxfp8_grouped_experts_fn(
+            x_exp.detach(), gs_exp, 2, w2_exp.contiguous(), w13=w13_exp.contiguous(), use_32x32_weights=use_32
+        )
+        assert torch.allclose(y_exp_s, y_exp_c, rtol=1e-3, atol=1e-3)
+        y_exp_s.sum().backward()
+        assert x_exp.grad is not None and s_w13.grad is not None and s_w2.grad is not None
+        assert torch.isfinite(x_exp.grad).all() and torch.isfinite(s_w13.grad) and torch.isfinite(s_w2.grad)
+
+    # Monkeypatched non-JITFunction spy kernel falls back cleanly through _triton_launch_1d
+    spy_calls: list[int] = []
+    orig_kfn = sm90._quant_dequant_1x32_row_bf16_kernel
+
+    class _SpyKernel:
+        def __getitem__(self, grid):
+            def _run(*a, **kw):
+                spy_calls.append(grid[0])
+                return orig_kfn[grid](*a, **kw)
+            return _run
+
+    monkeypatch.setattr(sm90, "_quant_dequant_1x32_row_bf16_kernel", _SpyKernel())
+    y_spy = sm90.quant_dequant_1x32_row_bf16(torch.randn((32, 64), device=dev, dtype=torch.bfloat16))
+    assert y_spy.shape == (32, 64) and len(spy_calls) == 1
+    monkeypatch.setattr(sm90, "_quant_dequant_1x32_row_bf16_kernel", orig_kfn)
+
+
 
 

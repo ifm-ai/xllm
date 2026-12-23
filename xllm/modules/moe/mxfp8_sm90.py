@@ -129,11 +129,13 @@ _CUDA_GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 _TRITON_JIT_HAS_DNS = False
 _TRITON_JIT_HAS_DNS_ALIGN = False
+_TRITON_JIT_FUNC_CLS: Any = None
 _TRITON_KNOBS_RUNTIME: Any = None
 _TRITON_KNOBS_COMP: Any = None
 _TRITON_HOOK_CHAIN_CLS: Any = None
 _TRITON_INTERPRET_INIT = False
 _TRITON_FAST_CACHE: Dict[Any, Tuple[Any, ...]] = {}
+_TRITON_VERIFIED_LAUNCHER_CLS: Dict[type, bool] = {}
 _TORCH_COMPILER: Any = getattr(torch, "compiler", None)
 _TORCH_COMPILER_HAS_FLAG: bool = hasattr(_TORCH_COMPILER, "_is_compiling_flag")
 _TORCH_IS_COMPILING: Any = getattr(_TORCH_COMPILER, "is_compiling", None)
@@ -144,6 +146,7 @@ if triton is not None:
         _jit_sig_params = _inspect.signature(triton.jit).parameters
         _TRITON_JIT_HAS_DNS = "do_not_specialize" in _jit_sig_params
         _TRITON_JIT_HAS_DNS_ALIGN = "do_not_specialize_on_alignment" in _jit_sig_params
+        _TRITON_JIT_FUNC_CLS = getattr(getattr(triton, "runtime", None), "JITFunction", None)
     except Exception:
         pass
     try:
@@ -158,13 +161,60 @@ if triton is not None:
 
 _CAN_TRITON_FAST_LAUNCH: bool = (
     triton is not None
+    and _TRITON_JIT_FUNC_CLS is not None
     and _TRITON_JIT_HAS_DNS
     and _TRITON_JIT_HAS_DNS_ALIGN
     and _TRITON_KNOBS_RUNTIME is not None
     and _TRITON_KNOBS_COMP is not None
+    and hasattr(_TRITON_KNOBS_RUNTIME, "debug")
+    and hasattr(_TRITON_KNOBS_RUNTIME, "launch_enter_hook")
+    and hasattr(_TRITON_KNOBS_RUNTIME, "launch_exit_hook")
+    and hasattr(_TRITON_KNOBS_RUNTIME, "add_stages_inspection_hook")
+    and hasattr(_TRITON_KNOBS_COMP, "instrumentation_mode")
     and not _TRITON_INTERPRET_INIT
     and callable(_CUDA_GET_RAW_STREAM)
 )
+
+
+def _is_torch_compiling() -> bool:
+    if _TORCH_COMPILER_HAS_FLAG:
+        return bool(_TORCH_COMPILER._is_compiling_flag)
+    return bool(_TORCH_IS_COMPILING()) if _TORCH_IS_COMPILING is not None else False
+
+
+def _is_verified_cuda_launcher(run_fn: Any) -> bool:
+    cls = type(run_fn)
+    cached = _TRITON_VERIFIED_LAUNCHER_CLS.get(cls)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        if cls.__name__ == "CudaLauncher" and cls.__module__ == "triton.backends.nvidia.driver":
+            import inspect as _inspect
+
+            sig = _inspect.signature(cls.__call__)
+            params = list(sig.parameters.values())
+            expected = (
+                "self",
+                "gridX",
+                "gridY",
+                "gridZ",
+                "stream",
+                "function",
+                "kernel_metadata",
+                "launch_metadata",
+                "launch_enter_hook",
+                "launch_exit_hook",
+            )
+            ok = (
+                len(params) == 11
+                and tuple(p.name for p in params[:10]) == expected
+                and params[10].kind == _inspect.Parameter.VAR_POSITIONAL
+            )
+    except Exception:
+        ok = False
+    _TRITON_VERIFIED_LAUNCHER_CLS[cls] = ok
+    return ok
 
 
 def _jit_no_spec(
@@ -204,10 +254,15 @@ def _triton_launch_1d(
     *,
     dev_ready: bool = False,
 ) -> None:
-    """Launch a 1D Triton kernel via cached raw CUDA launcher when specialization-exact, else standard JIT."""
+    """Launch a 1D Triton kernel via verified cached CudaLauncher when specialization-exact, else standard JIT."""
     if grid_x <= 0:
         return
-    if cache_key is not None and _CAN_TRITON_FAST_LAUNCH:
+    if (
+        cache_key is not None
+        and _CAN_TRITON_FAST_LAUNCH
+        and grid_x <= _INT32_MAX
+        and isinstance(jit_fn, _TRITON_JIT_FUNC_CLS)
+    ):
         rt = _TRITON_KNOBS_RUNTIME
         eh = rt.launch_enter_hook
         xh = rt.launch_exit_hook
@@ -222,11 +277,7 @@ def _triton_launch_1d(
             and getattr(rt, "jit_cache_hook", None) is None
             and getattr(rt, "jit_post_compile_hook", None) is None
             and not _TRITON_KNOBS_COMP.instrumentation_mode
-            and not (
-                _TORCH_COMPILER._is_compiling_flag
-                if _TORCH_COMPILER_HAS_FLAG
-                else (_TORCH_IS_COMPILING() if _TORCH_IS_COMPILING is not None else False)
-            )
+            and not _is_torch_compiling()
         ):
             entry = _TRITON_FAST_CACHE.get(cache_key)
             if entry is not None:
@@ -235,7 +286,26 @@ def _triton_launch_1d(
                     dev_idx = _CUDA_GET_DEVICE()
                 stream = _CUDA_GET_RAW_STREAM(dev_idx)
                 if dev_ready or dev_idx == _CUDA_GET_DEVICE():
-                    if entry[8]:
+                    entry[1](
+                        grid_x,
+                        1,
+                        1,
+                        stream,
+                        entry[2],
+                        entry[3],
+                        entry[4],
+                        entry[5],
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        entry[6],
+                        entry[7],
+                        runtime_args,
+                    )
+                else:
+                    with torch.cuda.device(dev_idx):
                         entry[1](
                             grid_x,
                             1,
@@ -254,79 +324,41 @@ def _triton_launch_1d(
                             entry[7],
                             runtime_args,
                         )
-                    else:
-                        entry[1](grid_x, 1, 1, stream, entry[2], entry[5], None, None, None, *runtime_args)
-                else:
-                    with torch.cuda.device(dev_idx):
-                        if entry[8]:
-                            entry[1](
-                                grid_x,
-                                1,
-                                1,
-                                stream,
-                                entry[2],
-                                entry[3],
-                                entry[4],
-                                entry[5],
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                entry[6],
-                                entry[7],
-                                runtime_args,
-                            )
-                        else:
-                            entry[1](grid_x, 1, 1, stream, entry[2], entry[5], None, None, None, *runtime_args)
                 return
             with _NULL_CTX if dev_ready else _maybe_cuda_device(dev):
                 ck = jit_fn[(grid_x,)](*runtime_args, **constexprs)
             meta = getattr(ck, "metadata", None) if ck is not None else None
+            run_fn = getattr(ck, "_run", None) if ck is not None else None
+            raw_fn = getattr(run_fn, "launch", None) if run_fn is not None else None
             if (
                 ck is not None
-                and hasattr(ck, "_run")
+                and run_fn is not None
+                and _is_verified_cuda_launcher(run_fn)
+                and callable(raw_fn)
                 and hasattr(ck, "function")
-                and hasattr(ck, "packed_metadata")
+                and isinstance(getattr(ck, "packed_metadata", None), tuple)
+                and len(ck.packed_metadata) == 3
                 and getattr(meta, "global_scratch_size", 0) == 0
                 and getattr(meta, "profile_scratch_size", 0) == 0
+                and not getattr(meta, "tensordesc_meta", None)
+                and not getattr(run_fn, "gsan_enabled", False)
+                and getattr(run_fn, "global_scratch_size", 0) == 0
+                and getattr(run_fn, "profile_scratch_size", 0) == 0
+                and hasattr(run_fn, "arg_annotations")
+                and isinstance(getattr(run_fn, "kernel_signature", None), (bytes, bytearray))
+                and hasattr(run_fn, "launch_cooperative_grid")
+                and hasattr(run_fn, "launch_pdl")
             ):
-                run_fn = ck._run
-                raw_fn = getattr(run_fn, "launch", None)
-                if (
-                    callable(raw_fn)
-                    and not getattr(run_fn, "gsan_enabled", False)
-                    and getattr(run_fn, "global_scratch_size", 0) == 0
-                    and getattr(run_fn, "profile_scratch_size", 0) == 0
-                    and not getattr(meta, "tensordesc_meta", None)
-                    and hasattr(run_fn, "arg_annotations")
-                    and hasattr(run_fn, "kernel_signature")
-                    and hasattr(run_fn, "launch_cooperative_grid")
-                    and hasattr(run_fn, "launch_pdl")
-                ):
-                    _TRITON_FAST_CACHE[cache_key] = (
-                        ck,
-                        raw_fn,
-                        ck.function,
-                        run_fn.launch_cooperative_grid,
-                        run_fn.launch_pdl,
-                        ck.packed_metadata,
-                        run_fn.arg_annotations,
-                        run_fn.kernel_signature,
-                        True,
-                    )
-                else:
-                    _TRITON_FAST_CACHE[cache_key] = (
-                        ck,
-                        run_fn,
-                        ck.function,
-                        False,
-                        False,
-                        ck.packed_metadata,
-                        None,
-                        None,
-                        False,
-                    )
+                _TRITON_FAST_CACHE[cache_key] = (
+                    ck,
+                    raw_fn,
+                    ck.function,
+                    run_fn.launch_cooperative_grid,
+                    run_fn.launch_pdl,
+                    ck.packed_metadata,
+                    run_fn.arg_annotations,
+                    run_fn.kernel_signature,
+                )
             return
     with _NULL_CTX if dev_ready else _maybe_cuda_device(dev):
         jit_fn[(grid_x,)](*runtime_args, **constexprs)
@@ -2166,12 +2198,7 @@ def _interleave_w1_w3(w1: Tensor, w3: Tensor, n: int) -> Tensor:
 
 
 def _safe_view_weight_3d(w: Tensor, shape: Tuple[int, ...]) -> Tensor:
-    _require_aligned_tensor("w", w)
-    if w.is_neg():
-        w = w.resolve_neg()
-    if w.ndim > 0 and all(s == 0 for s in w.stride()):
-        return torch.as_strided(w, shape, (0,) * len(shape))
-    return w.contiguous().view(*shape)
+    return _to_contiguous_resolved(w).view(*shape)
 
 
 def _unpack_w13_3d(
@@ -5501,7 +5528,13 @@ def quant_dequant_1x32_row_bf16(
     kfn = _quant_dequant_1x32_row_bf16_kernel
     ck_key = (
         (id(kfn), dev.index, x_2d.dtype, flag_ptr.dtype, has_flag)
-        if (((x_2d.data_ptr() | out_2d.data_ptr()) & 15) == 0 and k <= _INT32_MAX)
+        if (
+            _CAN_TRITON_FAST_LAUNCH
+            and not _is_torch_compiling()
+            and ((x_2d.data_ptr() | out_2d.data_ptr()) & 15) == 0
+            and 16 <= k <= _INT32_MAX
+            and (k & 15) == 0
+        )
         else None
     )
     _triton_launch_1d(
@@ -5569,7 +5602,9 @@ def quant_dequant_1x32_col_bf16(
         ck_key = (
             (id(kfn), dev.index, x3.dtype, flag_ptr.dtype, has_flag)
             if (
-                ((x3.data_ptr() | out3.data_ptr()) & 15) == 0
+                _CAN_TRITON_FAST_LAUNCH
+                and not _is_torch_compiling()
+                and ((x3.data_ptr() | out3.data_ptr()) & 15) == 0
                 and n >= 16
                 and (n & 15) == 0
                 and s_xb >= 16
@@ -5651,7 +5686,9 @@ def quant_dequant_32x32_bf16(
         ck_key = (
             (id(kfn), dev.index, w3.dtype, flag_ptr.dtype, has_flag)
             if (
-                ((w3.data_ptr() | out3.data_ptr()) & 15) == 0
+                _CAN_TRITON_FAST_LAUNCH
+                and not _is_torch_compiling()
+                and ((w3.data_ptr() | out3.data_ptr()) & 15) == 0
                 and s_wb >= 16
                 and (s_wb & 15) == 0
                 and s_wm >= 16
@@ -5742,7 +5779,13 @@ def quant_dequant_varlen_k_bf16(
     kfn = _quant_dequant_varlen_k_bf16_kernel
     ck_key = (
         (id(kfn), dev.index, x_c.dtype, flag_ptr.dtype, cu_i32.dtype, cu_blks.dtype, has_flag)
-        if (((x_c.data_ptr() | out.data_ptr()) & 15) == 0 and 16 <= mn <= _INT32_MAX and (mn & 15) == 0)
+        if (
+            _CAN_TRITON_FAST_LAUNCH
+            and not _is_torch_compiling()
+            and ((x_c.data_ptr() | out.data_ptr()) & 15) == 0
+            and 16 <= mn <= _INT32_MAX
+            and (mn & 15) == 0
+        )
         else None
     )
     _triton_launch_1d(
@@ -5800,7 +5843,13 @@ def fused_swiglu_quant_dequant_1x32_bf16(
     kfn = _fused_swiglu_quant_dequant_bf16_kernel
     ck_key = (
         (id(kfn), dev.index, g13_c.dtype, flag_ptr.dtype, has_flag)
-        if (((g13_c.data_ptr() | out.data_ptr()) & 15) == 0 and he <= _INT32_MAX)
+        if (
+            _CAN_TRITON_FAST_LAUNCH
+            and not _is_torch_compiling()
+            and ((g13_c.data_ptr() | out.data_ptr()) & 15) == 0
+            and 16 <= he <= _INT32_MAX
+            and (he & 15) == 0
+        )
         else None
     )
     _triton_launch_1d(
@@ -5909,7 +5958,13 @@ def fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(
             bool(need_dg13_row),
             has_flag,
         )
-        if (((g13_c.data_ptr() | dh_c.data_ptr() | h_p.data_ptr() | dc_p.data_ptr() | dr_p.data_ptr()) & 15) == 0 and he <= _INT32_MAX)
+        if (
+            _CAN_TRITON_FAST_LAUNCH
+            and not _is_torch_compiling()
+            and ((g13_c.data_ptr() | dh_c.data_ptr() | h_p.data_ptr() | dc_p.data_ptr() | dr_p.data_ptr()) & 15) == 0
+            and 16 <= he <= _INT32_MAX
+            and (he & 15) == 0
+        )
         else None
     )
     _triton_launch_1d(
@@ -5973,7 +6028,13 @@ def fused_tanh_gelu_quant_dequant_1x32_bf16(
     kfn = _fused_tanh_gelu_quant_dequant_bf16_kernel
     ck_key = (
         (id(kfn), dev.index, pre_c.dtype, flag_ptr.dtype, has_flag)
-        if (((pre_c.data_ptr() | out.data_ptr()) & 15) == 0 and cols <= _INT32_MAX)
+        if (
+            _CAN_TRITON_FAST_LAUNCH
+            and not _is_torch_compiling()
+            and ((pre_c.data_ptr() | out.data_ptr()) & 15) == 0
+            and 16 <= cols <= _INT32_MAX
+            and (cols & 15) == 0
+        )
         else None
     )
     _triton_launch_1d(
@@ -6275,7 +6336,9 @@ def fused_tanh_gelu_fwd_bwd_bf16(
         ck_key = (
             (id(kfn), dev.index, pre_c.dtype, dp_c.dtype, out_dtype)
             if (
-                ((pre_c.data_ptr() | dp_c.data_ptr() | post.data_ptr() | dpre.data_ptr()) & 15) == 0
+                _CAN_TRITON_FAST_LAUNCH
+                and not _is_torch_compiling()
+                and ((pre_c.data_ptr() | dp_c.data_ptr() | post.data_ptr() | dpre.data_ptr()) & 15) == 0
                 and n >= 16
                 and (n & 15) == 0
             )
