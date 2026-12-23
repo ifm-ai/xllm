@@ -69,26 +69,7 @@ class TransformerBlock(nn.Module):
             init_std=cfg.init_std,
         )
 
-        self.nffn = NormalizedFeedForwardNetwork(
-            layer_id=layer_id,
-            model_dim=cfg.model_dim,
-            ffn_hidden_dim=cfg.ffn_hidden_dim,
-            swiglu=cfg.swiglu,
-            dropout=cfg.dropout,
-            hidden_dropout=cfg.hidden_dropout,
-            norm_num_groups=cfg.layernorm_num_groups,
-            norm_affine=cfg.norm_affine,
-            layernorm_eps=cfg.layernorm_eps,
-            rmsnorm_eps=cfg.rmsnorm_eps,
-            stream_eps_scale=cfg.stream_eps_scale,
-            memory_efficient_norm=cfg.memory_efficient_norm,
-            apply_rmsnorm=cfg.apply_rmsnorm,
-            residual_func=cfg.residual_func,
-            residual_stream_width=cfg.residual_stream_width,
-            residual_heads=cfg.residual_heads,
-            init_mode=cfg.init_mode,
-            init_std=cfg.init_std,
-        )
+        self.nffn = build_ffn_layer(layer_id, cfg)
 
     def forward(
         self,
@@ -255,3 +236,26 @@ def mha_non_matmul_flops_per_token(
 
     tflops_per_token += norm_flops + conv_flops
     return tflops_per_token
+
+
+def build_ffn_layer(layer_id: int, cfg: ModelConf):
+    return NormalizedFeedForwardNetwork(
+        layer_id=layer_id,
+        model_dim=cfg.model_dim,
+        ffn_hidden_dim=cfg.ffn_hidden_dim,
+        swiglu=cfg.swiglu,
+        dropout=cfg.dropout,
+        hidden_dropout=cfg.hidden_dropout,
+        norm_num_groups=cfg.layernorm_num_groups,
+        norm_affine=cfg.norm_affine,
+        layernorm_eps=cfg.layernorm_eps,
+        rmsnorm_eps=cfg.rmsnorm_eps,
+        stream_eps_scale=cfg.stream_eps_scale,
+        memory_efficient_norm=cfg.memory_efficient_norm,
+        apply_rmsnorm=cfg.apply_rmsnorm,
+        residual_func=cfg.residual_func,
+        residual_stream_width=cfg.residual_stream_width,
+        residual_heads=cfg.residual_heads,
+        init_mode=cfg.init_mode,
+        init_std=cfg.init_std,
+    )

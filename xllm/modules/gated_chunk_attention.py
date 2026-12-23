@@ -69,6 +69,7 @@ class GatedChunkAttention(nn.Module):
         timenorm_num_groups: Optional[int] = None,
         timenorm_beta1: float = 0.999,
         timenorm_beta2: float = 0.9999,
+        timenorm_sgc: Optional[float] = None,
         timenorm_backend: str = 'lookback',
         timenorm_eps: float = 1e-5,
         rmsnorm_eps: float = 1e-6,
@@ -123,7 +124,7 @@ class GatedChunkAttention(nn.Module):
         self.timenorm = TimestepDecayNorm(
             mdim, timenorm_num_groups, timenorm_beta1, timenorm_beta2,
             eps=timenorm_eps * stream_eps_scale, backend=timenorm_backend,
-            memory_efficient=memory_efficient_norm
+            memory_efficient=memory_efficient_norm, surprise_gain_control=timenorm_sgc
         )
 
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
@@ -282,13 +283,16 @@ class GatedChunkAttention(nn.Module):
         register_muon(self.wo, tp_dim=1)
 
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
-        register_role(self.timenorm, "weight", "hidden_vector")
-        register_role(self.timenorm, "bias", "hidden_vector")
-        # register qknorm weights as hidden vectors
-        register_role(self.query_norm, "weight", "hidden_vector")
-        register_role(self.key_norm, "weight", "hidden_vector")
+        register_role(self.timenorm, "weight", "affine_vector")
+        register_role(self.timenorm, "bias", "bias_vector")
+        register_role(self.query_norm, "weight", "affine_vector")
+        register_role(self.key_norm, "weight", "affine_vector")
+        # causal conv
+        register_role(self.q_conv, "weight", "affine_vector")
+        register_role(self.k_conv, "weight", "affine_vector")
+        register_role(self.v_conv, "weight", "affine_vector")
         # bias in wr
-        register_role(self.wr, "bias", "hidden_vector")
+        register_role(self.wr, "bias", "bias_vector")
         # alphabet in AWM forget gate
         if self.forget_gate is not None:
             register_role(self.forget_gate, "alphabet", "hidden_vector")
@@ -305,11 +309,10 @@ class GatedChunkAttention(nn.Module):
 
     def _receive_prev_tensors(self, x):
         bsz, seq_len, _ = x.size()
-        nk = {"softmax": 1, "softdelta": 2}[self.attn_act_func]
         n_groups = self.timenorm.groups_per_partition
         csize = self.chunk_size
         width = self.q_conv.kernel_size - 1
-        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim * nk + self.v_head_dim)
+        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim + self.v_head_dim)
         sdim = self.local_kv_heads * (self.head_dim * 3 + self.v_head_dim)
         adim = self.local_kv_heads * (self.head_dim * self.v_head_dim + self.head_dim + (self.head_dim if self.awm_forget_gate else 0))
         prev_tensor = torch.empty(
@@ -343,7 +346,6 @@ class GatedChunkAttention(nn.Module):
 
     def _unpack_prev_tensors(self, x, prev_tensor):
         bsz = x.size(0)
-        nk = {"softmax": 1, "softdelta": 2}[self.attn_act_func]
         n_groups = self.timenorm.groups_per_partition
         csize = self.chunk_size
         width = self.q_conv.kernel_size - 1
@@ -352,7 +354,7 @@ class GatedChunkAttention(nn.Module):
         kdim = self.head_dim
         vdim = self.v_head_dim
         conv_q_size = width * n_heads * kdim
-        conv_k_size = width * n_kv_heads * kdim * nk
+        conv_k_size = width * n_kv_heads * kdim
         conv_v_size = width * n_kv_heads * vdim
         ksize = csize * n_kv_heads * kdim
         vsize = csize * n_kv_heads * vdim
@@ -365,14 +367,14 @@ class GatedChunkAttention(nn.Module):
             dim=-1
         )
         conv_q = conv_q.view(bsz, width, n_heads * kdim).to(x)
-        conv_k = conv_k.view(bsz, width, n_kv_heads * kdim * nk).to(x)
+        conv_k = conv_k.view(bsz, width, n_kv_heads * kdim).to(x)
         conv_v = conv_v.view(bsz, width, n_kv_heads * vdim).to(x)
         prev_sk = prev_sk.view(bsz, csize, n_kv_heads, kdim).to(x)
         prev_aqk = prev_aqk.view(bsz, n_kv_heads, csize, kdim).to(x)
         prev_akk = prev_akk.view(bsz, n_kv_heads, csize, kdim).to(x)
         prev_v = prev_v.view(bsz, csize, n_kv_heads, vdim).to(x)
         prev_ag = prev_ag.view(bsz, n_kv_heads, kdim) if self.awm_forget_gate else None
-        mem = mem.view(bsz, n_kv_heads, kdim, vdim).to(x)
+        mem = mem.view(bsz, n_kv_heads, kdim, vdim)
         lnt = lnt.view(bsz, n_kv_heads, kdim)
         return prev_mean, prev_var, conv_q, conv_k, conv_v, prev_sk, prev_aqk, prev_akk, prev_v, prev_ag, mem, lnt
 

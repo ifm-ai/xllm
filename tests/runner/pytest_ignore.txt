@@ -21,6 +21,3 @@ tests/test_swift_attention.py
 # would collect them and fail with "fixture 'tokenizer' not found". Run via the data_loader step instead.
 # (Other torchrun scripts, e.g. test_muon.py, have no test_* functions: pytest collects nothing, no entry needed.)
 tests/data/test_data_loader.py
-
-# Broken on main f3182dd: imports GCABlock, which xllm.models.gekko no longer has
-tests/health/test_gekko_stats.py
