@@ -411,31 +411,54 @@ def test_sm90_gating_opt_out_and_allow_any_cuda(monkeypatch):
 
 def test_sm90_wgmma_hook_dispatch(monkeypatch):
     calls = []
+    seen_devs = []
 
     def _fake_fwd(a_q, a_sf, w, cu, **kw):
         calls.append("fwd")
-        return torch.full((a_q.shape[0], w.shape[1]), 3.0, dtype=kw["out_dtype"])
+        if a_q.is_cuda:
+            seen_devs.append(torch.cuda.current_device())
+        return torch.full((a_q.shape[0], w.shape[1]), 3.0, dtype=kw["out_dtype"], device=a_q.device)
 
     def _fake_dg(dy_q, dy_sf, w, cu, **kw):
         calls.append("dgrad")
-        return torch.full((dy_q.shape[0], w.shape[2]), 4.0, dtype=kw["out_dtype"])
+        if dy_q.is_cuda:
+            seen_devs.append(torch.cuda.current_device())
+        return torch.full((dy_q.shape[0], w.shape[2]), 4.0, dtype=kw["out_dtype"], device=dy_q.device)
 
     def _fake_wg(qa, a_sf, qb, b_sf, cu, **kw):
         calls.append("wgrad")
-        return torch.full((cu.numel() - 1, qa.shape[0], qb.shape[0]), 5.0, dtype=kw["out_dtype"])
+        if qa.is_cuda:
+            seen_devs.append(torch.cuda.current_device())
+        return torch.full((cu.numel() - 1, qa.shape[0], qb.shape[0]), 5.0, dtype=kw["out_dtype"], device=qa.device)
 
     monkeypatch.setenv("XLLM_SM90_MXFP8_GEMM_BACKEND", "wgmma")
     old_hooks = dict(sm90._WGMMA_BACKEND_HOOKS)
     try:
         sm90.register_sm90_wgmma_backend(fwd=_fake_fwd, dgrad=_fake_dg, wgrad=_fake_wg)
-        cu = torch.tensor([0, 32], dtype=torch.int32)
-        aq = torch.zeros((32, 32), dtype=torch.uint8)
-        asf = torch.zeros((1, 1, 1, 32, 4, 4), dtype=torch.uint8)
-        w = torch.zeros((1, 32, 32), dtype=torch.bfloat16)
-        assert (sm90.sm90_mxfp8_grouped_gemm_fwd(aq, asf, w, cu) == 3.0).all()
-        assert (sm90.sm90_mxfp8_grouped_gemm_dgrad(aq, asf, w, cu) == 4.0).all()
-        assert (sm90.sm90_mxfp8_grouped_gemm_wgrad(aq, asf, aq, asf, cu) == 5.0).all()
-        assert calls == ["fwd", "dgrad", "wgrad"]
+        # CPU operands must NOT dispatch native SM90 wgmma hooks and must fail capability check
+        cu_cpu = torch.tensor([0, 32], dtype=torch.int32)
+        aq_cpu = torch.zeros((32, 32), dtype=torch.uint8)
+        asf_cpu = torch.zeros((1, 1, 1, 32, 4, 4), dtype=torch.uint8)
+        w_cpu = torch.zeros((1, 32, 32), dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="CUDA"):
+            sm90.sm90_mxfp8_grouped_gemm_fwd(aq_cpu, asf_cpu, w_cpu, cu_cpu)
+        with pytest.raises(ValueError, match="CUDA"):
+            sm90.sm90_mxfp8_grouped_gemm_dgrad(aq_cpu, asf_cpu, w_cpu, cu_cpu)
+        with pytest.raises(ValueError, match="CUDA"):
+            sm90.sm90_mxfp8_grouped_gemm_wgrad(aq_cpu, asf_cpu, aq_cpu, asf_cpu, cu_cpu)
+        assert calls == []
+
+        if torch.cuda.is_available() and tuple(torch.cuda.get_device_capability()) >= (9, 0):
+            dev = torch.device("cuda:0")
+            cu = cu_cpu.to(dev)
+            aq = aq_cpu.to(dev)
+            asf = asf_cpu.to(dev)
+            w = w_cpu.to(dev)
+            assert (sm90.sm90_mxfp8_grouped_gemm_fwd(aq, asf, w, cu) == 3.0).all()
+            assert (sm90.sm90_mxfp8_grouped_gemm_dgrad(aq, asf, w, cu) == 4.0).all()
+            assert (sm90.sm90_mxfp8_grouped_gemm_wgrad(aq, asf, aq, asf, cu) == 5.0).all()
+            assert calls == ["fwd", "dgrad", "wgrad"]
+            assert seen_devs == [0, 0, 0]
     finally:
         sm90._WGMMA_BACKEND_HOOKS.clear()
         sm90._WGMMA_BACKEND_HOOKS.update(old_hooks)

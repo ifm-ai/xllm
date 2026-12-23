@@ -1536,7 +1536,7 @@ def test_kulisch_cancellation_fp16_single_round_bf16_add_neg_overlap_and_hooks_c
     sub_storage = big_buf.untyped_storage()[32:]  # different base data_ptr(), intersects lhs_sl!
     out_sub = torch.empty((0,), device=dev, dtype=torch.bfloat16).set_(sub_storage, 16, (1, 32, 32), (1024, 32, 1))
     assert out_sub.untyped_storage().data_ptr() != lhs_sl.untyped_storage().data_ptr()
-    assert sm90._tensors_overlap_storage(out_sub, lhs_sl) is True
+    assert sm90._tensors_overlap_bytes(out_sub, lhs_sl) is True
     rhs_sl = torch.zeros((32, 32), device=dev, dtype=torch.bfloat16)
     rhs_sl[0, 0] = 2.0**-60
     cu32 = torch.tensor([0, 32], device=dev, dtype=torch.int32)
@@ -1737,3 +1737,348 @@ def test_device_checks_unforgeable_cu_sm80_dequant_overlap_quant_e0_and_wide_gri
     q_wk, sf_wk = sm90.quantize_varlen_k_packed_sm90(x_wide_k, torch.tensor([0, 1], device=dev, dtype=torch.int32))
     assert q_wk[0, 0].float().item() == 256.0 and q_wk[-1, 0].float().item() == 256.0
     del x_wide_k, q_wk, sf_wk
+
+
+@pytest.mark.skipif(not _is_supported_cuda_gpu(), reason="requires CUDA GPU with CC >= 8.9")
+def test_flag_overlap_alignment_fp16_epilogue_raw_capture_and_mixed_dtypes_cuda(monkeypatch):
+    """Verify boundary-flag overlap/alignment rejection, exact FP16/BF16 additive epilogue, raw capture Kulisch, and mixed dtypes."""
+    dev = torch.device("cuda:0")
+
+    # 1. Boundary flag overlapping live routing or operands MUST be rejected before launch
+    cu = torch.tensor([0, 1], device=dev, dtype=torch.int32)
+    aq = torch.ones((1, 32), device=dev, dtype=torch.float32).to(torch.float8_e4m3fn)
+    asf = torch.full((1, 1, 1, 32, 4, 4), 171, device=dev, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    with pytest.raises(ValueError, match="overlap"):
+        sm90.dequant_varlen_m_bf16(aq, asf, cu, _boundary_flag=cu[:1])
+    x_k = torch.ones((1, 32), device=dev, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="overlap"):
+        sm90.quant_dequant_varlen_k_bf16(x_k, cu, _boundary_flag=cu[:1])
+    g13_ov = torch.ones((1, 64), device=dev, dtype=torch.bfloat16)
+    dh_ov = torch.ones((1, 32), device=dev, dtype=torch.bfloat16)
+    cu3 = torch.tensor([0, 1, 1, 1], device=dev, dtype=torch.int32)
+    with pytest.raises(ValueError, match="overlap"):
+        sm90.fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(g13_ov, dh_ov, cu3, _boundary_flags=cu3[:3])
+
+    # 2. Misaligned 32-bit boundary flag (UntypedStorage byte offset 1) MUST be rejected before atomic_or
+    raw_bytes = torch.zeros((16,), device=dev, dtype=torch.uint8)
+    misaligned_storage = raw_bytes.untyped_storage()[1:5]
+    misaligned_flag = torch.empty((0,), device=dev, dtype=torch.int32).set_(misaligned_storage, 0, (1,), (1,))
+    assert misaligned_flag.is_contiguous() and (misaligned_flag.data_ptr() % 4) == 1
+    with pytest.raises(ValueError, match="aligned"):
+        sm90.quant_dequant_1x32_row_bf16(torch.ones((1, 32), device=dev, dtype=torch.bfloat16), _boundary_flag=misaligned_flag)
+
+    # 3. Fast additive epilogue exact single-rounding: FP16 65504 + (16 - 2^-12) -> 65504.0 (NOT +Inf!)
+    # Uses in-range scales (127 and 115) so boundary flags stay clear on E=1, quack, and torch eager!
+    for num_e, cu_ep in ((1, torch.tensor([0, 64], device=dev, dtype=torch.int32)), (2, torch.tensor([0, 64, 64], device=dev, dtype=torch.int32))):
+        qa_r = torch.zeros((64, 32), device=dev, dtype=torch.float32)
+        qb_r = torch.zeros((64, 32), device=dev, dtype=torch.float32)
+        qa_r[0, 0] = 4.0
+        qb_r[0, 0] = 4.0
+        qa_r[32, 0] = -1.0
+        qb_r[32, 0] = 1.0
+        qa_p = qa_r.to(torch.float8_e4m3fn).t()
+        qb_p = qb_r.to(torch.float8_e4m3fn).t()
+        sf_a_raw = torch.full((32, 2), 127, device=dev, dtype=torch.uint8)
+        sf_a_raw[:, 1] = 115  # 2^-12
+        sf_b_raw = torch.full((32, 2), 127, device=dev, dtype=torch.uint8)
+        sf_a_p = sm90.pack_sf_128x4(sf_a_raw.view(torch.float8_e8m0fnu)).unsqueeze(0)
+        sf_b_p = sm90.pack_sf_128x4(sf_b_raw.view(torch.float8_e8m0fnu)).unsqueeze(0)
+        backends = ("torch",) if num_e == 1 else ("quack", "torch")
+        for backend in backends:
+            monkeypatch.setenv("XLLM_SM90_MXFP8_GROUPED_BACKEND", backend)
+            for strided in (False, True):
+                base = torch.full((num_e, 32, 64 if strided else 32), 65504.0, device=dev, dtype=torch.float16)
+                dst = base[:, :, ::2] if strided else base
+                sm90.sm90_mxfp8_grouped_gemm_wgrad(
+                    qa_p, sf_a_p, qb_p, sf_b_p, cu_ep, out_dtype=torch.float16, out=dst, add_to_output=True
+                )
+                assert dst[0, 0, 0].item() == 65504.0, f"num_e={num_e} backend={backend} strided={strided} got={dst[0, 0, 0].item()}"
+    monkeypatch.delenv("XLLM_SM90_MXFP8_GROUPED_BACKEND", raising=False)
+    # Also verify BF16 TwoSum+RTO helper at extreme exponent separation (2^120 + 2^112 +/- 1.0)
+    mid_f32 = torch.tensor([2.0**120 + 2.0**112], device=dev, dtype=torch.float32)
+    assert sm90._add_seed_single_round(torch.tensor([-1.0], device=dev, dtype=torch.bfloat16), mid_f32).item() == 2.0**120
+    assert sm90._add_seed_single_round(torch.tensor([1.0], device=dev, dtype=torch.bfloat16), mid_f32).item() == 2.0**120 + 2.0**113
+
+    # 4. Raw BF16 capture fallback: exact per-element Kulisch (2^100 + 1 - 2^100 == 1.0 on BOTH varlen_k and varlen_m!)
+    monkeypatch.setenv("XLLM_SM90_MXFP8_GROUPED_BACKEND", "torch")
+    s = torch.cuda.Stream(device=dev)
+    with torch.cuda.stream(s):
+        a_rk = torch.tensor([[2.0**100], [1.0]], device=dev, dtype=torch.bfloat16)
+        b_rk = torch.tensor([[1.0], [1.0]], device=dev, dtype=torch.bfloat16)
+        cu_rk = torch.tensor([0, 2, 2], device=dev, dtype=torch.int32)
+        out_rk = torch.tensor([[[-2.0**100]], [[-0.0]]], device=dev, dtype=torch.float32)
+        # Warmup outside capture
+        _ = sm90._sm90_bf16_grouped_varlen_k(a_rk, b_rk, cu_rk, out_dtype=torch.float32, out=out_rk.clone(), add_to_output=True)
+        g_rk = torch.cuda.CUDAGraph()
+        out_rk.copy_(torch.tensor([[[-2.0**100]], [[-0.0]]], device=dev, dtype=torch.float32))
+        with torch.cuda.graph(g_rk, stream=s):
+            sm90._sm90_bf16_grouped_varlen_k(a_rk, b_rk, cu_rk, out_dtype=torch.float32, out=out_rk, add_to_output=True)
+        out_rk.copy_(torch.tensor([[[-2.0**100]], [[-0.0]]], device=dev, dtype=torch.float32))
+        g_rk.replay()
+        s.synchronize()
+        assert out_rk[0, 0, 0].item() == 1.0
+        assert torch.signbit(out_rk[1, 0, 0]).item() is True
+
+        a_rm = torch.tensor([[2.0**100, 1.0, -2.0**100]], device=dev, dtype=torch.bfloat16)
+        b_rm = torch.ones((2, 1, 3), device=dev, dtype=torch.bfloat16)
+        cu_rm = torch.tensor([0, 1, 1], device=dev, dtype=torch.int32)
+        out_rm = torch.empty((1, 1), device=dev, dtype=torch.float32)
+        g_rm = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_rm, stream=s):
+            sm90._sm90_bf16_grouped_varlen_m(a_rm, b_rm, cu_rm, b_is_nk=True, out_dtype=torch.float32, out=out_rm)
+        g_rm.replay()
+        s.synchronize()
+        assert out_rm[0, 0].item() == 1.0
+    monkeypatch.delenv("XLLM_SM90_MXFP8_GROUPED_BACKEND", raising=False)
+
+    # 5. Dense mixed dtypes: FP16 x (2^-10) + FP32 w (2^16) must NOT overflow weight to FP16 Inf; FP64 weight rejected!
+    x_f16 = torch.zeros((1, 32), device=dev, dtype=torch.float16, requires_grad=True)
+    with torch.no_grad():
+        x_f16[0, 0] = 2.0**-10
+    w_f32 = torch.zeros((32, 32), device=dev, dtype=torch.float32, requires_grad=True)
+    with torch.no_grad():
+        w_f32[0, 0] = 2.0**16
+    y_mix = sm90.sm90_mxfp8_linear_fn(x_f16, w_f32)
+    assert y_mix.dtype == torch.float16 and y_mix[0, 0].item() == 64.0
+    dy_mix = torch.zeros_like(y_mix)
+    dy_mix[0, 0] = 2.0**-10
+    y_mix.backward(dy_mix)
+    assert x_f16.grad is not None and x_f16.grad.dtype == torch.float16 and x_f16.grad[0, 0].item() == 64.0
+    assert w_f32.grad is not None and w_f32.grad.dtype == torch.float32 and w_f32.grad[0, 0].item() == 2.0**-20
+    # FP32 x + FP64 w must NOT silently emit FP32 Inf widened to FP64
+    x_f32_d = torch.zeros((1, 32), device=dev, dtype=torch.float32)
+    w_f64_d = torch.zeros((32, 32), device=dev, dtype=torch.float64, requires_grad=True)
+    with pytest.raises((RuntimeError, ValueError)):
+        sm90.sm90_mxfp8_linear_fn(x_f32_d, w_f64_d)
+    with pytest.raises(ValueError, match="Unsupported"):
+        sm90._Sm90Mxfp8LinearFunc.apply(x_f32_d, w_f64_d, x_f32_d, True, False)
+
+    # 6. Separate frozen BF16 w1 + trainable FP32 w3 must accumulate dw3 in FP32 (257.0, NOT BF16 256.0!)
+    x_exp = torch.zeros((2, 32), device=dev, dtype=torch.bfloat16)
+    x_exp[0, 0] = 16.0
+    x_exp[1, 0] = 1.0
+    x_exp[:, 1] = 1.0  # drives gate = 32.0 via w1[:, 1]
+    w1_bf = torch.zeros((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=False)
+    w1_bf[0, 1] = 32.0
+    w3_f32 = torch.zeros((32, 32), device=dev, dtype=torch.float32, requires_grad=True)
+    w2_bf = torch.zeros((32, 32), device=dev, dtype=torch.bfloat16, requires_grad=False)
+    w2_bf[0, 0] = 1.0
+    y_exp = sm90.sm90_mxfp8_grouped_experts_fn(x_exp, [2], 1, w2_bf, w1=w1_bf, w3=w3_f32, use_32x32_weights=False)
+    dy_exp = torch.zeros_like(y_exp)
+    dy_exp[0, 0] = 0.5
+    dy_exp[1, 0] = 1.0 / 32.0
+    y_exp.backward(dy_exp)
+    assert w3_f32.grad is not None and w3_f32.grad.dtype == torch.float32
+    assert w3_f32.grad[0, 0].item() == 257.0
+    # Also test BOTH trainable w1 (float16) + w3 (float32)
+    w1_f16 = w1_bf.to(torch.float16).detach().requires_grad_(True)
+    w3_f32_b = w3_f32.detach().clone().requires_grad_(True)
+    y_exp2 = sm90.sm90_mxfp8_grouped_experts_fn(x_exp, [2], 1, w2_bf, w1=w1_f16, w3=w3_f32_b, use_32x32_weights=False)
+    y_exp2.backward(dy_exp)
+    assert w1_f16.grad is not None and w1_f16.grad.dtype == torch.float16
+    assert w3_f32_b.grad is not None and w3_f32_b.grad.dtype == torch.float32 and w3_f32_b.grad[0, 0].item() == 257.0
+
+
+@pytest.mark.skipif(not _is_supported_cuda_gpu(), reason="requires CUDA GPU with CC >= 8.9")
+def test_wgmma_hooks_portable_rank_workspace_out_grid_cap_version_and_empty_zero_cuda(monkeypatch):
+    """Verify wgmma cached SF/fresh-out/device/capability guards, portable dequant rank, workspace out, grid cap, version bump, and zero_empty overlap."""
+    dev = torch.device("cuda:0")
+
+    # 1. Native wgmma hook: cached fprop_sf_packed validated & alias-staged, fresh return populates contiguous out,
+    #    device guard sets current device, and SM80 capability rejects hook dispatch.
+    cu1 = torch.tensor([0, 32], device=dev, dtype=torch.int32)
+    aq1, asf1 = sm90.quantize_varlen_m_packed_sm90(torch.randn((32, 32), device=dev, dtype=torch.bfloat16), cu1)
+    w32_base = sm90.quantize_mxfp8_weight_32x32(torch.randn((1, 32, 32), device=dev, dtype=torch.bfloat16))
+    valid_fprop_sf = w32_base.fprop_scale()
+    valid_dgrad_sf = w32_base.dgrad_scale()
+
+    hook_calls: list[tuple[str, int, int]] = []
+
+    def _fresh_fwd(a_q, a_sf, w, cu, **kw):
+        hook_calls.append(("fwd", torch.cuda.current_device(), int(kw["out"].data_ptr()) if kw.get("out") is not None else 0))
+        return torch.full((a_q.shape[0], w.qdata.shape[1] if hasattr(w, "qdata") else w.shape[1]), 7.0, dtype=kw["out_dtype"], device=a_q.device)
+
+    def _fresh_dg(dy_q, dy_sf, w, cu, **kw):
+        hook_calls.append(("dgrad", torch.cuda.current_device(), int(kw["out"].data_ptr()) if kw.get("out") is not None else 0))
+        return torch.full((dy_q.shape[0], w.qdata.shape[2] if hasattr(w, "qdata") else w.shape[2]), 8.0, dtype=kw["out_dtype"], device=dy_q.device)
+
+    def _fresh_wg(qa, a_sf, qb, b_sf, cu, **kw):
+        hook_calls.append(("wgrad", torch.cuda.current_device(), int(kw["out"].data_ptr()) if kw.get("out") is not None else 0))
+        return torch.full((cu.numel() - 1, qa.shape[0], qb.shape[0]), 9.0, dtype=kw["out_dtype"], device=qa.device)
+
+    old_hooks = dict(sm90._WGMMA_BACKEND_HOOKS)
+    monkeypatch.setenv("XLLM_SM90_MXFP8_GEMM_BACKEND", "wgmma")
+    try:
+        sm90.register_sm90_wgmma_backend(fwd=_fresh_fwd, dgrad=_fresh_dg, wgrad=_fresh_wg)
+        # Empty cached fprop_sf_packed with valid tile_scales MUST be rejected before hook!
+        w_bad_cache = sm90.MXFP8Weight32x32(
+            qdata=w32_base.qdata,
+            tile_scales=w32_base.tile_scales,
+            fprop_sf_packed=torch.empty((0,), device=dev, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+        )
+        with pytest.raises(ValueError, match="fprop_sf_packed"):
+            sm90.sm90_mxfp8_grouped_gemm_fwd(aq1, asf1, w_bad_cache, cu1)
+        assert hook_calls == []
+
+        # Valid cached fprop_sf_packed aliasing `out` MUST trigger staging so hook gets a disjoint `out`!
+        out_alias_buf = torch.zeros((32, 32), device=dev, dtype=torch.bfloat16)
+        sf_alias_out = out_alias_buf.view(torch.uint8).reshape(-1)[:512].view(1, 1, 1, 32, 4, 4).view(torch.float8_e8m0fnu)
+        w_alias_cache = sm90.MXFP8Weight32x32(
+            qdata=w32_base.qdata, tile_scales=w32_base.tile_scales, fprop_sf_packed=sf_alias_out
+        )
+        ret_alias = sm90.sm90_mxfp8_grouped_gemm_fwd(aq1, asf1, w_alias_cache, cu1, out=out_alias_buf)
+        assert ret_alias is out_alias_buf and (out_alias_buf == 7.0).all()
+        assert hook_calls[-1][2] != int(out_alias_buf.data_ptr())
+
+        # Contiguous disjoint `out` MUST still be populated when hook returns a fresh tensor!
+        out_contig_f = torch.zeros((32, 32), device=dev, dtype=torch.bfloat16)
+        ret_f = sm90.sm90_mxfp8_grouped_gemm_fwd(aq1, asf1, w32_base, cu1, out=out_contig_f)
+        assert ret_f is out_contig_f and (out_contig_f == 7.0).all()
+        out_contig_d = torch.zeros((32, 32), device=dev, dtype=torch.bfloat16)
+        w32_with_dg = sm90.MXFP8Weight32x32(qdata=w32_base.qdata, tile_scales=w32_base.tile_scales, dgrad_sf_packed=valid_dgrad_sf)
+        ret_d = sm90.sm90_mxfp8_grouped_gemm_dgrad(aq1, asf1, w32_with_dg, cu1, out=out_contig_d)
+        assert ret_d is out_contig_d and (out_contig_d == 8.0).all()
+        qk1, sfk1 = sm90.quantize_varlen_k_packed_sm90(torch.randn((32, 32), device=dev, dtype=torch.bfloat16), cu1)
+        out_contig_w = torch.zeros((1, 32, 32), device=dev, dtype=torch.bfloat16)
+        ret_w = sm90.sm90_mxfp8_grouped_gemm_wgrad(qk1, sfk1, qk1, sfk1, cu1, out=out_contig_w)
+        assert ret_w is out_contig_w and (out_contig_w == 9.0).all()
+
+        # Multi-GPU device guard: cuda:0 current while operands live on cuda:1
+        if torch.cuda.device_count() >= 2:
+            dev1 = torch.device("cuda:1")
+            torch.cuda.set_device(0)
+            hook_calls.clear()
+            sm90.sm90_mxfp8_grouped_gemm_fwd(
+                aq1.to(dev1),
+                asf1.to(dev1),
+                sm90.MXFP8Weight32x32(qdata=w32_base.qdata.to(dev1), tile_scales=w32_base.tile_scales.to(dev1)),
+                cu1.to(dev1),
+            )
+            assert hook_calls == [("fwd", 1, hook_calls[0][2])]
+
+        # Mocked SM80 must NOT invoke native SM90 wgmma hook
+        hook_calls.clear()
+        monkeypatch.setattr(sm90, "_cuda_compute_capability", lambda _d=None: (8, 0))
+        with pytest.raises(RuntimeError):
+            sm90.sm90_mxfp8_grouped_gemm_fwd(aq1, asf1, w32_base, cu1)
+        assert hook_calls == []
+    finally:
+        sm90._WGMMA_BACKEND_HOOKS.clear()
+        sm90._WGMMA_BACKEND_HOOKS.update(old_hooks)
+        monkeypatch.delenv("XLLM_SM90_MXFP8_GEMM_BACKEND", raising=False)
+        monkeypatch.undo()
+
+    # 2. Portable packed-only MXFP8Weight32x32.dequantize preserves 2D rank and rejects batch mismatch
+    w2d_native = sm90.MXFP8Weight32x32(qdata=w32_base.qdata[0], tile_scales=None, fprop_sf_packed=valid_fprop_sf)
+    ref_2d = w2d_native.dequantize(out_dtype=torch.float32)
+    assert ref_2d.shape == (32, 32)
+    w2d_cpu = sm90.MXFP8Weight32x32(qdata=w32_base.qdata[0].cpu(), tile_scales=None, fprop_sf_packed=valid_fprop_sf.cpu())
+    cpu_2d = w2d_cpu.dequantize(out_dtype=torch.float32)
+    assert cpu_2d.shape == (32, 32) and torch.equal(cpu_2d, ref_2d.cpu())
+    w_bad_batch = sm90.MXFP8Weight32x32(
+        qdata=w32_base.qdata.expand(4, 32, 32).contiguous().cpu(), tile_scales=None, fprop_sf_packed=valid_fprop_sf.cpu()
+    )
+    with pytest.raises(ValueError, match="fprop_sf_packed"):
+        w_bad_batch.dequantize(out_dtype=torch.float32)
+
+    # 3. quantize_varlen_m_packed_sm90: disjoint slices in ONE workspace accepted; internal overlap rejected!
+    x_ws = torch.randn((1, 128), device=dev, dtype=torch.bfloat16)
+    cu_ws = torch.tensor([0, 1], device=dev, dtype=torch.int32)
+    q_ws_ref, sf_ws_ref = sm90.quantize_varlen_m_packed_sm90(x_ws, cu_ws)
+    ws = torch.empty((640,), device=dev, dtype=torch.uint8)
+    q_ws_out = ws[:128].view(1, 128).view(torch.float8_e4m3fn)
+    sf_ws_out = ws[128:640].view(1, 1, 1, 32, 4, 4).view(torch.float8_e8m0fnu)
+    q_ws_got, sf_ws_got = sm90.quantize_varlen_m_packed_sm90(x_ws, cu_ws, out=(q_ws_out, sf_ws_out))
+    assert torch.equal(q_ws_got.view(torch.uint8), q_ws_ref.view(torch.uint8))
+    assert torch.equal(sf_ws_got.view(torch.uint8), sf_ws_ref.view(torch.uint8))
+    # Internally overlapping destination (strides (1, 1) on shape (2, 32)) MUST be rejected!
+    ov_q = torch.empty((64,), device=dev, dtype=torch.uint8).as_strided((2, 32), (1, 1)).view(torch.float8_e4m3fn)
+    ov_sf = torch.empty((1, 1, 1, 32, 4, 4), device=dev, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    with pytest.raises(ValueError, match="internal memory overlap"):
+        sm90.quantize_varlen_m_packed_sm90(
+            torch.randn((2, 32), device=dev, dtype=torch.bfloat16),
+            torch.tensor([0, 2], device=dev, dtype=torch.int32),
+            out=(ov_q, ov_sf),
+        )
+    # Internally overlapping GEMM out also rejected!
+    ov_gemm_out = torch.empty((128,), device=dev, dtype=torch.bfloat16).as_strided((32, 32), (1, 1))
+    with pytest.raises(ValueError, match="internal memory overlap"):
+        sm90.sm90_mxfp8_grouped_gemm_fwd(aq1, asf1, w32_base, cu1, out=ov_gemm_out)
+
+    # 4. Bounded 1D grid-stride loops: monkeypatch _MAX_TRITON_GRID_X = 2 and verify bit-exact parity!
+    x_gs = torch.randn((40, 256), device=dev, dtype=torch.bfloat16)
+    cu_gs = torch.tensor([0, 17, 40], device=dev, dtype=torch.int32)
+    w_gs = torch.randn((2, 64, 128), device=dev, dtype=torch.bfloat16)
+    g13_gs = torch.randn((40, 256), device=dev, dtype=torch.bfloat16)
+    dh_gs = torch.randn((40, 128), device=dev, dtype=torch.bfloat16)
+    ref_row = sm90.quant_dequant_1x32_row_bf16(x_gs)
+    ref_col = sm90.quant_dequant_1x32_col_bf16(w_gs)
+    ref_32 = sm90.quant_dequant_32x32_bf16(w_gs)
+    ref_vk = sm90.quant_dequant_varlen_k_bf16(x_gs, cu_gs)
+    ref_sw = sm90.fused_swiglu_quant_dequant_1x32_bf16(g13_gs)
+    ref_swb = sm90.fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(g13_gs, dh_gs, cu_gs)
+    ref_tg = sm90.fused_tanh_gelu_quant_dequant_1x32_bf16(x_gs)
+    ref_tgb = sm90.fused_tanh_gelu_fwd_bwd_bf16(x_gs, x_gs)
+    ref_qvm, ref_sfvm = sm90.quantize_varlen_m_packed_sm90(x_gs, cu_gs)
+    ref_qvk, ref_sfvk = sm90.quantize_varlen_k_packed_sm90(x_gs, cu_gs)
+    ref_w32 = sm90.quantize_mxfp8_weight_32x32(w_gs)
+    ref_dvm = sm90.dequant_varlen_m_bf16(ref_qvm, ref_sfvm, cu_gs)
+    ref_dvk = sm90.dequant_varlen_k_bf16(ref_qvk, ref_sfvk, cu_gs)
+    ref_dw32 = sm90.dequant_weight_32x32_bf16(ref_w32.qdata, ref_w32.tile_scales)
+    ref_dd1 = sm90.dequant_dense_3d_bf16(ref_w32.qdata, ref_w32.fprop_scale(), quant_dim=-1)
+    ref_dd2 = sm90.dequant_dense_3d_bf16(ref_w32.qdata, ref_w32.dgrad_scale(), quant_dim=-2)
+
+    monkeypatch.setattr(sm90, "_MAX_TRITON_GRID_X", 2)
+    assert torch.equal(sm90.quant_dequant_1x32_row_bf16(x_gs), ref_row)
+    assert torch.equal(sm90.quant_dequant_1x32_col_bf16(w_gs), ref_col)
+    assert torch.equal(sm90.quant_dequant_32x32_bf16(w_gs), ref_32)
+    assert torch.equal(sm90.quant_dequant_varlen_k_bf16(x_gs, cu_gs), ref_vk)
+    assert torch.equal(sm90.fused_swiglu_quant_dequant_1x32_bf16(g13_gs), ref_sw)
+    got_swb = sm90.fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(g13_gs, dh_gs, cu_gs)
+    for g_t, r_t in zip(got_swb, ref_swb):
+        assert torch.equal(g_t, r_t)
+    assert torch.equal(sm90.fused_tanh_gelu_quant_dequant_1x32_bf16(x_gs), ref_tg)
+    got_tgb = sm90.fused_tanh_gelu_fwd_bwd_bf16(x_gs, x_gs)
+    assert torch.equal(got_tgb[0], ref_tgb[0]) and torch.equal(got_tgb[1], ref_tgb[1])
+    got_qvm, got_sfvm = sm90.quantize_varlen_m_packed_sm90(x_gs, cu_gs)
+    assert torch.equal(got_qvm.view(torch.uint8), ref_qvm.view(torch.uint8))
+    assert torch.equal(got_sfvm.view(torch.uint8), ref_sfvm.view(torch.uint8))
+    got_qvk, got_sfvk = sm90.quantize_varlen_k_packed_sm90(x_gs, cu_gs)
+    assert torch.equal(got_qvk.view(torch.uint8), ref_qvk.view(torch.uint8))
+    assert torch.equal(got_sfvk.view(torch.uint8), ref_sfvk.view(torch.uint8))
+    got_w32 = sm90.quantize_mxfp8_weight_32x32(w_gs)
+    assert torch.equal(got_w32.qdata.view(torch.uint8), ref_w32.qdata.view(torch.uint8))
+    assert torch.equal(got_w32.tile_scales.view(torch.uint8), ref_w32.tile_scales.view(torch.uint8))
+    assert torch.equal(sm90.dequant_varlen_m_bf16(ref_qvm, ref_sfvm, cu_gs), ref_dvm)
+    assert torch.equal(sm90.dequant_varlen_k_bf16(ref_qvk, ref_sfvk, cu_gs), ref_dvk)
+    assert torch.equal(sm90.dequant_weight_32x32_bf16(ref_w32.qdata, ref_w32.tile_scales), ref_dw32)
+    assert torch.equal(sm90.dequant_dense_3d_bf16(ref_w32.qdata, ref_w32.fprop_scale(), quant_dim=-1), ref_dd1)
+    assert torch.equal(sm90.dequant_dense_3d_bf16(ref_w32.qdata, ref_w32.dgrad_scale(), quant_dim=-2), ref_dd2)
+    # Multi-chunk (> BLOCK_E=1024) int64 routing validation check
+    gs_many = torch.zeros((4096,), device=dev, dtype=torch.int32)
+    gs_many[0] = 3
+    gs_many[-1] = 5
+    cu_many = sm90._group_sizes_to_cu_seqlens_i32(gs_many, 4096, dev, expected_total_rows=8)
+    assert cu_many.shape == (4097,) and cu_many[0].item() == 0 and cu_many[-1].item() == 8
+    cu_many2 = sm90._cu_to_i32(cu_many, dev, expected_total_rows=8)
+    assert torch.equal(cu_many2, cu_many)
+    monkeypatch.undo()
+
+    # 5. Raw Triton/quack writes MUST bump PyTorch autograd version counter so saved-tensor checks catch mutation!
+    out_v = torch.ones((1, 32, 32), device=dev, dtype=torch.float32, requires_grad=True)
+    loss_v = out_v.square().sum()
+    monkeypatch.setattr(sm90, "_FORCE_FALLBACK_K_THRESHOLD", 16)
+    with torch.no_grad():
+        lhs_v = torch.ones((32, 32), device=dev, dtype=torch.bfloat16)
+        rhs_v = torch.ones((32, 32), device=dev, dtype=torch.bfloat16)
+        sm90.sm90_mxfp8_grouped_gemm_wgrad_hp(lhs_v, rhs_v, cu1, out_dtype=torch.float32, out=out_v)
+    monkeypatch.undo()
+    with pytest.raises(RuntimeError, match="inplace operation"):
+        loss_v.backward()
+
+    # 6. zero_empty_groups_triton overlapping cu_seqlens snapshots offsets before writing!
+    cu_self = torch.tensor([0, 1, 2, 2], device=dev, dtype=torch.int32)
+    out_self = cu_self[:3].view(3, 1)
+    assert sm90.zero_empty_groups_triton(out_self, cu_self) is True
+    assert out_self.view(-1).tolist() == [0, 1, 0]
+    assert cu_self[-1].item() == 2
