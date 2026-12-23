@@ -73,6 +73,7 @@ class MultiSourceDataLoader:
         max_consecutive_skips: int = 10000,
         skip_long_docs: bool = False,
         drop_datasets: str = "",
+        save_active_seqs: bool = False,
     ):
         dataset_weights, dataset_json_keys, dataset_source_formats = self._parse_data_mix_str(data_mix_str)
 
@@ -135,6 +136,7 @@ class MultiSourceDataLoader:
             world_rank=world_rank,
             world_size=world_size,
             drop_datasets=[path.strip() for path in drop_datasets.split(",") if path.strip()],
+            save_active_seqs=save_active_seqs,
         )
         self._steps = 0
 

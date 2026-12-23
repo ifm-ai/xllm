@@ -15,12 +15,13 @@ from xllm.data.data_types import PackedSeq, SourceInfo
 from tests.data.test_local_resume import _Tokenizer, _assert_batch_equal
 
 
-def _build_loader(data_dir, packing_type, sync_refill):
+def _build_loader(data_dir, packing_type, sync_refill, save_active_seqs=True):
     # 4 buffered sequences of 4 tokens: a refill every few batches, and enough tokens per refill for the simple
     # packer (with 2, a refill of this data can produce no sequence)
     loader = MultiSourceDataLoader(
         tokenizer=_Tokenizer(), data_mix_str=f"{data_dir}:1.0:text:text", seq_len=4, batch_size=1,
         num_buffered_seq=4, world_rank=0, world_size=1, packing_type=packing_type, num_workers=1,
+        save_active_seqs=save_active_seqs,
     )
     loader.assembler._sync_refill = sync_refill
     return loader
@@ -76,11 +77,12 @@ def test_a_loader_configured_differently_restores_by_the_rebuild(tmp_path, chang
         os.makedirs(tmp_path / name)
         _write_data(str(tmp_path / name))
 
-    def build(seq_len=4, mix="a:1.0"):
+    def build(seq_len=4, mix="a:1.0", drop_datasets="", save_active_seqs=True):
         data_mix_str = ",".join(f"{tmp_path}/{part.split(':')[0]}:{part.split(':')[1]}:text:text" for part in mix.split(","))
         loader = MultiSourceDataLoader(
             tokenizer=_Tokenizer(), data_mix_str=data_mix_str, seq_len=seq_len, batch_size=1, num_buffered_seq=4,
             world_rank=0, world_size=1, packing_type="bestfit", num_workers=1,
+            drop_datasets=drop_datasets, save_active_seqs=save_active_seqs,
         )
         loader.assembler._sync_refill = True
         loaders.append(loader)
@@ -127,3 +129,87 @@ def test_packed_seqs_round_trip():
         assert (a.mask is None) == (b.mask is None) and (a.mask is None or np.array_equal(a.mask, b.mask))
         assert (a.src_infos, a.padding_count, a.has_truncation) == (b.src_infos, b.padding_count, b.has_truncation)
     assert decode_packed_seqs(encode_packed_seqs([])) == []
+
+
+def test_save_active_seqs_flag_defaults_off_and_falls_back_to_rebuild(tmp_path):
+    _write_data(str(tmp_path))
+    loaders = []
+    try:
+        default_loader = _build_loader(str(tmp_path), "bestfit", True, save_active_seqs=False)
+        loaders.append(default_loader)
+        for _ in range(3):
+            next(default_loader)
+        default_state = default_loader.get_state()
+        assert "active_seqs" not in default_state["assembler"]
+        assert "next_refill_state" not in default_state["assembler"]
+        assert "fast_restore_key" not in default_state["assembler"]
+
+        fast_loader = _build_loader(str(tmp_path), "bestfit", True, save_active_seqs=True)
+        loaders.append(fast_loader)
+        for _ in range(3):
+            next(fast_loader)
+        fast_state = copy.deepcopy(fast_loader.get_state())
+        expected = [next(fast_loader) for _ in range(6)]
+        assert "active_seqs" in fast_state["assembler"]
+
+        # With save_active_seqs=False, resuming from a checkpoint that has active_seqs falls back to rebuild.
+        rebuilt = _build_loader(str(tmp_path), "bestfit", True, save_active_seqs=False)
+        loaders.append(rebuilt)
+        rebuilt.set_state(copy.deepcopy(fast_state))
+        # Rebuild populates all active-slot positions (no None placeholders before popping_idx).
+        assert all(s is not None for s in rebuilt.assembler._buffers[rebuilt.assembler._active])
+        for exp, got in zip(expected, [next(rebuilt) for _ in range(6)]):
+            _assert_batch_equal(exp, got)
+    finally:
+        for loader in loaders:
+            loader.close()
+
+
+def test_fast_restore_then_checkpoint_then_drop_dataset_matches_rebuild(tmp_path):
+    for name in ("a", "b"):
+        os.makedirs(tmp_path / name)
+        _write_data(str(tmp_path / name))
+
+    loaders = []
+
+    def build(mix="a:0.5,b:0.5", drop_datasets="", save_active_seqs=True):
+        data_mix_str = ",".join(
+            f"{tmp_path}/{part.split(':')[0]}:{part.split(':')[1]}:text:text" for part in mix.split(",")
+        )
+        loader = MultiSourceDataLoader(
+            tokenizer=_Tokenizer(), data_mix_str=data_mix_str, seq_len=4, batch_size=1, num_buffered_seq=4,
+            world_rank=0, world_size=1, packing_type="bestfit", num_workers=1,
+            drop_datasets=drop_datasets, save_active_seqs=save_active_seqs,
+        )
+        loader.assembler._sync_refill = True
+        loaders.append(loader)
+        return loader
+
+    try:
+        src = build()
+        next(src)
+        s1 = copy.deepcopy(src.get_state())
+
+        # Path A: fast-restore at step 1, step once more, save s2, then drop dataset b.
+        fast = build(save_active_seqs=True)
+        fast.set_state(copy.deepcopy(s1))
+        next(fast)
+        s2_fast = copy.deepcopy(fast.get_state())
+
+        # Path B: rebuild at step 1, step once more, save s2, then drop dataset b.
+        rebuilt = build(save_active_seqs=False)
+        rebuilt.set_state(copy.deepcopy(s1))
+        next(rebuilt)
+        s2_rebuilt = copy.deepcopy(rebuilt.get_state())
+
+        assert s2_fast["assembler"]["popped_spans"] == s2_rebuilt["assembler"]["popped_spans"]
+
+        dropped_fast = build(mix="a:1.0", drop_datasets=f"{tmp_path}/b", save_active_seqs=True)
+        dropped_fast.set_state(s2_fast)
+        dropped_rebuilt = build(mix="a:1.0", drop_datasets=f"{tmp_path}/b", save_active_seqs=False)
+        dropped_rebuilt.set_state(s2_rebuilt)
+        for bf, br in zip([next(dropped_fast) for _ in range(6)], [next(dropped_rebuilt) for _ in range(6)]):
+            _assert_batch_equal(br, bf)
+    finally:
+        for loader in loaders:
+            loader.close()

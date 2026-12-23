@@ -122,9 +122,11 @@ class BufferAssembler:
         world_rank: int = 0,
         world_size: int = 1,
         drop_datasets: Sequence[str] = (),
+        save_active_seqs: bool = False,
     ):
         self.streamers = dataset_streamers
         self.drop_datasets = set(drop_datasets)
+        self.save_active_seqs = bool(save_active_seqs)
         in_mix = sorted(self.drop_datasets & set(self.streamers))
         if in_mix:
             raise ValueError(f"Datasets in both --data and --dataloader.drop_datasets: {in_mix}")
@@ -429,7 +431,7 @@ class BufferAssembler:
                 "popped_spans": self._popped_spans(),
                 "ds_budgets": list(self.ds_budgets.items()),
             })
-            if self._next_rng_state is not None:
+            if self.save_active_seqs and self._next_rng_state is not None:
                 # the states _kick_prefetch captured for the pending refill (the refill does not change them)
                 state["next_refill_state"] = copy.deepcopy({
                     "start_state": self._inactive_start_state,
@@ -545,7 +547,7 @@ class BufferAssembler:
     def set_state(self, state: Dict[str, Any]) -> None:
         self._wait_prefetch()
         state = self._adapt_to_mix(state)
-        if "active_seqs" in state and "next_refill_state" in state \
+        if self.save_active_seqs and "active_seqs" in state and "next_refill_state" in state \
                 and state.get("fast_restore_key") == self._fast_restore_key():
             self._set_state_fast(state)
             return
