@@ -35,8 +35,7 @@ def tiny_hybrid(efficient_attention_layer, num_layers=1, **overrides):
     )
     torch.manual_seed(0)
     with ExitStack() as stand_ins:  # Mega's init moves a permutation to CUDA and broadcasts it
-        if not torch.cuda.is_available():
-            stand_ins.enter_context(patch.object(torch.Tensor, "cuda", lambda self, *args, **kwargs: self))
+        stand_ins.enter_context(patch.object(torch.Tensor, "cuda", lambda self, *args, **kwargs: self))
         if not dist.is_initialized():
             stand_ins.enter_context(patch.object(dist, "broadcast", lambda *args, **kwargs: None))
         return HybridModel(cfg, SimpleNamespace(bos_id=1, eos_id=2, pad_id=0))
