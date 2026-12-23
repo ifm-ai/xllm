@@ -24,7 +24,7 @@ from xllm.metrics import health
 from xllm.utils import get_init_fn
 from xllm.optim.muon_spec import register_muon
 from xllm.optim.roles import register_role
-from .router import TopKRouter
+from .router import build_router
 from .expert import Expert
 from .permute import fused_permute_y
 
@@ -40,10 +40,13 @@ class NormalizedMoE(nn.Module):
         num_shared_experts: int,
         expert_backend: str = 'sequential',
         permutation_backend: str = 'torch',
+        router_type: str = "topk",
         router_score_func: str = 'sigmoid',
-        router_bias: bool = False,
+        router_bias_update: str = 'sign',
         router_bias_update_rate: Optional[float] = None,
         router_scaling_factor: Optional[float] = None,
+        smebu_scaling_factor: Optional[float] = None,
+        smebu_momentum: Optional[float] = None,
         dropout: float = 0.0,
         hidden_dropout: float = 0.0,
         norm_num_groups: int = 1,
@@ -91,14 +94,17 @@ class NormalizedMoE(nn.Module):
         )
         init_fn = get_init_fn(init_mode, dim=model_dim, std=init_std)
         # router
-        self.router = TopKRouter(
+        self.router = build_router(
+            router_type,
             model_dim,
             self.n_experts,
             self.topk,
-            bias=router_bias,
-            bias_update_rate=router_bias_update_rate,
             score_func=router_score_func,
             scaling_factor=router_scaling_factor,
+            bias_update=router_bias_update,
+            bias_update_rate=router_bias_update_rate,
+            smebu_scaling_factor=smebu_scaling_factor,
+            smebu_momentum=smebu_momentum,
             init_method=init_fn
         )
         # routed experts
@@ -225,8 +231,3 @@ class NormalizedMoE(nn.Module):
             self.model_dim, self.inter_dim, self.n_experts, self.topk,
             self.n_shared_experts, self.init_mode, self.init_std
         )
-
-
-def moe_layer_ids(model: nn.Module) -> list[int]:
-    """Decoder layers that hold an MoE, read from the built (possibly FSDP-wrapped) model."""
-    return sorted(module.layer_id for module in model.modules() if isinstance(module, NormalizedMoE))
