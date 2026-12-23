@@ -3,29 +3,3 @@
 
 # tests/data/test_data_validation.py: ValueError: invalid conversation
 tests/data/test_data_validation.py::test_chat_template_failure_skips_the_bad_record
-
-# tests/test_stream_norm_eps.py: ValueError: Default process group has not been initialized, please make sure to call init_
-tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[gekko-rmsnorm]
-tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[gekko-layernorm]
-tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[transformer-rmsnorm]
-tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[transformer-layernorm]
-tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[hybrid-rmsnorm]
-tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[hybrid-layernorm]
-tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[moe-rmsnorm]
-tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[moe-layernorm]
-tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[mova-rmsnorm]
-tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[mova-layernorm]
-tests/test_stream_norm_eps.py::test_training_matches_branch_scale[gekko-rmsnorm-False]
-tests/test_stream_norm_eps.py::test_training_matches_branch_scale[gekko-rmsnorm-True]
-tests/test_stream_norm_eps.py::test_training_matches_branch_scale[gekko-layernorm-False]
-tests/test_stream_norm_eps.py::test_training_matches_branch_scale[gekko-layernorm-True]
-tests/test_stream_norm_eps.py::test_training_matches_branch_scale[hybrid-rmsnorm-False]
-tests/test_stream_norm_eps.py::test_training_matches_branch_scale[hybrid-rmsnorm-True]
-tests/test_stream_norm_eps.py::test_training_matches_branch_scale[hybrid-layernorm-False]
-tests/test_stream_norm_eps.py::test_training_matches_branch_scale[hybrid-layernorm-True]
-tests/test_stream_norm_eps.py::test_ortho_residual_matches_branch_scale[gekko-rmsnorm]
-tests/test_stream_norm_eps.py::test_ortho_residual_matches_branch_scale[gekko-layernorm]
-tests/test_stream_norm_eps.py::test_inference_matches_branch_scale[gekko-rmsnorm]
-tests/test_stream_norm_eps.py::test_inference_matches_branch_scale[gekko-layernorm]
-tests/test_stream_norm_eps.py::test_inference_matches_branch_scale[hybrid-rmsnorm]
-tests/test_stream_norm_eps.py::test_inference_matches_branch_scale[hybrid-layernorm]
