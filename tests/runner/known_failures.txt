@@ -1,17 +1,6 @@
 # Tests failing on origin/main f3182dd (baseline 2026-12-07), deselected by tests/runner/run_tests.sbatch.
 # Fix a test -> delete its line. Never add a line to make a PR green without a reason.
 
-# tests/attn/test_attention_regressions.py: TypeError: 'NoneType' object is not subscriptable
-tests/attn/test_attention_regressions.py::test_packed_xattn_trims_metadata_in_forward_and_backward[False]
-tests/attn/test_attention_regressions.py::test_packed_xattn_trims_metadata_in_forward_and_backward[True]
-
-# tests/conv/test_causal_conv1d_bwd.py: AssertionError: assert [True, True, ..., True, False] == [True, True, ...e, True, True]
-tests/conv/test_causal_conv1d_bwd.py::test_triton_deterministic_option_reaches_kernel[True-None]
-tests/conv/test_causal_conv1d_bwd.py::test_triton_deterministic_option_reaches_kernel[True-True]
-tests/conv/test_causal_conv1d_bwd.py::test_triton_deterministic_option_reaches_kernel[True-False]
-tests/conv/test_causal_conv1d_bwd.py::test_triton_deterministic_option_reaches_kernel[False-True]
-tests/conv/test_causal_conv1d_bwd.py::test_triton_deterministic_option_reaches_kernel[False-False]
-
 # tests/data/test_data_validation.py: ValueError: invalid conversation
 tests/data/test_data_validation.py::test_chat_template_failure_skips_the_bad_record
 
@@ -115,15 +104,6 @@ tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsha
 tests/health/test_routed_matrix_norms.py::test_routed_gradient_norms_match_unsharded_gradients[mova_shared_gate-fraction-fsdp2]
 tests/health/test_routed_matrix_norms.py::test_routed_weight_and_gradient_norms_together_log_what_each_logs_alone[fsdp1]
 tests/health/test_routed_matrix_norms.py::test_routed_weight_and_gradient_norms_together_log_what_each_logs_alone[fsdp2]
-
-# tests/test_fused_block_grads.py: NotImplementedError
-tests/test_fused_block_grads.py::test_fused_blocks_match_the_unfused_modules[gekko]
-
-# tests/test_roles.py: ValueError: Default process group has not been initialized, please make sure to call init_
-tests/test_roles.py::test_only_muon_matrices_have_no_role[gekko]
-tests/test_roles.py::test_only_muon_matrices_have_no_role[hybrid]
-tests/test_roles.py::test_optimizer_groups[gekko]
-tests/test_roles.py::test_optimizer_groups[hybrid]
 
 # tests/test_stream_norm_eps.py: ValueError: Default process group has not been initialized, please make sure to call init_
 tests/test_stream_norm_eps.py::test_stream_vs_inbranch_norm_eps[gekko-rmsnorm]

@@ -10,6 +10,7 @@ from xllm.distributed import (
 )
 from xllm.distributed.utils import divide_and_check_no_remainder
 from xllm.modules.fused_ops import causal_conv1d
+from xllm.optim.roles import register_role
 
 
 class CausalConv1d(nn.Module):
@@ -67,6 +68,10 @@ class CausalConv1d(nn.Module):
 
         # init parameters
         self._init_parameters()
+
+        # roles (xllm/optim/roles.py)
+        register_role(self, "weight", "hidden_vector")
+        register_role(self, "bias", "hidden_vector")
 
     def _init_parameters(self):
         init_fn = get_init_fn('gaussian', std=0.1)

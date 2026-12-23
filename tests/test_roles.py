@@ -250,11 +250,12 @@ def test_warnings(caplog):
 
 def test_roles_require_fsdp2():
     """FSDP1 flattens the parameters, so the roles' tags would not find them."""
-    from xllm.config import DataLoaderConfig, SlurmConf, TokenizerConf, TrainerConf, ValidConf
+    from xllm.config import DataLoaderConfig, HealthConf, SlurmConf, TokenizerConf, TrainerConf, ValidConf
 
     def trainer(optim, ddp_backend):
         return TrainerConf(slurm=SlurmConf(), model=ModelConf(**MODEL, ddp_backend=ddp_backend), optim=optim,
-                           valid=ValidConf(), tokenizer=TokenizerConf(), dataloader=DataLoaderConfig())
+                           valid=ValidConf(), tokenizer=TokenizerConf(), dataloader=DataLoaderConfig(),
+                           health=HealthConf())
     with pytest.raises(AssertionError, match="require FSDP2"):
         trainer(ADAMW, "fsdp1")
     trainer(ADAMW, "fsdp2")
