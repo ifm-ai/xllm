@@ -86,6 +86,8 @@ def _query_key_metrics(model, *args):
     try:
         return logged_metrics(model, *args, enable_query_key_stats=True)
     except NotImplementedError:  # CausalSoftdeltaAttention.forward is stubbed out on main
+        if model.attn_act_func != "softdelta":
+            raise
         pytest.skip("softdelta attention is not implemented")
 
 
