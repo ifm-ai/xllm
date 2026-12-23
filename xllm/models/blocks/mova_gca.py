@@ -69,7 +69,7 @@ class GekkoMoVABlock(nn.Module):
             router_score_func=cfg.moe_router_score_func,
             router_bias_update=cfg.moe_router_bias_update,
             router_bias_update_rate=cfg.moe_router_bias_update_rate,
-            router_scaling_factor=cfg.moe_router_scaling_factor,
+            router_scaling_factor=cfg.mova_router_scaling_factor,
             smebu_scaling_factor=cfg.moe_router_bias_smebu_scaling_factor,
             smebu_momentum=cfg.moe_router_bias_smebu_momentum,
             residual_func=cfg.residual_func,

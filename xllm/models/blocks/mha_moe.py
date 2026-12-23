@@ -220,14 +220,16 @@ def moe_num_params(
     norm_params = model_dim * (1 if apply_rmsnorm else 2)
     # MoE
     shared_expert_params = model_dim * expert_inter_dim * n_shared_experts * 3
-    routed_expert_params = model_dim * expert_inter_dim * n_experts * 3
-    activated_expert_params = model_dim * expert_inter_dim * n_activated_experts * 3
     # w_up & w_down in latent MoE
     if latent_split is not None:
         latent_dim = model_dim // latent_split
         latent_params = model_dim * latent_dim * 2
+        routed_expert_params = latent_dim * expert_inter_dim * n_experts * 3
+        activated_expert_params = latent_dim * expert_inter_dim * n_activated_experts * 3
     else:
         latent_params = 0
+        routed_expert_params = model_dim * expert_inter_dim * n_experts * 3
+        activated_expert_params = model_dim * expert_inter_dim * n_activated_experts * 3
     # router
     router_params = model_dim * n_experts
     residual_params = num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)

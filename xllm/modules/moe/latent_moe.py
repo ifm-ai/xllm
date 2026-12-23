@@ -81,7 +81,7 @@ class NormalizedLatentMoE(nn.Module):
         world_size = get_model_parallel_world_size()
         assert norm_num_groups % world_size == 0, f"Latent MoE requires grouped normalization: {norm_num_groups}/{world_size}"
 
-        self.n_local_experts = divide_and_check_no_remainder(num_experts, world_size)
+        self.n_local_experts = divide_and_check_no_remainder(self.n_experts, world_size)
         self.expert_start_idx = rank * self.n_local_experts
         self.expert_end_idx = (rank + 1) * self.n_local_experts
 
@@ -125,7 +125,7 @@ class NormalizedLatentMoE(nn.Module):
         self.experts = Expert(
             self.latent_dim,
             expert_inter_dim,
-            num_experts,
+            self.n_experts,
             backend=expert_backend,
             hidden_dropout=hidden_dropout,
             init_mode=init_mode,
@@ -194,7 +194,7 @@ class NormalizedLatentMoE(nn.Module):
 
         register_muon(self.experts, "weight1", "(n s) d", fan_out="s", fan_in="d", s=self.inter_dim, tp_dim=0)
         register_muon(self.experts, "weight3", "(n s) d", fan_out="s", fan_in="d", s=self.inter_dim, tp_dim=0)
-        register_muon(self.experts, "weight2", "(n s) d", fan_out="s", fan_in="d", s=self.model_dim, tp_dim=0)  # s = model dim here
+        register_muon(self.experts, "weight2", "(n s) d", fan_out="s", fan_in="d", s=self.latent_dim, tp_dim=0)  # s = model dim here
 
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
         register_role(self.norm, "weight", "affine_vector")

@@ -200,6 +200,7 @@ class ModelConf(Config):
     moe_router_type: str = "topk"  # Router of the MoE: topk or dynamic
     num_values: int = 0  # Num of value projections available for routing to in MoVA. 0 means MoVA off. Requires using MoE as well when using MoVA.
     num_activated_values: int = 0  # Num of activated value projections per token (top-k) in MoVA
+    mova_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected experts. None means no scaling
     mova_backend: str = 'torch'  # sequential, nested, torch, or te
     num_experts: int = 0  # Num of experts to be routed in each MoE layer (not counting shared experts). 0 means using dense FFN
     num_activated_experts: int = 0  # Num of activated experts per token (top-k)
@@ -328,7 +329,7 @@ class ModelConf(Config):
                 assert self.moe_router_bias_update in ["sign", "sign_ctr", "smebu", "qb"]
                 assert self.moe_router_bias_update_rate > 0.0, f"Invalid MoE router bias update rate: {self.moe_router_bias_update_rate}"
                 if self.moe_router_bias_update == "smebu":
-                    assert self.moe_router_scaling_factor is not None
+                    assert self.moe_router_bias_smebu_scaling_factor is not None
                     assert self.moe_router_bias_smebu_momentum is not None
         else:
             assert self.num_dense_layers is None

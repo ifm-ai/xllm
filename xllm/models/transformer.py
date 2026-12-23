@@ -264,10 +264,10 @@ ConfStore["k2-horizon-moe-36B-a4B"] = ModelConf(arch='transformer', num_layers=4
 ConfStore["k2-horizon-mova-36B-a4B"] = ModelConf(arch='transformer', num_layers=48, num_dense_layers=3, model_dim=2560,
                                                  num_heads=32, num_kv_heads=8, head_dim=128, rope_head_dim=128, rope_base=500000,
                                                  apply_attn_gate=True, attn_gate_func='softplus', ffn_hidden_dim=6144, swiglu=True,
-                                                 num_values=64, num_activated_values=4, mova_router_type="topk",
-                                                 num_experts=100, num_activated_experts=8, num_shared_experts=1, expert_inter_dim=768,
-                                                 moe_router_type="topk", moe_router_score_func='sigmoid', moe_router_bias_update="sign",
-                                                 moe_router_bias_update_rate=1e-3, moe_router_scaling_factor=2.5,
+                                                 num_values=64, num_activated_values=4, num_experts=100, num_activated_experts=8,
+                                                 num_shared_experts=1, expert_inter_dim=768, moe_router_type="topk", mova_router_type="topk",
+                                                 moe_router_score_func='sigmoid', moe_router_scaling_factor=2.5, mova_router_scaling_factor=2.5,
+                                                 moe_router_bias_update="sign", moe_router_bias_update_rate=1e-3,
                                                  apply_rmsnorm=True, layernorm_num_groups=2, rmsnorm_eps=1e-6)
 
 
