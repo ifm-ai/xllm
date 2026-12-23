@@ -73,6 +73,7 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 
 _SM90_CAP_CACHE: Dict[int, Tuple[int, int]] = {}
+_VERIFIED_MXFP8_CUDA_DEVS: set[int] = set()
 _QUACK_SM90_BF16_IMPORTABLE: Optional[bool] = None
 _WGMMA_BACKEND_LOCK = threading.RLock()
 _WGMMA_MODULE_CHECKED = False
@@ -92,7 +93,10 @@ _WGMMA_BACKEND_REGISTRY: Dict[str, Optional[Tuple[Callable[..., Tensor], Optiona
     "dgrad": None,
     "wgrad": None,
 }
-_IEEE_FP32_LOCK = threading.RLock()
+_CAP_PRED_UNSET = object()
+# Process-wide lock shared across module import aliases to serialize global CUDA TF32/FP32 precision toggles.
+_IEEE_FP32_LOCK = torch.cuda.__dict__.setdefault("_xllm_sm90_ieee_fp32_lock", threading.RLock())
+_FWD_AD_MOD = torch.autograd.forward_ad
 
 # Scoped 1-slot per-device forward activation quant_dequant dedup cache for sibling E == 1 projections
 _SM90_ACT_QD_LOCK = threading.RLock()
@@ -104,6 +108,266 @@ _SM90_ACT_QD_CLEAR_GEN = 0
 
 # Process-wide CUDAGraph replay state (shared across multiple module import aliases via torch.cuda.CUDAGraph)
 _CG_REPLAY_STATE: Optional[Dict[str, Any]] = None
+_CAPTURE_SUPPRESS_TLS = threading.local()
+
+
+class _SuppressCaptureRecordingCtx:
+    __slots__ = ()
+
+    def __enter__(self) -> None:
+        _CAPTURE_SUPPRESS_TLS.depth = getattr(_CAPTURE_SUPPRESS_TLS, "depth", 0) + 1
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        _CAPTURE_SUPPRESS_TLS.depth = max(0, getattr(_CAPTURE_SUPPRESS_TLS, "depth", 1) - 1)
+
+
+_SUPPRESS_CAPTURE_RECORDING = _SuppressCaptureRecordingCtx()
+_NULL_CTX = contextlib.nullcontext()
+_CUDA_GET_DEVICE = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device)
+_CUDA_IS_CAPTURING = getattr(torch._C, "_cuda_isCurrentStreamCapturing", torch.cuda.is_current_stream_capturing)
+_CUDA_GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+
+_TRITON_JIT_HAS_DNS = False
+_TRITON_JIT_HAS_DNS_ALIGN = False
+_TRITON_KNOBS_RUNTIME: Any = None
+_TRITON_KNOBS_COMP: Any = None
+_TRITON_HOOK_CHAIN_CLS: Any = None
+_TRITON_INTERPRET_INIT = False
+_TRITON_FAST_CACHE: Dict[Any, Tuple[Any, ...]] = {}
+_TORCH_COMPILER: Any = getattr(torch, "compiler", None)
+_TORCH_COMPILER_HAS_FLAG: bool = hasattr(_TORCH_COMPILER, "_is_compiling_flag")
+_TORCH_IS_COMPILING: Any = getattr(_TORCH_COMPILER, "is_compiling", None)
+if triton is not None:
+    try:
+        import inspect as _inspect
+
+        _jit_sig_params = _inspect.signature(triton.jit).parameters
+        _TRITON_JIT_HAS_DNS = "do_not_specialize" in _jit_sig_params
+        _TRITON_JIT_HAS_DNS_ALIGN = "do_not_specialize_on_alignment" in _jit_sig_params
+    except Exception:
+        pass
+    try:
+        import triton.knobs as _t_knobs
+
+        _TRITON_KNOBS_RUNTIME = getattr(_t_knobs, "runtime", None)
+        _TRITON_KNOBS_COMP = getattr(_t_knobs, "compilation", None)
+        _TRITON_HOOK_CHAIN_CLS = getattr(_t_knobs, "HookChain", None)
+        _TRITON_INTERPRET_INIT = bool(getattr(_TRITON_KNOBS_RUNTIME, "interpret", False))
+    except Exception:
+        pass
+
+_CAN_TRITON_FAST_LAUNCH: bool = (
+    triton is not None
+    and _TRITON_JIT_HAS_DNS
+    and _TRITON_JIT_HAS_DNS_ALIGN
+    and _TRITON_KNOBS_RUNTIME is not None
+    and _TRITON_KNOBS_COMP is not None
+    and not _TRITON_INTERPRET_INIT
+    and callable(_CUDA_GET_RAW_STREAM)
+)
+
+
+def _jit_no_spec(
+    *,
+    do_not_specialize: Optional[Tuple[str, ...]] = None,
+    do_not_specialize_on_alignment: Optional[Tuple[str, ...]] = None,
+    **kwargs: Any,
+) -> Any:
+    """Version-compatible ``@triton.jit`` forwarding ``do_not_specialize*`` kwargs when supported."""
+    kw = dict(kwargs)
+    if do_not_specialize is not None and _TRITON_JIT_HAS_DNS:
+        kw["do_not_specialize"] = do_not_specialize
+    if do_not_specialize_on_alignment is not None and _TRITON_JIT_HAS_DNS_ALIGN:
+        kw["do_not_specialize_on_alignment"] = do_not_specialize_on_alignment
+    return triton.jit(**kw)
+
+
+def _triton_hook_active(h: Any) -> bool:
+    if h is None:
+        return False
+    calls = getattr(h, "calls", None)
+    if calls is not None:
+        return bool(calls)
+    hooks = getattr(h, "hooks", None)
+    if hooks is not None:
+        return bool(hooks)
+    return bool(h)
+
+
+def _triton_launch_1d(
+    jit_fn: Any,
+    grid_x: int,
+    dev: torch.device,
+    cache_key: Optional[Tuple[Any, ...]],
+    runtime_args: Tuple[Any, ...],
+    constexprs: Dict[str, Any],
+    *,
+    dev_ready: bool = False,
+) -> None:
+    """Launch a 1D Triton kernel via cached raw CUDA launcher when specialization-exact, else standard JIT."""
+    if grid_x <= 0:
+        return
+    if cache_key is not None and _CAN_TRITON_FAST_LAUNCH:
+        rt = _TRITON_KNOBS_RUNTIME
+        eh = rt.launch_enter_hook
+        xh = rt.launch_exit_hook
+        if (
+            not jit_fn.pre_run_hooks
+            and not jit_fn.debug
+            and not rt.debug
+            and not rt.__dict__.get("interpret")
+            and not (eh.calls if type(eh) is _TRITON_HOOK_CHAIN_CLS else _triton_hook_active(eh))
+            and not (xh.calls if type(xh) is _TRITON_HOOK_CHAIN_CLS else _triton_hook_active(xh))
+            and rt.add_stages_inspection_hook is None
+            and getattr(rt, "jit_cache_hook", None) is None
+            and getattr(rt, "jit_post_compile_hook", None) is None
+            and not _TRITON_KNOBS_COMP.instrumentation_mode
+            and not (
+                _TORCH_COMPILER._is_compiling_flag
+                if _TORCH_COMPILER_HAS_FLAG
+                else (_TORCH_IS_COMPILING() if _TORCH_IS_COMPILING is not None else False)
+            )
+        ):
+            entry = _TRITON_FAST_CACHE.get(cache_key)
+            if entry is not None:
+                dev_idx = dev.index
+                if dev_idx is None:
+                    dev_idx = _CUDA_GET_DEVICE()
+                stream = _CUDA_GET_RAW_STREAM(dev_idx)
+                if dev_ready or dev_idx == _CUDA_GET_DEVICE():
+                    if entry[8]:
+                        entry[1](
+                            grid_x,
+                            1,
+                            1,
+                            stream,
+                            entry[2],
+                            entry[3],
+                            entry[4],
+                            entry[5],
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            entry[6],
+                            entry[7],
+                            runtime_args,
+                        )
+                    else:
+                        entry[1](grid_x, 1, 1, stream, entry[2], entry[5], None, None, None, *runtime_args)
+                else:
+                    with torch.cuda.device(dev_idx):
+                        if entry[8]:
+                            entry[1](
+                                grid_x,
+                                1,
+                                1,
+                                stream,
+                                entry[2],
+                                entry[3],
+                                entry[4],
+                                entry[5],
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                entry[6],
+                                entry[7],
+                                runtime_args,
+                            )
+                        else:
+                            entry[1](grid_x, 1, 1, stream, entry[2], entry[5], None, None, None, *runtime_args)
+                return
+            with _NULL_CTX if dev_ready else _maybe_cuda_device(dev):
+                ck = jit_fn[(grid_x,)](*runtime_args, **constexprs)
+            meta = getattr(ck, "metadata", None) if ck is not None else None
+            if (
+                ck is not None
+                and hasattr(ck, "_run")
+                and hasattr(ck, "function")
+                and hasattr(ck, "packed_metadata")
+                and getattr(meta, "global_scratch_size", 0) == 0
+                and getattr(meta, "profile_scratch_size", 0) == 0
+            ):
+                run_fn = ck._run
+                raw_fn = getattr(run_fn, "launch", None)
+                if (
+                    callable(raw_fn)
+                    and not getattr(run_fn, "gsan_enabled", False)
+                    and getattr(run_fn, "global_scratch_size", 0) == 0
+                    and getattr(run_fn, "profile_scratch_size", 0) == 0
+                    and not getattr(meta, "tensordesc_meta", None)
+                    and hasattr(run_fn, "arg_annotations")
+                    and hasattr(run_fn, "kernel_signature")
+                    and hasattr(run_fn, "launch_cooperative_grid")
+                    and hasattr(run_fn, "launch_pdl")
+                ):
+                    _TRITON_FAST_CACHE[cache_key] = (
+                        ck,
+                        raw_fn,
+                        ck.function,
+                        run_fn.launch_cooperative_grid,
+                        run_fn.launch_pdl,
+                        ck.packed_metadata,
+                        run_fn.arg_annotations,
+                        run_fn.kernel_signature,
+                        True,
+                    )
+                else:
+                    _TRITON_FAST_CACHE[cache_key] = (
+                        ck,
+                        run_fn,
+                        ck.function,
+                        False,
+                        False,
+                        ck.packed_metadata,
+                        None,
+                        None,
+                        False,
+                    )
+            return
+    with _NULL_CTX if dev_ready else _maybe_cuda_device(dev):
+        jit_fn[(grid_x,)](*runtime_args, **constexprs)
+
+
+def _suppress_internal_capture_recording() -> _SuppressCaptureRecordingCtx:
+    """Suppress CUDAGraph replay registration for private internal intermediates (e.g. ctx-saved preact/g13)."""
+    return _SUPPRESS_CAPTURE_RECORDING
+
+
+def _maybe_cuda_device(device: torch.device) -> Any:
+    """Avoid ``torch.cuda.device`` context overhead when ``device`` is already the current CUDA device."""
+    idx = device.index
+    if idx is not None and idx != _CUDA_GET_DEVICE():
+        return torch.cuda.device(idx)
+    return _NULL_CTX
+
+
+def _is_16b_pitched_aligned(t: Tensor) -> bool:
+    """Return True iff ``t`` satisfies 16-byte base and major-stride alignment (required by Hopper TMA & grouped_mm)."""
+    if t.numel() == 0:
+        return True
+    if (int(t.data_ptr()) & 15) != 0:
+        return False
+    el = int(t.element_size())
+    if t.ndim >= 2:
+        st_m1 = int(t.stride(-1))
+        st_m2 = int(t.stride(-2))
+        if st_m1 == 1:
+            if ((st_m2 * el) & 15) != 0:
+                return False
+        elif st_m2 == 1:
+            if ((st_m1 * el) & 15) != 0:
+                return False
+        else:
+            return False
+    if t.ndim >= 3:
+        for d in range(t.ndim - 2):
+            if ((int(t.stride(d)) * el) & 15) != 0:
+                return False
+    return True
 
 
 def _is_naturally_aligned(t: Tensor) -> bool:
@@ -136,21 +400,31 @@ def _prep_e4m3_for_dequant(q: Tensor) -> Tuple[Tensor, bool]:
 
 def _to_contiguous_resolved(t: Tensor) -> Tensor:
     """Validate natural CUDA alignment, resolve pending lazy negation views, and ensure contiguous layout."""
-    _require_aligned_tensor("tensor", t)
+    if t.is_cuda:
+        el = t.element_size()
+        if el > 1 and t.numel() > 0 and (t.data_ptr() % el) != 0:
+            raise ValueError(
+                f"Expected {el}-byte aligned CUDA pointer for tensor "
+                f"(dtype={t.dtype}), got data_ptr={hex(int(t.data_ptr()))}"
+            )
     if t.is_neg():
         t = t.resolve_neg()
     return t if t.is_contiguous() else t.contiguous()
 
 
-def _is_cuda_stream_capturing(device: torch.device) -> bool:
+def _is_cuda_stream_capturing(device: torch.device, *, _dev_ready: bool = False) -> bool:
     """Return True if the current CUDA stream for ``device`` is undergoing CUDA Graph capture."""
-    if device.type != "cuda" or not torch.cuda.is_available():
+    if device.type != "cuda":
+        return False
+    if _dev_ready:
+        return bool(_CUDA_IS_CAPTURING())
+    if not torch.cuda.is_available():
         return False
     dev_idx = device.index
-    if dev_idx is not None and dev_idx != torch.cuda.current_device():
+    if dev_idx is not None and dev_idx != _CUDA_GET_DEVICE():
         with torch.cuda.device(dev_idx):
-            return bool(torch.cuda.is_current_stream_capturing())
-    return bool(torch.cuda.is_current_stream_capturing())
+            return bool(_CUDA_IS_CAPTURING())
+    return bool(_CUDA_IS_CAPTURING())
 
 
 def _safe_tensor_version(t: Optional[Tensor]) -> int:
@@ -285,8 +559,9 @@ def register_sm90_wgmma_backend(
 def _resolve_wgmma_entry(
     mode: str,
 ) -> Tuple[Optional[Callable[..., Tensor]], Optional[Callable[[Tuple[int, int]], bool]]]:
-    """Atomically resolve ``(hook, capability_predicate)`` for ``mode``."""
+    """Atomically resolve ``(hook, capability_predicate)`` for ``mode`` without holding locks across imports."""
     global _WGMMA_MODULE_CHECKED
+    need_import = False
     with _WGMMA_BACKEND_LOCK:
         reg = _WGMMA_BACKEND_REGISTRY.get(mode)
         hook_mirror = _WGMMA_BACKEND_HOOKS.get(mode)
@@ -299,10 +574,18 @@ def _resolve_wgmma_entry(
         if reg is not None and hook_mirror is None:
             _WGMMA_BACKEND_REGISTRY[mode] = None
         if not _WGMMA_MODULE_CHECKED:
-            _WGMMA_MODULE_CHECKED = True
-            try:
-                from xllm.modules.moe import mxfp8_sm90_wgmma as _wg  # type: ignore[import-not-found]
+            need_import = True
 
+    if need_import:
+        # Import OUTSIDE _WGMMA_BACKEND_LOCK to avoid AB/BA deadlock with CPython's per-module import lock
+        # when mxfp8_sm90_wgmma calls register_sm90_wgmma_backend() at module import time.
+        _wg: Any = None
+        try:
+            from xllm.modules.moe import mxfp8_sm90_wgmma as _wg  # type: ignore[import-not-found]
+        except ImportError:
+            _wg = None
+        with _WGMMA_BACKEND_LOCK:
+            if _wg is not None:
                 mod_cap = getattr(_wg, "supports_capability", None)
                 for m_key, fn_name in (
                     ("fwd", "wgmma_mxfp8_grouped_gemm_fwd"),
@@ -316,8 +599,18 @@ def _resolve_wgmma_entry(
                         _WGMMA_BACKEND_HOOKS[m_key] = fn
                         _WGMMA_BACKEND_CAPS[m_key] = cap_pred
                         _WGMMA_BACKEND_REGISTRY[m_key] = (fn, cap_pred)
-            except ImportError:
-                pass
+            _WGMMA_MODULE_CHECKED = True
+            reg2 = _WGMMA_BACKEND_REGISTRY.get(mode)
+            if reg2 is not None and reg2[0] is _WGMMA_BACKEND_HOOKS.get(mode):
+                return reg2
+            hook_mirror2 = _WGMMA_BACKEND_HOOKS.get(mode)
+            if hook_mirror2 is not None:
+                pred_mirror2 = _WGMMA_BACKEND_CAPS.get(mode)
+                _WGMMA_BACKEND_REGISTRY[mode] = (hook_mirror2, pred_mirror2)
+                return hook_mirror2, pred_mirror2
+            return None, None
+
+    with _WGMMA_BACKEND_LOCK:
         reg2 = _WGMMA_BACKEND_REGISTRY.get(mode)
         return reg2 if reg2 is not None else (None, None)
 
@@ -360,37 +653,42 @@ def _can_use_sm90_wgmma(
     mode: Optional[str] = None,
     hook: Optional[Callable[..., Any]] = None,
     *,
-    pred: Optional[Callable[[Tuple[int, int]], bool]] = None,
+    pred: Any = _CAP_PRED_UNSET,
 ) -> bool:
     """Return True when ``device`` satisfies the atomically resolved native hook's CUDA capability contract.
 
-    Defaults strictly to Hopper ``sm_90`` (``cap == (9, 0)``) unless the hook registration supplies
-    a ``supports_capability(cap)`` predicate (always requiring CUDA ``cap >= (9, 0)``).
+    Defaults strictly to Hopper ``sm_90`` (``cap == (9, 0)``) unless the hook registration explicitly
+    supplies a ``supports_capability(cap)`` predicate (always requiring CUDA ``cap >= (9, 0)``).
     """
     if device.type != "cuda":
         return False
     cap = _cuda_compute_capability(device)
     if cap is None or cap < (9, 0):
         return False
-    cap_pred = pred
-    if not callable(cap_pred) and hook is not None:
-        fn_pred = getattr(hook, "supports_capability", None)
-        if callable(fn_pred):
-            cap_pred = fn_pred
-    if not callable(cap_pred) and mode is not None and hook is None:
+    if pred is not _CAP_PRED_UNSET:
+        # Respect explicit registration contract strictly: pred=None means Hopper-only (never read hook attrs).
+        if callable(pred):
+            return bool(pred(cap))
+        return cap == (9, 0)
+    cap_pred: Any = None
+    if mode is not None:
         with _WGMMA_BACKEND_LOCK:
             reg = _WGMMA_BACKEND_REGISTRY.get(mode)
             cap_pred = reg[1] if reg is not None else _WGMMA_BACKEND_CAPS.get(mode)
+    elif hook is not None:
+        fn_pred = getattr(hook, "supports_capability", None)
+        if callable(fn_pred):
+            cap_pred = fn_pred
     if callable(cap_pred):
         return bool(cap_pred(cap))
     return cap == (9, 0)
 
 
 def _has_forward_ad_tangent(t: Optional[Tensor]) -> bool:
-    if t is None or not isinstance(t, Tensor):
+    if t is None or not isinstance(t, Tensor) or _FWD_AD_MOD._current_level < 0:
         return False
     try:
-        return torch.autograd.forward_ad.unpack_dual(t).tangent is not None
+        return _FWD_AD_MOD.unpack_dual(t).tangent is not None
     except Exception:
         return False
 
@@ -403,7 +701,7 @@ def _reject_grad_tracked_out(name: str, t: Optional[Tensor]) -> None:
         raise RuntimeError(
             f"Inplace update to inference tensor `{name}` outside InferenceMode is not allowed"
         )
-    if _has_forward_ad_tangent(t):
+    if _FWD_AD_MOD._current_level >= 0 and _has_forward_ad_tangent(t):
         raise RuntimeError(
             f"In-place write into `{name}` does not support forward-mode automatic differentiation "
             f"(dual tensor with tangent detected)."
@@ -418,10 +716,13 @@ def _reject_grad_tracked_out(name: str, t: Optional[Tensor]) -> None:
 def _reject_unsupported_ad(op_name: str, *named_tensors: Tuple[str, Optional[Tensor]]) -> None:
     """Reject active reverse-mode or forward-mode AD on low-level non-differentiable kernel primitives."""
     grad_on = torch.is_grad_enabled()
+    fwd_on = _FWD_AD_MOD._current_level >= 0
+    if not grad_on and not fwd_on:
+        return
     for name, t in named_tensors:
         if t is None or not isinstance(t, Tensor):
             continue
-        if _has_forward_ad_tangent(t):
+        if fwd_on and _has_forward_ad_tangent(t):
             raise RuntimeError(
                 f"`{op_name}` does not support forward-mode automatic differentiation on `{name}` "
                 f"(dual tensor with tangent detected)."
@@ -433,48 +734,69 @@ def _reject_unsupported_ad(op_name: str, *named_tensors: Tuple[str, Optional[Ten
             )
 
 
-def _make_version_bump_view(t: Tensor) -> Tensor:
-    """Create a 0-element view sharing ``t``'s underlying C++ ``VariableVersion`` counter."""
-    with torch.inference_mode(False), torch.no_grad():
+def _make_version_bump_view(t: Tensor, zero_storage: Optional[Any] = None) -> Tensor:
+    """Create a 0-element handle sharing ``t``'s C++ ``VariableVersion`` counter.
+
+    When ``zero_storage`` is supplied (for CUDAGraph replay retention), detaches the handle onto a
+    shared 0-byte storage so ``t``'s underlying GPU storage is NEVER pinned across discarded capture
+    temporaries (0 bytes pinned while preserving version tracking across ``buf.detach()``).
+    """
+    ctx_inf = torch.inference_mode(False) if torch.is_inference_mode_enabled() else _NULL_CTX
+    ctx_ng = torch.no_grad() if torch.is_grad_enabled() else _NULL_CTX
+    with ctx_inf, ctx_ng:
         base = torch._neg_view(t) if t.is_neg() else t
-        bv = base.as_strided((0,), (1,), int(base.storage_offset()))
-        if bv.dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu):
-            bv = bv.view(torch.uint8)
-        return bv
+        if base.dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu):
+            base = base.view(torch.uint8)
+        if zero_storage is not None:
+            vh = base.detach()
+            vh.set_(zero_storage, 0, (0,), (1,))
+            return vh
+        return base.as_strided((0,), (1,), int(base.storage_offset()))
 
 
 def _record_graph_mutated_tensor(t: Optional[Tensor]) -> None:
-    """Record a replay-lifetime version-counter handle for ``t`` on the active CUDAGraph capture."""
+    """Record a 0-byte replay-lifetime version-counter handle for ``t`` on the active CUDAGraph capture."""
+    state = _CG_REPLAY_STATE
+    if state is None or not state["active_by_dev"] or getattr(_CAPTURE_SUPPRESS_TLS, "depth", 0) > 0:
+        return
     if t is None or not isinstance(t, Tensor) or t.is_inference() or t.numel() == 0 or not t.is_cuda:
         return
-    state = _CG_REPLAY_STATE
-    if state is None or not _is_cuda_stream_capturing(t.device):
+    if not _is_cuda_stream_capturing(t.device):
         return
-    t_dev = t.device.index if t.device.index is not None else torch.cuda.current_device()
-    t_stream = int(torch.cuda.current_stream(t.device).cuda_stream)
+    t_dev = t.device.index if t.device.index is not None else _CUDA_GET_DEVICE()
+    t_stream = int(_CUDA_GET_RAW_STREAM(t_dev)) if callable(_CUDA_GET_RAW_STREAM) else int(torch.cuda.current_stream(t.device).cuda_stream)
 
-    # Resolve target CUDAGraph(s): exact (dev, stream) on this thread -> same-dev active capture on this
-    # thread (fork/join multi-stream capture!) -> cross-thread active capture on same device.
+    # Resolve target CUDAGraph(s): prune any cross-thread ended relaxed captures first via capture tokens,
+    # then prefer exact (dev, stream) match across TLS & active_by_dev before falling back to fork/join captures.
     targets_g: list[Any] = []
-    stack = getattr(state["tls"], "stack", None)
-    if stack:
-        for cand_g, cand_dev, cand_stream in reversed(stack):
-            if cand_dev == t_dev and cand_stream == t_stream:
-                targets_g.append(cand_g)
-                break
-        if not targets_g:
-            for cand_g, cand_dev, _ in reversed(stack):
+    with state["lock"]:
+        active_tokens = state["active_tokens"]
+        stack = getattr(state["tls"], "stack", None)
+        if stack:
+            # Prune captures ended on another thread (e.g. relaxed capture_end on Thread B)
+            stack[:] = [item for item in stack if item[3] in active_tokens]
+            for cand_g, cand_dev, cand_stream, _ in reversed(stack):
+                if cand_dev == t_dev and cand_stream == t_stream:
+                    targets_g.append(cand_g)
+                    break
+        active_dev = state["active_by_dev"].get(t_dev)
+        if not targets_g and active_dev:
+            for cand_g, cand_stream, _ in reversed(active_dev):
+                if cand_stream == t_stream:
+                    targets_g.append(cand_g)
+                    break
+        if not targets_g and stack:
+            for cand_g, cand_dev, _, _ in reversed(stack):
                 if cand_dev == t_dev:
                     targets_g.append(cand_g)
-    if not targets_g:
-        with state["lock"]:
-            active = state["active_by_dev"].get(t_dev)
-            if active:
-                targets_g.extend(active)
+        if not targets_g and active_dev:
+            for cand_g, _, _ in active_dev:
+                targets_g.append(cand_g)
+        zero_st = state["zero_storages"].get(t_dev)
     if not targets_g:
         return
 
-    bv = _make_version_bump_view(t)
+    bv = _make_version_bump_view(t, zero_storage=zero_st)
     tid = id(t)
     try:
         t_weak = weakref.ref(t)
@@ -502,7 +824,9 @@ def _mark_tensor_mutated(t: Optional[Tensor], *, _record_capture: bool = True) -
     if t is None or not isinstance(t, Tensor) or t.is_inference() or t.numel() == 0:
         return
     bv = _make_version_bump_view(t)
-    with torch.inference_mode(False), torch.no_grad():
+    ctx_inf = torch.inference_mode(False) if torch.is_inference_mode_enabled() else _NULL_CTX
+    ctx_ng = torch.no_grad() if torch.is_grad_enabled() else _NULL_CTX
+    with ctx_inf, ctx_ng:
         bv.zero_()
     if _record_capture:
         _record_graph_mutated_tensor(t)
@@ -533,6 +857,9 @@ def _finalize_wgmma_hook_return(
     if ret is out:
         _mark_tensor_mutated(out)
         return out
+    # Mark ``ret`` as mutated too so a reused persistent hook workspace returned on an earlier
+    # out=None call still trips PyTorch's saved-tensor version check when overwritten here.
+    _mark_tensor_mutated(ret)
     src = ret if ret.dtype == out.dtype else ret.to(dtype=out.dtype)
     if _tensors_overlap_bytes(out, src):
         src = src.clone()
@@ -665,10 +992,68 @@ def _tensor_has_internal_overlap(t: Tensor) -> bool:
                     break
         if peeled:
             continue
+
+        # 5. Subset modular-residue peel: for any stride modulus m > 1, if all non-multiple dims R
+        #    have distinct residues mod m, any collision must match on R -> peel all of R (100% IFF).
+        subset_peeled = False
+        for m in sorted({st for st, _ in pos_dims if st > 1}):
+            r_dims = [d for d in pos_dims if (d[0] % m) != 0]
+            m_dims = [d for d in pos_dims if (d[0] % m) == 0]
+            if not r_dims or not m_dims:
+                continue
+            prod_r = math.prod(sz for _, sz in r_dims)
+            if prod_r <= m and prod_r <= 4096:
+                res_set = {0}
+                distinct = True
+                for st_r, sz_r in r_dims:
+                    nxt: set[int] = set()
+                    for rv in res_set:
+                        for i_r in range(sz_r):
+                            val = (rv + i_r * st_r) % m
+                            if val in nxt:
+                                distinct = False
+                                break
+                            nxt.add(val)
+                        if not distinct:
+                            break
+                    if not distinct:
+                        break
+                    res_set = nxt
+                if distinct:
+                    pos_dims = [(st_m // m, sz_m) for st_m, sz_m in m_dims]
+                    subset_peeled = True
+                    break
+        if subset_peeled:
+            continue
         break
 
     if len(pos_dims) <= 2:
         return False
+
+    # Exact largest-dim quotient test (100% IFF regardless of largest dim's size L!):
+    # Split off the dim (st_big, sz_big) with largest extent; a collision exists IFF two sums u1, u2
+    # of the remaining dims satisfy u1 == u2 (mod st_big) and |u2 - u1| < sz_big * st_big.
+    big_idx = max(range(len(pos_dims)), key=lambda idx: pos_dims[idx][1])
+    st_big, sz_big = pos_dims[big_idx]
+    rem_dims = [pos_dims[i] for i in range(len(pos_dims)) if i != big_idx]
+    rem_numel = math.prod(sz for _, sz in rem_dims)
+    if rem_numel <= (1 << 18):
+        offs = torch.zeros((1,), dtype=torch.int64, device="cpu")
+        for st, sz in rem_dims:
+            offs = (offs[:, None] + torch.arange(sz, dtype=torch.int64, device="cpu")[None, :] * st).reshape(-1)
+        # Sort by (u % st_big, u): adjacent elements in the same residue class minimize |u2 - u1|.
+        order_u = torch.argsort(offs, stable=True)
+        offs_u = offs[order_u]
+        rem_u = torch.remainder(offs_u, st_big)
+        order_r = torch.argsort(rem_u, stable=True)
+        offs_s = offs_u[order_r]
+        rem_s = rem_u[order_r]
+        same_cls = rem_s[1:] == rem_s[:-1]
+        if not bool(same_cls.any().item()):
+            return False
+        diffs = offs_s[1:][same_cls] - offs_s[:-1][same_cls]
+        return bool((diffs < (sz_big * st_big)).any().item())
+
     sub_numel = math.prod(sz for _, sz in pos_dims)
     if sub_numel <= (1 << 20):
         offs = torch.zeros((1,), dtype=torch.int64, device="cpu")
@@ -794,6 +1179,9 @@ def _prune_runs_to_box(
             cur_dims.pop(k)
         else:
             cur_dims[k] = (st_k, new_sz)
+            # Retained outer dim has multiple distinct base shifts; inner dims cannot be pruned
+            # against a single [box_lo, box_hi) interval without dropping outer-shifted indices.
+            break
     span_hi = cur_base + sum((sz - 1) * st for st, sz in cur_dims) + run_bytes
     if not (cur_base < box_hi and box_lo < span_hi):
         return None
@@ -884,6 +1272,46 @@ def _tensors_overlap_bytes_exact(target: Tensor, *others: Optional[Tensor]) -> b
                 d_mod = (ob - tb) % g_c
                 if d_mod >= tr and (g_c - d_mod) >= orun:
                     continue
+            # Generalized modular residue-set check: test each stride modulus m > 1 so small
+            # non-multiple dims (e.g. stride 6 alongside stride 5) still prove disjointness in O(1).
+            cand_mods: set[int] = set()
+            t_g_c = 0
+            for st_b, _ in td:
+                if st_b > 1:
+                    cand_mods.add(st_b)
+                t_g_c = math.gcd(t_g_c, st_b)
+            o_g_c = 0
+            for st_b, _ in od:
+                if st_b > 1:
+                    cand_mods.add(st_b)
+                o_g_c = math.gcd(o_g_c, st_b)
+            if t_g_c > 1:
+                cand_mods.add(t_g_c)
+            if o_g_c > 1:
+                cand_mods.add(o_g_c)
+            mod_disjoint = False
+            for m in cand_mods:
+                t_rem = [d for d in td if (d[0] % m) != 0]
+                o_rem = [d for d in od if (d[0] % m) != 0]
+                pt = math.prod(sz for _, sz in t_rem) if t_rem else 1
+                po = math.prod(sz for _, sz in o_rem) if o_rem else 1
+                if pt * tr > 4096 or po * orun > 4096 or (pt * tr + po * orun) > m:
+                    continue
+                t_starts = {tb % m}
+                for st_r, sz_r in t_rem:
+                    t_starts = {(v + i_r * st_r) % m for v in t_starts for i_r in range(sz_r)}
+                t_bytes_mod = {(v + r) % m for v in t_starts for r in range(tr)}
+                if len(t_bytes_mod) >= m:
+                    continue
+                o_starts = {ob % m}
+                for st_r, sz_r in o_rem:
+                    o_starts = {(v + i_r * st_r) % m for v in o_starts for i_r in range(sz_r)}
+                o_bytes_mod = {(v + r) % m for v in o_starts for r in range(orun)}
+                if t_bytes_mod.isdisjoint(o_bytes_mod):
+                    mod_disjoint = True
+                    break
+            if mod_disjoint:
+                continue
             n_t_runs = math.prod(sz for _, sz in td)
             n_o_runs = math.prod(sz for _, sz in od)
             if n_t_runs + n_o_runs <= (1 << 18):
@@ -999,8 +1427,15 @@ def _can_use_torch_grouped_mm_bf16(device: Optional[torch.device] = None) -> boo
     return cap is not None and cap >= (9, 0)
 
 
+_ORIG_CUDA_CAP_FN = _cuda_compute_capability
+
+
 def _require_mxfp8_triton_cuda(device: torch.device, op_name: str) -> None:
     """Validate Triton availability and native FP8 E4M3 CUDA target capability (CC >= 8.9)."""
+    if triton is not None and device.type == "cuda" and _cuda_compute_capability is _ORIG_CUDA_CAP_FN:
+        idx = device.index
+        if idx is not None and idx in _VERIFIED_MXFP8_CUDA_DEVS:
+            return
     if triton is None:
         raise RuntimeError(f"{op_name} requires Triton")
     if device.type != "cuda":
@@ -1010,6 +1445,9 @@ def _require_mxfp8_triton_cuda(device: torch.device, op_name: str) -> None:
         raise RuntimeError(
             f"{op_name} requires CUDA compute capability >= 8.9 (native float8e4nv), got {cap} on {device}"
         )
+    if _cuda_compute_capability is _ORIG_CUDA_CAP_FN:
+        idx = device.index if device.index is not None else _CUDA_GET_DEVICE()
+        _VERIFIED_MXFP8_CUDA_DEVS.add(idx)
 
 
 def _validate_gemm_out(
@@ -1059,40 +1497,56 @@ def _ieee_fp32_matmul_context(device: torch.device) -> Generator[None, None, Non
             return
         with _IEEE_FP32_LOCK:
             matmul_cfg = torch.backends.cuda.matmul
-            prev_tf32: Optional[bool] = None
-            prev_prec: Optional[str] = None
-            prev_global_prec: Optional[str] = None
-            changed_prec = False
-            changed_tf32 = False
-            changed_global = False
-            tf32_api_failed = False
-            try:
-                prev_tf32 = bool(matmul_cfg.allow_tf32)
-                if prev_tf32:
-                    matmul_cfg.allow_tf32 = False
-                    changed_tf32 = True
-            except Exception:
-                tf32_api_failed = True
-                prev_tf32 = None
             get_f32 = getattr(torch, "get_float32_matmul_precision", None)
             set_f32 = getattr(torch, "set_float32_matmul_precision", None)
+            # Snapshot ALL precision knobs BEFORE modifying any knob so ``medium``/``high``/raw-TF32
+            # policies are restored without internal cublas/mkldnn enum desynchronization.
+            prev_global_prec: Optional[str] = None
             if callable(get_f32) and callable(set_f32):
                 try:
                     prev_global_prec = get_f32()
-                    if prev_global_prec != "highest":
-                        set_f32("highest")
-                        changed_global = True
                 except Exception:
                     prev_global_prec = None
+            prev_tf32: Optional[bool] = None
+            tf32_api_failed = False
+            try:
+                prev_tf32 = bool(matmul_cfg.allow_tf32)
+            except Exception:
+                tf32_api_failed = True
+                prev_tf32 = None
+            prev_prec: Optional[str] = None
             if hasattr(matmul_cfg, "fp32_precision"):
                 try:
-                    prev_prec = matmul_cfg.fp32_precision
-                    if isinstance(prev_prec, str) and prev_prec not in ("ieee", "none"):
-                        if tf32_api_failed or not (changed_tf32 or changed_global):
-                            matmul_cfg.fp32_precision = "ieee"
-                            changed_prec = True
+                    p_val = matmul_cfg.fp32_precision
+                    if isinstance(p_val, str):
+                        prev_prec = p_val
                 except Exception:
                     prev_prec = None
+
+            changed_global = False
+            changed_tf32 = False
+            changed_prec = False
+            if prev_global_prec is not None and prev_global_prec != "highest" and callable(set_f32):
+                try:
+                    set_f32("highest")
+                    changed_global = True
+                except Exception:
+                    pass
+            if not tf32_api_failed:
+                try:
+                    if bool(matmul_cfg.allow_tf32):
+                        matmul_cfg.allow_tf32 = False
+                        changed_tf32 = True
+                except Exception:
+                    tf32_api_failed = True
+            if prev_prec is not None and prev_prec not in ("ieee", "none"):
+                try:
+                    cur_prec = matmul_cfg.fp32_precision
+                    if isinstance(cur_prec, str) and cur_prec not in ("ieee", "none"):
+                        matmul_cfg.fp32_precision = "ieee"
+                        changed_prec = True
+                except Exception:
+                    pass
             try:
                 yield
             finally:
@@ -1101,14 +1555,14 @@ def _ieee_fp32_matmul_context(device: torch.device) -> Generator[None, None, Non
                         matmul_cfg.fp32_precision = prev_prec
                     except Exception:
                         pass
-                if changed_global and prev_global_prec is not None and callable(set_f32):
-                    try:
-                        set_f32(prev_global_prec)
-                    except Exception:
-                        pass
                 if changed_tf32:
                     try:
                         matmul_cfg.allow_tf32 = True
+                    except Exception:
+                        pass
+                if changed_global and prev_global_prec is not None and callable(set_f32):
+                    try:
+                        set_f32(prev_global_prec)
                     except Exception:
                         pass
 
@@ -1257,15 +1711,16 @@ def _cu_to_i32(
             expected_total_rows=expected_total_rows,
             max_sf_tiles=max_sf_tiles,
         )
-        with torch.inference_mode(False), torch.no_grad():
+        ctx_inf = torch.inference_mode(False) if torch.is_inference_mode_enabled() else _NULL_CTX
+        with ctx_inf:
             if device.type == "cuda":
-                with torch.cuda.device(device):
+                with _maybe_cuda_device(device):
                     return torch.tensor(vals, dtype=torch.int32, device=device)
             return torch.tensor(vals, dtype=torch.int32, device=device)
 
     # Device tensor (CUDA or non-CPU)
     if device.type == "cuda":
-        with torch.cuda.device(device):
+        with _maybe_cuda_device(device):
             cu_src = torch._neg_view(cu) if was_neg else cu
             if cu_src.device != device:
                 cu_src = cu_src.to(device=device)
@@ -1297,7 +1752,8 @@ def _cu_to_i32(
                 expected_total_rows=expected_total_rows,
                 max_sf_tiles=max_sf_tiles,
             )
-            with torch.inference_mode(False), torch.no_grad():
+            ctx_inf = torch.inference_mode(False) if torch.is_inference_mode_enabled() else _NULL_CTX
+            with ctx_inf:
                 return torch.tensor(vals, dtype=torch.int32, device=device)
 
     cu_resolved = cu.resolve_neg() if was_neg else cu
@@ -1306,7 +1762,8 @@ def _cu_to_i32(
         expected_total_rows=expected_total_rows,
         max_sf_tiles=max_sf_tiles,
     )
-    with torch.inference_mode(False), torch.no_grad():
+    ctx_inf = torch.inference_mode(False) if torch.is_inference_mode_enabled() else _NULL_CTX
+    with ctx_inf:
         return torch.tensor(vals, dtype=torch.int32, device=device)
 
 
@@ -1548,8 +2005,10 @@ def _prefix_sum_validated_i32(
 def _cu_vals_to_gpu_i32(cu_vals: list[int], device: torch.device) -> Tensor:
     """Materialize ``[E + 1]`` int32 ``cu_seqlens`` safely under both eager and CUDA Graph capture."""
     if device.type != "cuda" or not _is_cuda_stream_capturing(device):
-        with torch.inference_mode(False), torch.no_grad():
-            return torch.tensor(cu_vals, dtype=torch.int32, device=device)
+        if torch.is_inference_mode_enabled():
+            with torch.inference_mode(False):
+                return torch.tensor(cu_vals, dtype=torch.int32, device=device)
+        return torch.tensor(cu_vals, dtype=torch.int32, device=device)
 
     n = len(cu_vals)
     with torch.cuda.device(device):
@@ -1591,7 +2050,7 @@ def _cuda_group_sizes_to_cu_seqlens_checked(
         exp_val = int(expected_total_rows) if has_exp else 0
         block_e = min(1024, max(16, 1 << (max(1, int(num_experts)) - 1).bit_length()))
         num_warps = 4 if block_e >= 256 else 1
-        with torch.cuda.device(device):
+        with _maybe_cuda_device(device):
             _checked_group_sizes_to_cu_seqlens_i32_kernel[(1,)](
                 gs_c,
                 cu_out,
@@ -1611,8 +2070,10 @@ def _cuda_group_sizes_to_cu_seqlens_checked(
     gs_resolved = torch._neg_view(gs_c).resolve_neg() if was_neg else gs_c
     gs_vals = gs_resolved.detach().cpu().tolist()
     cu_vals = _prefix_sum_validated_i32(gs_vals, expected_total_rows=expected_total_rows)
-    with torch.inference_mode(False), torch.no_grad():
-        return torch.tensor(cu_vals, dtype=torch.int32, device=device)
+    if torch.is_inference_mode_enabled():
+        with torch.inference_mode(False):
+            return torch.tensor(cu_vals, dtype=torch.int32, device=device)
+    return torch.tensor(cu_vals, dtype=torch.int32, device=device)
 
 
 def _group_sizes_to_cu_seqlens_i32(
@@ -1673,10 +2134,12 @@ def _group_sizes_to_cu_seqlens_i32(
             cu_vals = _prefix_sum_validated_i32(
                 gs_resolved.tolist(), expected_total_rows=expected_total_rows
             )
-            with torch.inference_mode(False), torch.no_grad():
-                return torch.tensor(cu_vals, dtype=torch.int32, device=device)
+            if torch.is_inference_mode_enabled():
+                with torch.inference_mode(False):
+                    return torch.tensor(cu_vals, dtype=torch.int32, device=device)
+            return torch.tensor(cu_vals, dtype=torch.int32, device=device)
         if device.type == "cuda":
-            with torch.cuda.device(device):
+            with _maybe_cuda_device(device):
                 gs_src = torch._neg_view(group_sizes) if was_neg else group_sizes
                 gs_dev = gs_src if gs_src.device == device else gs_src.to(device=device)
                 return _cuda_group_sizes_to_cu_seqlens_checked(
@@ -1686,8 +2149,10 @@ def _group_sizes_to_cu_seqlens_i32(
         cu_vals = _prefix_sum_validated_i32(
             gs_resolved.detach().cpu().tolist(), expected_total_rows=expected_total_rows
         )
-        with torch.inference_mode(False), torch.no_grad():
-            return torch.tensor(cu_vals, dtype=torch.int32, device=device)
+        if torch.is_inference_mode_enabled():
+            with torch.inference_mode(False):
+                return torch.tensor(cu_vals, dtype=torch.int32, device=device)
+        return torch.tensor(cu_vals, dtype=torch.int32, device=device)
     if len(group_sizes) != num_experts:
         raise ValueError(f"Expected {num_experts} group sizes, got {len(group_sizes)}")
     cu_vals = _prefix_sum_validated_i32(group_sizes, expected_total_rows=expected_total_rows)
@@ -1868,7 +2333,10 @@ def pack_sf_128x4(
 
 def unpack_sf_128x4(blocked: Tensor, mn: int, sf_k: int) -> Tensor:
     """Unswizzle ``(rm, rk, 32, 4, 4)`` or ``(L, rm, rk, 32, 4, 4)`` blocked SF atoms back to ``(L, mn, sf_k)``."""
+    _as_e8m0(blocked)
     _reject_unsupported_ad("unpack_sf_128x4", ("blocked", blocked))
+    if mn < 0 or sf_k < 0:
+        raise ValueError(f"Expected non-negative logical extents (mn, sf_k), got ({mn}, {sf_k})")
     is_5d = blocked.ndim == 5
     b6 = blocked.unsqueeze(0) if is_5d else blocked
     if b6.ndim != 6 or tuple(b6.shape[3:]) != (32, 4, 4):
@@ -1915,23 +2383,27 @@ class MXFP8Weight32x32:
         return self.qdata.device
 
     def fprop_scale(self, *, sf_pad_byte: int = 0) -> Tensor:
-        if self.tile_scales is None:
-            if self.fprop_sf_packed is None:
-                raise ValueError("MXFP8Weight32x32 has tile_scales=None and missing fprop_sf_packed")
-            is_2d = self.qdata.ndim == 2
-            e = 1 if is_2d else int(self.qdata.shape[0])
-            mn, k = int(self.qdata.shape[-2]), int(self.qdata.shape[-1])
+        _reject_unsupported_ad(
+            "MXFP8Weight32x32.fprop_scale",
+            ("tile_scales", self.tile_scales),
+            ("fprop_sf_packed", self.fprop_sf_packed),
+        )
+        is_2d = self.qdata.ndim == 2
+        e = 1 if is_2d else int(self.qdata.shape[0])
+        mn, k = int(self.qdata.shape[-2]), int(self.qdata.shape[-1])
+        exp_sf = (e, _ceil_div(mn, SF_TILE_M), _ceil_div(_ceil_div(k, MXFP8_BLOCK_SIZE), SF_TILE_K), 32, 4, 4)
+        if self.fprop_sf_packed is not None:
             sf_e8 = _as_e8m0(self.fprop_sf_packed)
             sf_6d = sf_e8.unsqueeze(0) if sf_e8.ndim == 5 else sf_e8
-            exp_sf = (e, _ceil_div(mn, SF_TILE_M), _ceil_div(_ceil_div(k, MXFP8_BLOCK_SIZE), SF_TILE_K), 32, 4, 4)
             if sf_e8.ndim not in (5, 6) or tuple(sf_6d.shape) != exp_sf:
                 raise ValueError(f"Expected fprop_sf_packed shape {exp_sf}, got {tuple(sf_e8.shape)}")
             if (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte:
                 return self.fprop_sf_packed
+        if self.tile_scales is None:
+            if self.fprop_sf_packed is None:
+                raise ValueError("MXFP8Weight32x32 has tile_scales=None and missing fprop_sf_packed")
             sc_2d = unpack_sf_128x4(self.fprop_sf_packed, mn, _ceil_div(k, MXFP8_BLOCK_SIZE))
             return pack_sf_128x4(sc_2d, pad_byte=sf_pad_byte)
-        if self.fprop_sf_packed is not None and (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte:
-            return self.fprop_sf_packed
         sc_2d = (
             self.tile_scales.view(torch.uint8)
             .repeat_interleave(MXFP8_BLOCK_SIZE, dim=-2)
@@ -1941,23 +2413,27 @@ class MXFP8Weight32x32:
         return pack_sf_128x4(sc_2d, pad_byte=sf_pad_byte)
 
     def dgrad_scale(self, *, sf_pad_byte: int = 0) -> Tensor:
-        if self.tile_scales is None:
-            if self.dgrad_sf_packed is None:
-                raise ValueError("MXFP8Weight32x32 has tile_scales=None and missing dgrad_sf_packed")
-            is_2d = self.qdata.ndim == 2
-            e = 1 if is_2d else int(self.qdata.shape[0])
-            m, k = int(self.qdata.shape[-2]), int(self.qdata.shape[-1])
+        _reject_unsupported_ad(
+            "MXFP8Weight32x32.dgrad_scale",
+            ("tile_scales", self.tile_scales),
+            ("dgrad_sf_packed", self.dgrad_sf_packed),
+        )
+        is_2d = self.qdata.ndim == 2
+        e = 1 if is_2d else int(self.qdata.shape[0])
+        m, k = int(self.qdata.shape[-2]), int(self.qdata.shape[-1])
+        exp_sf = (e, _ceil_div(k, SF_TILE_M), _ceil_div(_ceil_div(m, MXFP8_BLOCK_SIZE), SF_TILE_K), 32, 4, 4)
+        if self.dgrad_sf_packed is not None:
             sf_e8 = _as_e8m0(self.dgrad_sf_packed)
             sf_6d = sf_e8.unsqueeze(0) if sf_e8.ndim == 5 else sf_e8
-            exp_sf = (e, _ceil_div(k, SF_TILE_M), _ceil_div(_ceil_div(m, MXFP8_BLOCK_SIZE), SF_TILE_K), 32, 4, 4)
             if sf_e8.ndim not in (5, 6) or tuple(sf_6d.shape) != exp_sf:
                 raise ValueError(f"Expected dgrad_sf_packed shape {exp_sf}, got {tuple(sf_e8.shape)}")
             if (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte:
                 return self.dgrad_sf_packed
+        if self.tile_scales is None:
+            if self.dgrad_sf_packed is None:
+                raise ValueError("MXFP8Weight32x32 has tile_scales=None and missing dgrad_sf_packed")
             sc_2d = unpack_sf_128x4(self.dgrad_sf_packed, k, _ceil_div(m, MXFP8_BLOCK_SIZE))
             return pack_sf_128x4(sc_2d, pad_byte=sf_pad_byte)
-        if self.dgrad_sf_packed is not None and (int(sf_pad_byte) & 0xFF) == self.packed_sf_pad_byte:
-            return self.dgrad_sf_packed
         sc_2d = (
             self.tile_scales.view(torch.uint8)
             .transpose(-1, -2)
@@ -2013,7 +2489,9 @@ class MXFP8Weight32x32:
             ).repeat_interleave(MXFP8_BLOCK_SIZE, dim=-1)
             res_3d = q_3d * sc_val
             res = res_3d.squeeze(0) if is_2d else res_3d
-            return res if res.dtype == out_dtype else res.to(out_dtype)
+            out_t = res if res.dtype == out_dtype else res.to(out_dtype)
+            _record_graph_mutated_tensor(out_t)
+            return out_t
         if mn % MXFP8_BLOCK_SIZE != 0 or k % MXFP8_BLOCK_SIZE != 0:
             raise ValueError(f"qdata matrix dims ({mn}, {k}) must be divisible by {MXFP8_BLOCK_SIZE}")
         sc_e8 = _as_e8m0(self.tile_scales)
@@ -2038,7 +2516,9 @@ class MXFP8Weight32x32:
             .repeat_interleave(MXFP8_BLOCK_SIZE, dim=-1)
         )
         res = q_val * sc_val
-        return res if res.dtype == out_dtype else res.to(out_dtype)
+        out_t = res if res.dtype == out_dtype else res.to(out_dtype)
+        _record_graph_mutated_tensor(out_t)
+        return out_t
 
 
 # =============================================================================
@@ -2222,6 +2702,33 @@ if triton is not None:
                 "sum(group_sizes) does not match packed row count",
             )
 
+    @_jit_no_spec(
+        do_not_specialize=("NUM_EXPERTS",),
+        do_not_specialize_on_alignment=("CU_PTR", "OUT_PTR"),
+    )
+    def _compute_varlen_k_cu_blks_i32_kernel(
+        CU_PTR,
+        OUT_PTR,
+        NUM_EXPERTS: tl.int64,
+        BLOCK_E: tl.constexpr,
+    ):
+        tl.store(OUT_PTR + 0, tl.cast(0, tl.int32))
+        z64 = tl.cast(0, tl.int64)
+        acc = z64
+        offs_base = tl.arange(0, BLOCK_E).to(tl.int64)
+        start = z64
+        while start < NUM_EXPERTS:
+            offs = start + offs_base
+            mask = offs < NUM_EXPERTS
+            c0 = tl.load(CU_PTR + offs, mask=mask, other=0).to(tl.int64)
+            c1 = tl.load(CU_PTR + offs + 1, mask=mask, other=0).to(tl.int64)
+            k_len = tl.maximum(c1 - c0, z64)
+            blks = tl.where(mask, (k_len + 31) >> 5, z64)
+            chunk_prefix = tl.cumsum(blks, axis=0) + acc
+            tl.store(OUT_PTR + offs + 1, chunk_prefix.to(tl.int32), mask=mask)
+            acc = acc + tl.sum(blks, axis=0)
+            start += BLOCK_E
+
     @triton.jit
     def _decode_e8m0_to_f32(scale_u32):
         """Bit-exact OCP MX E8M0 decode: 0x00 -> 2^-127, 0xFF -> quiet NaN, else 2^(u8-127)."""
@@ -2269,6 +2776,38 @@ if triton is not None:
         inv_scale_f32 = inv_bits.to(tl.float32, bitcast=True)
         scale_deq_f32 = _decode_e8m0_to_f32(scale_u8_i32.to(tl.uint32))
         return scale_u8_i32, inv_scale_f32, scale_deq_f32, is_nonfinite
+
+    @triton.jit
+    def _compute_e8m0_rceil_stats_risk(x_f32, axis: tl.constexpr):
+        """Same as ``_compute_e8m0_rceil_stats`` plus per-block scalar exponent-boundary ``sf_risk``."""
+        bits = x_f32.to(tl.uint32, bitcast=True)
+        is_nonfinite = (bits & 0x7F800000) == 0x7F800000
+        has_nonfinite = tl.max(is_nonfinite.to(tl.int32), axis=axis) != 0
+
+        abs_x = tl.where(is_nonfinite, 0.0, tl.abs(x_f32))
+        max_abs = tl.max(abs_x, axis=axis)
+
+        scaled = tl.div_rn(max_abs, 448.0)
+        s_bits = scaled.to(tl.int32, bitcast=True)
+        scale_biased = tl.where(s_bits <= 0x00400000, 0, (s_bits + 0x007FFFFF) >> 23)
+        scale_biased = tl.minimum(scale_biased, 254)
+        scale_u8_i32 = tl.where(has_nonfinite, 255, scale_biased)
+
+        inv_bits = tl.where(
+            scale_u8_i32 == 255,
+            tl.cast(0, tl.uint32),
+            tl.where(
+                scale_u8_i32 == 254,
+                tl.cast(0x00400000, tl.uint32),
+                ((254 - scale_u8_i32).to(tl.uint32)) << 23,
+            ),
+        )
+        inv_scale_f32 = inv_bits.to(tl.float32, bitcast=True)
+        scale_deq_f32 = _decode_e8m0_to_f32(scale_u8_i32.to(tl.uint32))
+        # When scale_u8_i32 < 255 all elements in the block are finite; any block with scale >= 171 or
+        # (scale <= 72 and nonzero max_abs) is in the exponent-boundary fallback risk zone.
+        sf_risk = (scale_u8_i32 < 255) & ((scale_u8_i32 >= 171) | ((scale_u8_i32 <= 72) & (max_abs > 0.0)))
+        return scale_u8_i32, inv_scale_f32, scale_deq_f32, sf_risk
 
     @triton.jit
     def _quant_e8m0_to_q_f32_and_scale_f64(x_f32, axis: tl.constexpr):
@@ -2719,14 +3258,17 @@ if triton is not None:
     # B. Fused single-pass quant_dequant kernels: HP -> exact MXFP8-quantized BF16
     # -------------------------------------------------------------------------
 
-    @triton.jit
+    @_jit_no_spec(
+        do_not_specialize=("total_m", "k_tiles", "total_tiles"),
+        do_not_specialize_on_alignment=("boundary_flag_ptr",),
+    )
     def _quant_dequant_1x32_row_bf16_kernel(
         x_ptr,
         out_ptr,
         boundary_flag_ptr,
-        total_m,
+        total_m: tl.int64,
         k_cols,
-        k_tiles,
+        k_tiles: tl.int64,
         total_tiles: tl.int64,
         BLOCK_M: tl.constexpr,
         BLOCK_SF_K: tl.constexpr,
@@ -2751,7 +3293,7 @@ if triton is not None:
 
             x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             x_blk = tl.reshape(x, [BLOCK_M, BLOCK_SF_K, 32])
-            scale_u8_i32, inv_scale, scale_deq, is_nonfinite = _compute_e8m0_rceil_stats(x_blk, axis=2)
+            _, inv_scale, scale_deq, sf_risk = _compute_e8m0_rceil_stats_risk(x_blk, axis=2)
 
             y = tl.minimum(tl.maximum(x_blk * inv_scale[:, :, None], -448.0), 448.0)
             q_f32 = y.to(tl.float8e4nv).to(tl.float32)
@@ -2760,25 +3302,20 @@ if triton is not None:
             out_bf16 = out_2d.to(tl.bfloat16)
             tl.store(out_ptr + offs, out_bf16, mask=mask)
             if HAS_BOUNDARY_FLAG:
-                sf_risk = (scale_u8_i32 < 255) & ((scale_u8_i32 >= 171) | (scale_u8_i32 <= 72))
-                sf_risk_2d = tl.reshape(
-                    tl.broadcast_to(sf_risk[:, :, None], [BLOCK_M, BLOCK_SF_K, 32]),
-                    [BLOCK_M, BLOCK_SF_K * 32],
-                )
-                x_fin = ~tl.reshape(is_nonfinite, [BLOCK_M, BLOCK_SF_K * 32])
-                q_nz = tl.reshape(q_f32 != 0.0, [BLOCK_M, BLOCK_SF_K * 32])
-                hit = mask & x_fin & q_nz & sf_risk_2d
-                if tl.max(tl.reshape(hit.to(tl.int32), [BLOCK_M * BLOCK_SF_K * 32]), axis=0) != 0:
+                if tl.max(tl.reshape(sf_risk.to(tl.int32), [BLOCK_M * BLOCK_SF_K]), axis=0) != 0:
                     tl.atomic_or(boundary_flag_ptr, tl.cast(1, tl.int32))
             pid += grid_stride
 
-    @triton.jit
+    @_jit_no_spec(
+        do_not_specialize=("m_rows", "n_tiles", "tiles_per_e", "total_tiles"),
+        do_not_specialize_on_alignment=("boundary_flag_ptr",),
+    )
     def _quant_dequant_1x32_col_bf16_kernel(
         x_ptr,
         out_ptr,
         boundary_flag_ptr,
-        m_rows,
-        n_cols,
+        m_rows: tl.int64,
+        n_cols: tl.int64,
         n_tiles: tl.int64,
         tiles_per_e: tl.int64,
         stride_xb: tl.int64,
@@ -2811,7 +3348,7 @@ if triton is not None:
             o_off = b * stride_ob + rows[:, None] * stride_om + cols[None, :]
 
             x = tl.load(x_ptr + x_off, mask=mask, other=0.0).to(tl.float32)
-            scale_u8_i32, inv_scale, scale_deq, is_nonfinite = _compute_e8m0_rceil_stats(x, axis=0)
+            _, inv_scale, scale_deq, sf_risk = _compute_e8m0_rceil_stats_risk(x, axis=0)
 
             y = tl.minimum(tl.maximum(x * inv_scale[None, :], -448.0), 448.0)
             q_f32 = y.to(tl.float8e4nv).to(tl.float32)
@@ -2819,14 +3356,14 @@ if triton is not None:
             out_bf16 = out_f32.to(tl.bfloat16)
             tl.store(out_ptr + o_off, out_bf16, mask=mask)
             if HAS_BOUNDARY_FLAG:
-                sf_risk = ((scale_u8_i32 < 255) & ((scale_u8_i32 >= 171) | (scale_u8_i32 <= 72)))[None, :]
-                x_fin_nz = (~is_nonfinite) & (q_f32 != 0.0)
-                hit = mask & x_fin_nz & sf_risk
-                if tl.max(tl.reshape(hit.to(tl.int32), [32 * BLOCK_N]), axis=0) != 0:
+                if tl.max((col_mask & sf_risk).to(tl.int32), axis=0) != 0:
                     tl.atomic_or(boundary_flag_ptr, tl.cast(1, tl.int32))
             pid += grid_stride
 
-    @triton.jit
+    @_jit_no_spec(
+        do_not_specialize=("tiles_per_e", "nk_tiles", "total_tiles"),
+        do_not_specialize_on_alignment=("boundary_flag_ptr",),
+    )
     def _quant_dequant_32x32_bf16_kernel(
         w_ptr,
         out_ptr,
@@ -2856,7 +3393,7 @@ if triton is not None:
 
             x = tl.load(w_ptr + w_off).to(tl.float32)
             x_flat = tl.reshape(x, [1024])
-            scale_u8_i32, inv_scale, scale_deq, _ = _compute_e8m0_rceil_stats(x_flat, axis=0)
+            _, inv_scale, scale_deq, sf_risk = _compute_e8m0_rceil_stats_risk(x_flat, axis=0)
 
             y = tl.minimum(tl.maximum(x * inv_scale, -448.0), 448.0)
             q_f32 = y.to(tl.float8e4nv).to(tl.float32)
@@ -2864,14 +3401,14 @@ if triton is not None:
             out_bf16 = out_f32.to(tl.bfloat16)
             tl.store(out_ptr + o_off, out_bf16)
             if HAS_BOUNDARY_FLAG:
-                sf_risk = (scale_u8_i32 < 255) & ((scale_u8_i32 >= 171) | (scale_u8_i32 <= 72))
                 if sf_risk:
-                    x_fin_nz = ((x.to(tl.uint32, bitcast=True) & 0x7F800000) != 0x7F800000) & (q_f32 != 0.0)
-                    if tl.max(tl.reshape(x_fin_nz.to(tl.int32), [1024]), axis=0) != 0:
-                        tl.atomic_or(boundary_flag_ptr, tl.cast(1, tl.int32))
+                    tl.atomic_or(boundary_flag_ptr, tl.cast(1, tl.int32))
             pid += grid_stride
 
-    @triton.jit
+    @_jit_no_spec(
+        do_not_specialize=("n_tiles", "num_experts", "bsearch_steps"),
+        do_not_specialize_on_alignment=("boundary_flag_ptr", "cu_ptr", "cu_blks_ptr"),
+    )
     def _quant_dequant_varlen_k_bf16_kernel(
         x_ptr,
         out_ptr,
@@ -2879,9 +3416,9 @@ if triton is not None:
         cu_ptr,
         cu_blks_ptr,
         mn,
-        n_tiles,
-        num_experts,
-        bsearch_steps,
+        n_tiles: tl.int64,
+        num_experts: tl.int64,
+        bsearch_steps: tl.int64,
         BLOCK_N: tl.constexpr,
         HAS_BOUNDARY_FLAG: tl.constexpr,
     ):
@@ -2922,7 +3459,7 @@ if triton is not None:
             offs = rows[:, None] * mn64 + cols[None, :]
 
             x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            scale_u8_i32, inv_scale, scale_deq, is_nonfinite = _compute_e8m0_rceil_stats(x, axis=0)
+            _, inv_scale, scale_deq, sf_risk = _compute_e8m0_rceil_stats_risk(x, axis=0)
 
             y = tl.minimum(tl.maximum(x * inv_scale[None, :], -448.0), 448.0)
             q_f32 = y.to(tl.float8e4nv).to(tl.float32)
@@ -2930,10 +3467,7 @@ if triton is not None:
             out_bf16 = out_f32.to(tl.bfloat16)
             tl.store(out_ptr + offs, out_bf16, mask=mask)
             if HAS_BOUNDARY_FLAG:
-                sf_risk = ((scale_u8_i32 < 255) & ((scale_u8_i32 >= 171) | (scale_u8_i32 <= 72)))[None, :]
-                x_fin_nz = (~is_nonfinite) & (q_f32 != 0.0)
-                hit = mask & x_fin_nz & sf_risk
-                if tl.max(tl.reshape(hit.to(tl.int32), [32 * BLOCK_N]), axis=0) != 0:
+                if tl.max((col_mask & sf_risk).to(tl.int32), axis=0) != 0:
                     tl.atomic_or(boundary_flag_ptr, tl.cast(1, tl.int32))
             pid += grid_stride
 
@@ -2941,14 +3475,17 @@ if triton is not None:
     # C. Fused Activation + quant_dequant kernels (MoE SwiGLU & tanh-GELU)
     # -------------------------------------------------------------------------
 
-    @triton.jit
+    @_jit_no_spec(
+        do_not_specialize=("total_m", "k_tiles", "total_tiles"),
+        do_not_specialize_on_alignment=("boundary_flag_ptr",),
+    )
     def _fused_swiglu_quant_dequant_bf16_kernel(
         g13_ptr,
         h_hat_ptr,
         boundary_flag_ptr,
-        total_m,
+        total_m: tl.int64,
         he,
-        k_tiles,
+        k_tiles: tl.int64,
         total_tiles: tl.int64,
         BLOCK_M: tl.constexpr,
         BLOCK_SF_K: tl.constexpr,
@@ -2977,7 +3514,7 @@ if triton is not None:
             h_f32 = gate * tl.sigmoid(gate) * up
 
             h_blk = tl.reshape(h_f32, [BLOCK_M, BLOCK_SF_K, 32])
-            scale_u8_i32, inv_scale, scale_deq, is_nonfinite = _compute_e8m0_rceil_stats(h_blk, axis=2)
+            _, inv_scale, scale_deq, sf_risk = _compute_e8m0_rceil_stats_risk(h_blk, axis=2)
 
             y = tl.minimum(tl.maximum(h_blk * inv_scale[:, :, None], -448.0), 448.0)
             q_f32 = y.to(tl.float8e4nv).to(tl.float32)
@@ -2985,19 +3522,14 @@ if triton is not None:
             out_bf16 = out_2d.to(tl.bfloat16)
             tl.store(h_hat_ptr + rows[:, None] * he64 + cols[None, :], out_bf16, mask=mask)
             if HAS_BOUNDARY_FLAG:
-                sf_risk = (scale_u8_i32 < 255) & ((scale_u8_i32 >= 171) | (scale_u8_i32 <= 72))
-                sf_risk_2d = tl.reshape(
-                    tl.broadcast_to(sf_risk[:, :, None], [BLOCK_M, BLOCK_SF_K, 32]),
-                    [BLOCK_M, BLOCK_SF_K * 32],
-                )
-                h_fin = ~tl.reshape(is_nonfinite, [BLOCK_M, BLOCK_SF_K * 32])
-                q_nz = tl.reshape(q_f32 != 0.0, [BLOCK_M, BLOCK_SF_K * 32])
-                hit = mask & h_fin & q_nz & sf_risk_2d
-                if tl.max(tl.reshape(hit.to(tl.int32), [BLOCK_M * BLOCK_SF_K * 32]), axis=0) != 0:
+                if tl.max(tl.reshape(sf_risk.to(tl.int32), [BLOCK_M * BLOCK_SF_K]), axis=0) != 0:
                     tl.atomic_or(boundary_flag_ptr, tl.cast(1, tl.int32))
             pid += grid_stride
 
-    @triton.jit
+    @_jit_no_spec(
+        do_not_specialize=("h_tiles", "num_experts", "bsearch_steps"),
+        do_not_specialize_on_alignment=("cu_ptr", "cu_blks_ptr", "flags_ptr"),
+    )
     def _fused_swiglu_bwd_dual_varlen_k_bf16_kernel(
         g13_ptr,
         dh_ptr,
@@ -3008,9 +3540,9 @@ if triton is not None:
         dg13_row_hat_ptr,
         flags_ptr,
         he,
-        h_tiles,
-        num_experts,
-        bsearch_steps,
+        h_tiles: tl.int64,
+        num_experts: tl.int64,
+        bsearch_steps: tl.int64,
         NEED_H_COL: tl.constexpr,
         NEED_DG13_COL: tl.constexpr,
         NEED_DG13_ROW: tl.constexpr,
@@ -3075,15 +3607,14 @@ if triton is not None:
             silu = gate * sig
             if NEED_H_COL:
                 h_f32 = silu * up
-                su_h, inv_h, sdeq_h, nf_h = _compute_e8m0_rceil_stats(h_f32, axis=0)
+                _, inv_h, sdeq_h, r_h = _compute_e8m0_rceil_stats_risk(h_f32, axis=0)
                 yh = tl.minimum(tl.maximum(h_f32 * inv_h[None, :], -448.0), 448.0)
                 qh = yh.to(tl.float8e4nv).to(tl.float32)
                 h_col_hat = qh * sdeq_h[None, :]
                 h_col_bf16 = h_col_hat.to(tl.bfloat16)
                 tl.store(h_col_hat_ptr + h_off, h_col_bf16, mask=mask_h)
                 if HAS_BOUNDARY_FLAG:
-                    sf_risk = ((su_h < 255) & ((su_h >= 171) | (su_h <= 72)))[None, :]
-                    if tl.max(tl.reshape((mask_h & (~nf_h) & (qh != 0.0) & sf_risk).to(tl.int32), [1024]), axis=0) != 0:
+                    if tl.max((col_h_mask & r_h).to(tl.int32), axis=0) != 0:
                         tl.atomic_or(flags_ptr + 0, tl.cast(1, tl.int32))
 
             if NEED_DG13_COL or NEED_DG13_ROW:
@@ -3100,12 +3631,12 @@ if triton is not None:
                 d_gate = tl.where(prod_ovf & dh_fin & up_fin, dh * (up * d_silu), d_gate_normal)
 
                 if NEED_DG13_COL:
-                    su_g, inv_g, sdeq_g, nf_g = _compute_e8m0_rceil_stats(d_gate, axis=0)
+                    _, inv_g, sdeq_g, r_g = _compute_e8m0_rceil_stats_risk(d_gate, axis=0)
                     yg = tl.minimum(tl.maximum(d_gate * inv_g[None, :], -448.0), 448.0)
                     qg = yg.to(tl.float8e4nv).to(tl.float32)
                     dg_col_hat = qg * sdeq_g[None, :]
 
-                    su_u, inv_u, sdeq_u, nf_u = _compute_e8m0_rceil_stats(d_up, axis=0)
+                    _, inv_u, sdeq_u, r_u = _compute_e8m0_rceil_stats_risk(d_up, axis=0)
                     yu = tl.minimum(tl.maximum(d_up * inv_u[None, :], -448.0), 448.0)
                     qu = yu.to(tl.float8e4nv).to(tl.float32)
                     du_col_hat = qu * sdeq_u[None, :]
@@ -3114,37 +3645,33 @@ if triton is not None:
                     dg_col_bf16 = dg_col_2d.to(tl.bfloat16)
                     tl.store(dg13_col_hat_ptr + g_off, dg_col_bf16, mask=mask_g)
                     if HAS_BOUNDARY_FLAG:
-                        sg_risk = ((su_g < 255) & ((su_g >= 171) | (su_g <= 72)))[None, :]
-                        su_risk = ((su_u < 255) & ((su_u >= 171) | (su_u <= 72)))[None, :]
-                        hit_c = mask_h & (((~nf_g) & (qg != 0.0) & sg_risk) | ((~nf_u) & (qu != 0.0) & su_risk))
-                        if tl.max(tl.reshape(hit_c.to(tl.int32), [1024]), axis=0) != 0:
+                        if tl.max((col_h_mask & (r_g | r_u)).to(tl.int32), axis=0) != 0:
                             tl.atomic_or(flags_ptr + 1, tl.cast(1, tl.int32))
 
                 if NEED_DG13_ROW:
                     dg_blk = tl.reshape(tl.join(d_gate, d_up), [32, 2, 32])
-                    su_r, inv_r, sdeq_r, nf_r = _compute_e8m0_rceil_stats(dg_blk, axis=2)
+                    _, inv_r, sdeq_r, r_row = _compute_e8m0_rceil_stats_risk(dg_blk, axis=2)
                     yr = tl.minimum(tl.maximum(dg_blk * inv_r[:, :, None], -448.0), 448.0)
                     qr = yr.to(tl.float8e4nv).to(tl.float32)
                     dg_row_2d = tl.reshape(qr * sdeq_r[:, :, None], [32, 64])
                     dg_row_bf16 = dg_row_2d.to(tl.bfloat16)
                     tl.store(dg13_row_hat_ptr + g_off, dg_row_bf16, mask=mask_g)
                     if HAS_BOUNDARY_FLAG:
-                        sr_risk = (su_r < 255) & ((su_r >= 171) | (su_r <= 72))
-                        sr_risk_2d = tl.reshape(tl.broadcast_to(sr_risk[:, :, None], [32, 2, 32]), [32, 64])
-                        r_fin = ~tl.reshape(nf_r, [32, 64])
-                        qr_nz = tl.reshape(qr != 0.0, [32, 64])
-                        if tl.max(tl.reshape((mask_g & r_fin & qr_nz & sr_risk_2d).to(tl.int32), [2048]), axis=0) != 0:
+                        if tl.max(tl.reshape(r_row.to(tl.int32), [64]), axis=0) != 0:
                             tl.atomic_or(flags_ptr + 2, tl.cast(1, tl.int32))
             pid += grid_stride
 
-    @triton.jit
+    @_jit_no_spec(
+        do_not_specialize=("total_m", "k_tiles", "total_tiles"),
+        do_not_specialize_on_alignment=("boundary_flag_ptr",),
+    )
     def _fused_tanh_gelu_quant_dequant_bf16_kernel(
         pre_ptr,
         out_ptr,
         boundary_flag_ptr,
-        total_m,
+        total_m: tl.int64,
         n_cols,
-        k_tiles,
+        k_tiles: tl.int64,
         total_tiles: tl.int64,
         BLOCK_M: tl.constexpr,
         BLOCK_SF_K: tl.constexpr,
@@ -3179,7 +3706,7 @@ if triton is not None:
             post = tl.where(large, tl.where(x > 0.0, x, 0.0), post_s)
 
             p_blk = tl.reshape(post, [BLOCK_M, BLOCK_SF_K, 32])
-            scale_u8_i32, inv_scale, scale_deq, is_nonfinite = _compute_e8m0_rceil_stats(p_blk, axis=2)
+            _, inv_scale, scale_deq, sf_risk = _compute_e8m0_rceil_stats_risk(p_blk, axis=2)
 
             y = tl.minimum(tl.maximum(p_blk * inv_scale[:, :, None], -448.0), 448.0)
             q_f32 = y.to(tl.float8e4nv).to(tl.float32)
@@ -3187,15 +3714,7 @@ if triton is not None:
             out_bf16 = out_2d.to(tl.bfloat16)
             tl.store(out_ptr + offs, out_bf16, mask=mask)
             if HAS_BOUNDARY_FLAG:
-                sf_risk = (scale_u8_i32 < 255) & ((scale_u8_i32 >= 171) | (scale_u8_i32 <= 72))
-                sf_risk_2d = tl.reshape(
-                    tl.broadcast_to(sf_risk[:, :, None], [BLOCK_M, BLOCK_SF_K, 32]),
-                    [BLOCK_M, BLOCK_SF_K * 32],
-                )
-                p_fin = ~tl.reshape(is_nonfinite, [BLOCK_M, BLOCK_SF_K * 32])
-                q_nz = tl.reshape(q_f32 != 0.0, [BLOCK_M, BLOCK_SF_K * 32])
-                hit = mask & p_fin & q_nz & sf_risk_2d
-                if tl.max(tl.reshape(hit.to(tl.int32), [BLOCK_M * BLOCK_SF_K * 32]), axis=0) != 0:
+                if tl.max(tl.reshape(sf_risk.to(tl.int32), [BLOCK_M * BLOCK_SF_K]), axis=0) != 0:
                     tl.atomic_or(boundary_flag_ptr, tl.cast(1, tl.int32))
             pid += grid_stride
 
@@ -3399,7 +3918,10 @@ if triton is not None:
             tl.store(sc_u8_ptr + b * stride_sb + bm * stride_sm + bk * stride_sk, scale_u8_i32.to(tl.uint8))
             pid += grid_stride
 
-    @triton.jit
+    @_jit_no_spec(
+        do_not_specialize=("num_groups", "slice_numel"),
+        do_not_specialize_on_alignment=("out_ptr", "cu_ptr"),
+    )
     def _zero_empty_groups_kernel(
         out_ptr,
         cu_ptr,
@@ -3424,7 +3946,9 @@ if triton is not None:
                     off += BLOCK
             e += grid_stride
 
-    @triton.jit
+    @_jit_no_spec(
+        do_not_specialize=("TOTAL_BLOCKS",),
+    )
     def _tanh_gelu_fwd_bwd_bf16_kernel(
         PRE_PTR,
         DPOST_PTR,
@@ -3653,7 +4177,17 @@ if triton is not None:
         has_nonfin = (nonfin_acc.to(tl.uint64, bitcast=True) & 0x7FF0000000000000) == 0x7FF0000000000000
         return tl.where(has_nonfin, nonfin_acc.to(tl.float32), fin_f32)
 
-    @triton.jit
+    @_jit_no_spec(
+        do_not_specialize=(
+            "total_m", "n_out", "k_dim", "num_experts",
+            "rk_a", "rn_b", "rk_b",
+            "stride_b_e", "stride_b_d0", "stride_bsf_e", "stride_bsf_d0",
+        ),
+        do_not_specialize_on_alignment=(
+            "a_ptr", "a_aux_ptr", "b_ptr", "b_sf_ptr",
+            "cu_ptr", "out_ptr", "flag_a_ptr", "flag_b_ptr",
+        ),
+    )
     def _mxfp8_block_scaled_fallback_varlen_m_kernel(
         a_ptr,
         a_aux_ptr,
@@ -3663,17 +4197,17 @@ if triton is not None:
         out_ptr,
         flag_a_ptr,
         flag_b_ptr,
-        total_m,
-        n_out,
-        k_dim,
-        num_experts,
-        rk_a,
-        rn_b,
-        rk_b,
-        stride_b_e,
-        stride_b_d0,
-        stride_bsf_e,
-        stride_bsf_d0,
+        total_m: tl.int64,
+        n_out: tl.int64,
+        k_dim: tl.int64,
+        num_experts: tl.int64,
+        rk_a: tl.int64,
+        rn_b: tl.int64,
+        rk_b: tl.int64,
+        stride_b_e: tl.int64,
+        stride_b_d0: tl.int64,
+        stride_bsf_e: tl.int64,
+        stride_bsf_d0: tl.int64,
         IS_VARLEN: tl.constexpr,
         A_KIND: tl.constexpr,
         B_KIND: tl.constexpr,
@@ -3909,7 +4443,16 @@ if triton is not None:
                 tile_idx += num_pids
             tile_idx -= e_total_tiles
 
-    @triton.jit
+    @_jit_no_spec(
+        do_not_specialize=(
+            "total_k", "m_out", "n_out", "num_experts",
+            "total_tiles_a", "total_tiles_b", "stride_oe", "stride_om",
+        ),
+        do_not_specialize_on_alignment=(
+            "a_ptr", "a_aux_ptr", "b_ptr", "b_aux_ptr",
+            "cu_ptr", "out_ptr", "flag_a_ptr", "flag_b_ptr",
+        ),
+    )
     def _mxfp8_block_scaled_fallback_varlen_k_kernel(
         a_ptr,
         a_aux_ptr,
@@ -3919,14 +4462,14 @@ if triton is not None:
         out_ptr,
         flag_a_ptr,
         flag_b_ptr,
-        total_k,
-        m_out,
-        n_out,
-        num_experts,
-        total_tiles_a,
-        total_tiles_b,
-        stride_oe,
-        stride_om,
+        total_k: tl.int64,
+        m_out: tl.int64,
+        n_out: tl.int64,
+        num_experts: tl.int64,
+        total_tiles_a: tl.int64,
+        total_tiles_b: tl.int64,
+        stride_oe: tl.int64,
+        stride_om: tl.int64,
         IS_VARLEN: tl.constexpr,
         A_KIND: tl.constexpr,
         B_KIND: tl.constexpr,
@@ -4130,16 +4673,36 @@ if triton is not None:
 _FALLBACK_PERSISTENT_CTAS = 64
 
 
-def _compute_varlen_k_cu_blks_i32(cu_i32: Tensor) -> Tensor:
+def _compute_varlen_k_cu_blks_i32(cu_i32: Tensor, *, _dev_ready: bool = False) -> Tensor:
     """Compute per-expert 32-row block prefix sums without signed int32 overflow at INT32_MAX."""
+    num_experts = int(cu_i32.numel()) - 1
+    if triton is not None and cu_i32.is_cuda and num_experts > 0:
+        dev = cu_i32.device
+        out = torch.empty((num_experts + 1,), dtype=torch.int32, device=dev)
+        block_e = min(1024, max(16, 1 << (max(1, num_experts) - 1).bit_length()))
+        n_warps = 4 if block_e >= 256 else 1
+        kfn = _compute_varlen_k_cu_blks_i32_kernel
+        ck_key = (id(kfn), dev.index, cu_i32.dtype, block_e, n_warps)
+        _triton_launch_1d(
+            kfn,
+            1,
+            dev,
+            ck_key,
+            (cu_i32, out, num_experts),
+            {"BLOCK_E": block_e, "num_warps": n_warps},
+            dev_ready=_dev_ready,
+        )
+        return out
     k_lens = cu_i32[1:] - cu_i32[:-1]
     blk_counts = (k_lens >> 5) + ((k_lens & (MXFP8_BLOCK_SIZE - 1)) != 0).to(torch.int32)
     return F.pad(blk_counts.cumsum(0, dtype=torch.int32), (1, 0))
 
 
 def _alloc_boundary_flag(device: torch.device, n: int = 1) -> Tensor:
-    with torch.inference_mode(False), torch.no_grad():
-        return torch.zeros((n,), dtype=torch.int32, device=device)
+    if torch.is_inference_mode_enabled():
+        with torch.inference_mode(False):
+            return torch.zeros((n,), dtype=torch.int32, device=device)
+    return torch.zeros((n,), dtype=torch.int32, device=device)
 
 
 def _zero_pair_if_flag(a_buf: Tensor, b_buf: Tensor, flag_a: Tensor, flag_b: Tensor) -> None:
@@ -4181,6 +4744,9 @@ def _run_block_scaled_fallback_varlen_m(
     negate_a_q: bool = False,
     negate_b_q: bool = False,
     force_run: bool = False,
+    _mark_out: bool = True,
+    _inputs_ready: bool = False,
+    _dev_ready: bool = False,
 ) -> None:
     if triton is None or total_m <= 0 or n_out <= 0 or k_dim <= 0 or num_experts <= 0:
         return
@@ -4189,24 +4755,71 @@ def _run_block_scaled_fallback_varlen_m(
         force_run = True
     is_varlen = cu_i32 is not None
     cu_ptr = cu_i32 if cu_i32 is not None else flag_a
-    a_c = a if (a_kind == 0 and a.is_contiguous()) else (a.contiguous() if a_kind == 0 else _to_contiguous_resolved(a))
-    if a_aux is not None:
-        a_aux_ptr = _to_contiguous_resolved(a_aux) if a_kind == 4 else (a_aux if a_aux.is_contiguous() else a_aux.contiguous())
+    if _inputs_ready:
+        a_c = a
+        a_aux_ptr = a_aux if a_aux is not None else a_c
+        b_3d = b
+        b_sf_3d = b_sf if b_sf is not None else b
+        if b.ndim == 2:
+            stride_b_d0 = int(b.stride(0))
+            stride_b_e = int(b.shape[0]) * stride_b_d0
+        else:
+            stride_b_e = int(b.stride(0))
+            stride_b_d0 = int(b.stride(1))
     else:
-        a_aux_ptr = a_c
-    b_sf_ptr = b_sf if b_sf is not None else b
-    b_3d = b.unsqueeze(0) if b.ndim == 2 else b
-    if b_kind >= 2:
-        b_3d = _to_contiguous_resolved(b_3d)
-    elif not b_3d.is_contiguous():
-        b_3d = b_3d.contiguous()
-    b_sf_3d = b_sf_ptr.unsqueeze(0) if (b_kind == 0 and b_sf_ptr.ndim == 2) else b_sf_ptr
-    if b_kind == 0 and b_sf_3d.stride(-1) != 1:
-        b_sf_3d = b_sf_3d.contiguous()
-    stride_bsf_e = int(b_sf_3d.stride(0)) if b_kind == 0 else 0
-    stride_bsf_d0 = int(b_sf_3d.stride(1)) if b_kind == 0 else 0
-    with torch.cuda.device(out.device):
-        _mxfp8_block_scaled_fallback_varlen_m_kernel[(_FALLBACK_PERSISTENT_CTAS,)](
+        a_c = a if (a_kind == 0 and a.is_contiguous()) else (a.contiguous() if a_kind == 0 else _to_contiguous_resolved(a))
+        if a_aux is not None:
+            a_aux_ptr = _to_contiguous_resolved(a_aux) if a_kind == 4 else (a_aux if a_aux.is_contiguous() else a_aux.contiguous())
+        else:
+            a_aux_ptr = a_c
+        b_sf_ptr = b_sf if b_sf is not None else b
+        b_3d = b.unsqueeze(0) if b.ndim == 2 else b
+        if b_kind >= 2:
+            b_3d = _to_contiguous_resolved(b_3d)
+        elif not b_3d.is_contiguous():
+            b_3d = b_3d.contiguous()
+        b_sf_3d = b_sf_ptr.unsqueeze(0) if (b_kind == 0 and b_sf_ptr.ndim == 2) else b_sf_ptr
+        if b_kind == 0 and b_sf_3d.stride(-1) != 1:
+            b_sf_3d = b_sf_3d.contiguous()
+        stride_b_e = int(b_3d.stride(0))
+        stride_b_d0 = int(b_3d.stride(1))
+    if b_kind == 0:
+        if b_sf_3d.ndim == 2:
+            stride_bsf_d0 = int(b_sf_3d.stride(0))
+            stride_bsf_e = int(b_sf_3d.shape[0]) * stride_bsf_d0
+        else:
+            stride_bsf_e = int(b_sf_3d.stride(0))
+            stride_bsf_d0 = int(b_sf_3d.stride(1))
+    else:
+        stride_bsf_e = 0
+        stride_bsf_d0 = 0
+    dev = out.device
+    kfn = _mxfp8_block_scaled_fallback_varlen_m_kernel
+    ck_key = (
+        id(kfn),
+        dev.index,
+        a_c.dtype,
+        a_aux_ptr.dtype,
+        b_3d.dtype,
+        b_sf_3d.dtype,
+        cu_ptr.dtype,
+        out.dtype,
+        flag_a.dtype,
+        flag_b.dtype,
+        is_varlen,
+        a_kind,
+        b_kind,
+        b_is_nk,
+        negate_a_q,
+        negate_b_q,
+        force_run,
+    )
+    _triton_launch_1d(
+        kfn,
+        _FALLBACK_PERSISTENT_CTAS,
+        dev,
+        ck_key,
+        (
             a_c,
             a_aux_ptr,
             b_3d,
@@ -4222,20 +4835,25 @@ def _run_block_scaled_fallback_varlen_m(
             rk_a,
             rn_b,
             rk_b,
-            int(b_3d.stride(0)),
-            int(b_3d.stride(1)),
+            stride_b_e,
+            stride_b_d0,
             stride_bsf_e,
             stride_bsf_d0,
-            IS_VARLEN=is_varlen,
-            A_KIND=a_kind,
-            B_KIND=b_kind,
-            B_IS_NK=b_is_nk,
-            NEGATE_A_Q=negate_a_q,
-            NEGATE_B_Q=negate_b_q,
-            FORCE_RUN=force_run,
-            num_warps=4,
-        )
-    _mark_tensor_mutated(out)
+        ),
+        {
+            "IS_VARLEN": is_varlen,
+            "A_KIND": a_kind,
+            "B_KIND": b_kind,
+            "B_IS_NK": b_is_nk,
+            "NEGATE_A_Q": negate_a_q,
+            "NEGATE_B_Q": negate_b_q,
+            "FORCE_RUN": force_run,
+            "num_warps": 4,
+        },
+        dev_ready=_dev_ready,
+    )
+    if _mark_out:
+        _mark_tensor_mutated(out)
 
 
 def _run_block_scaled_fallback_varlen_k(
@@ -4260,6 +4878,9 @@ def _run_block_scaled_fallback_varlen_k(
     negate_b_q: bool = False,
     add_to_output: bool = False,
     force_run: bool = False,
+    _mark_out: bool = True,
+    _inputs_ready: bool = False,
+    _dev_ready: bool = False,
 ) -> None:
     if triton is None or m_out <= 0 or n_out <= 0 or num_experts <= 0:
         return
@@ -4268,16 +4889,54 @@ def _run_block_scaled_fallback_varlen_k(
         force_run = True
     is_varlen = cu_i32 is not None
     cu_ptr = cu_i32 if cu_i32 is not None else flag_a
-    a_c = a if (a_kind == 0 and a.is_contiguous()) else (a.contiguous() if a_kind == 0 else _to_contiguous_resolved(a))
-    if a_aux is not None:
-        a_aux_ptr = _to_contiguous_resolved(a_aux) if a_kind == 2 else (a_aux if a_aux.is_contiguous() else a_aux.contiguous())
+    if _inputs_ready:
+        a_c = a
+        a_aux_ptr = a_aux if a_aux is not None else a_c
+        b_c = b
+        b_aux_ptr = b_aux if b_aux is not None else b_c
     else:
-        a_aux_ptr = a_c
-    b_c = b if (b_kind == 0 and b.is_contiguous()) else (b.contiguous() if b_kind == 0 else _to_contiguous_resolved(b))
-    b_aux_ptr = (b_aux if b_aux.is_contiguous() else b_aux.contiguous()) if b_aux is not None else b_c
-    out_3d = out.unsqueeze(0) if out.ndim == 2 else out
-    with torch.cuda.device(out.device):
-        _mxfp8_block_scaled_fallback_varlen_k_kernel[(_FALLBACK_PERSISTENT_CTAS,)](
+        a_c = a if (a_kind == 0 and a.is_contiguous()) else (a.contiguous() if a_kind == 0 else _to_contiguous_resolved(a))
+        if a_aux is not None:
+            a_aux_ptr = _to_contiguous_resolved(a_aux) if a_kind == 2 else (a_aux if a_aux.is_contiguous() else a_aux.contiguous())
+        else:
+            a_aux_ptr = a_c
+        b_c = b if (b_kind == 0 and b.is_contiguous()) else (b.contiguous() if b_kind == 0 else _to_contiguous_resolved(b))
+        b_aux_ptr = (b_aux if b_aux.is_contiguous() else b_aux.contiguous()) if b_aux is not None else b_c
+    if out.ndim == 2:
+        out_3d = out
+        stride_om = int(out.stride(0))
+        stride_oe = int(out.shape[0]) * stride_om
+    else:
+        out_3d = out
+        stride_oe = int(out.stride(0))
+        stride_om = int(out.stride(1))
+    dev = out.device
+    kfn = _mxfp8_block_scaled_fallback_varlen_k_kernel
+    ck_key = (
+        id(kfn),
+        dev.index,
+        a_c.dtype,
+        a_aux_ptr.dtype,
+        b_c.dtype,
+        b_aux_ptr.dtype,
+        cu_ptr.dtype,
+        out_3d.dtype,
+        flag_a.dtype,
+        flag_b.dtype,
+        is_varlen,
+        a_kind,
+        b_kind,
+        negate_a_q,
+        negate_b_q,
+        add_to_output,
+        force_run,
+    )
+    _triton_launch_1d(
+        kfn,
+        _FALLBACK_PERSISTENT_CTAS,
+        dev,
+        ck_key,
+        (
             a_c,
             a_aux_ptr,
             b_c,
@@ -4292,18 +4951,23 @@ def _run_block_scaled_fallback_varlen_k(
             num_experts,
             total_tiles_a,
             total_tiles_b,
-            int(out_3d.stride(0)),
-            int(out_3d.stride(1)),
-            IS_VARLEN=is_varlen,
-            A_KIND=a_kind,
-            B_KIND=b_kind,
-            NEGATE_A_Q=negate_a_q,
-            NEGATE_B_Q=negate_b_q,
-            ADD_TO_OUTPUT=add_to_output,
-            FORCE_RUN=force_run,
-            num_warps=4,
-        )
-    _mark_tensor_mutated(out)
+            stride_oe,
+            stride_om,
+        ),
+        {
+            "IS_VARLEN": is_varlen,
+            "A_KIND": a_kind,
+            "B_KIND": b_kind,
+            "NEGATE_A_Q": negate_a_q,
+            "NEGATE_B_Q": negate_b_q,
+            "ADD_TO_OUTPUT": add_to_output,
+            "FORCE_RUN": force_run,
+            "num_warps": 4,
+        },
+        dev_ready=_dev_ready,
+    )
+    if _mark_out:
+        _mark_tensor_mutated(out)
 
 
 def _validate_varlen_m_sf(
@@ -4444,6 +5108,7 @@ def dequant_varlen_m_bf16(
     *,
     out_dtype: torch.dtype = torch.bfloat16,
     _boundary_flag: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
 ) -> Tensor:
     """Zero-sync Triton dequantization of packed ``varlen_m`` MXFP8 ``(qx, sf_x)`` -> ``out_dtype``."""
     _require_mxfp8_triton_cuda(qx.device, "dequant_varlen_m_bf16")
@@ -4451,9 +5116,10 @@ def dequant_varlen_m_bf16(
     qx_c, neg_q = _prep_e4m3_for_dequant(qx)
     sf_e8 = _as_e8m0(sf_x)
     _assert_same_device("qx", qx_c, "sf_x", sf_e8)
-    _validate_boundary_flag(
-        _boundary_flag, qx_c.device, min_slots=1, disjoint_from=(qx, qx_c, sf_x, sf_e8, cu_seqlens_m)
-    )
+    if _boundary_flag is not None and not _flag_trusted:
+        _validate_boundary_flag(
+            _boundary_flag, qx_c.device, min_slots=1, disjoint_from=(qx, qx_c, sf_x, sf_e8, cu_seqlens_m)
+        )
     if qx_c.ndim != 2:
         raise ValueError(f"Expected 2D qx, got shape {tuple(qx_c.shape)}")
     total_m, dim = int(qx_c.shape[0]), int(qx_c.shape[1])
@@ -4463,10 +5129,11 @@ def dequant_varlen_m_bf16(
     sf_k = dim // MXFP8_BLOCK_SIZE
     rk = _ceil_div(sf_k, SF_TILE_K)
     sf_6d, _, cu_i32 = _validate_varlen_m_sf(sf_e8, total_m, dim, cu_seqlens_m, qx_c.device)
-    _validate_boundary_flag(_boundary_flag, qx_c.device, min_slots=1, disjoint_from=(cu_i32,))
+    if _boundary_flag is not None and not _flag_trusted:
+        _validate_boundary_flag(_boundary_flag, qx_c.device, min_slots=1, disjoint_from=(cu_i32,))
     num_experts = int(cu_i32.numel()) - 1
-    if total_m == 0:
-        return torch.empty((0, dim), dtype=out_dtype, device=qx_c.device)
+    if total_m == 0 or dim == 0:
+        return torch.empty((total_m, dim), dtype=out_dtype, device=qx_c.device)
     if num_experts <= 0:
         raise ValueError(f"Cannot dequantize {total_m} rows with {num_experts} experts")
 
@@ -4481,7 +5148,7 @@ def dequant_varlen_m_bf16(
     use_f64 = out_dtype == torch.float64
     can_write_flag = (_boundary_flag is not None) and (not use_f64)
     flag_ptr = _boundary_flag if can_write_flag else cu_i32
-    with torch.cuda.device(qx_c.device):
+    with _maybe_cuda_device(qx_c.device):
         _dequant_varlen_m_tiled_kernel[grid](
             qx_c,
             sf_u8,
@@ -4503,7 +5170,7 @@ def dequant_varlen_m_bf16(
             USE_FP64=use_f64,
             num_warps=4,
         )
-    if can_write_flag:
+    if can_write_flag and not _flag_trusted:
         _mark_tensor_mutated(_boundary_flag)
     _record_graph_mutated_tensor(out)
     return out
@@ -4515,6 +5182,7 @@ def dequant_weight_32x32_bf16(
     *,
     out_dtype: torch.dtype = torch.bfloat16,
     _boundary_flag: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
 ) -> Tensor:
     """Direct Triton dequantization of ``MXFP8Weight32x32`` ``(qdata, tile_scales)`` -> ``out_dtype``."""
     _require_mxfp8_triton_cuda(qdata.device, "dequant_weight_32x32_bf16")
@@ -4522,9 +5190,10 @@ def dequant_weight_32x32_bf16(
     q_c, neg_q = _prep_e4m3_for_dequant(qdata)
     sc_e8 = _as_e8m0(tile_scales)
     _assert_same_device("qdata", q_c, "tile_scales", sc_e8)
-    _validate_boundary_flag(
-        _boundary_flag, q_c.device, min_slots=1, disjoint_from=(qdata, q_c, tile_scales, sc_e8)
-    )
+    if _boundary_flag is not None and not _flag_trusted:
+        _validate_boundary_flag(
+            _boundary_flag, q_c.device, min_slots=1, disjoint_from=(qdata, q_c, tile_scales, sc_e8)
+        )
     if q_c.ndim not in (2, 3):
         raise ValueError(f"Expected 2D or 3D qdata, got shape {tuple(q_c.shape)}")
     is_2d = q_c.ndim == 2
@@ -4546,7 +5215,7 @@ def dequant_weight_32x32_bf16(
         use_f64 = out_dtype == torch.float64
         can_write_flag = (_boundary_flag is not None) and (not use_f64)
         flag_ptr = _boundary_flag if can_write_flag else sc3
-        with torch.cuda.device(q3.device):
+        with _maybe_cuda_device(q3.device):
             _dequant_weight_32x32_kernel[grid](
                 q3,
                 sc3,
@@ -4566,7 +5235,7 @@ def dequant_weight_32x32_bf16(
                 USE_FP64=use_f64,
                 num_warps=4,
             )
-        if can_write_flag:
+        if can_write_flag and not _flag_trusted:
             _mark_tensor_mutated(_boundary_flag)
         _record_graph_mutated_tensor(out3)
     return out3.squeeze(0) if is_2d else out3
@@ -4579,6 +5248,7 @@ def dequant_dense_3d_bf16(
     quant_dim: int = -1,
     out_dtype: torch.dtype = torch.bfloat16,
     _boundary_flag: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
 ) -> Tensor:
     """Triton dequantization of packed 2D/3D MXFP8 tensor ``(w_q, w_sf)`` along ``quant_dim in (-1, -2)``."""
     _require_mxfp8_triton_cuda(w_q.device, "dequant_dense_3d_bf16")
@@ -4586,9 +5256,10 @@ def dequant_dense_3d_bf16(
     q_c, neg_q = _prep_e4m3_for_dequant(w_q)
     sf_e8 = _as_e8m0(w_sf)
     _assert_same_device("w_q", q_c, "w_sf", sf_e8)
-    _validate_boundary_flag(
-        _boundary_flag, q_c.device, min_slots=1, disjoint_from=(w_q, q_c, w_sf, sf_e8)
-    )
+    if _boundary_flag is not None and not _flag_trusted:
+        _validate_boundary_flag(
+            _boundary_flag, q_c.device, min_slots=1, disjoint_from=(w_q, q_c, w_sf, sf_e8)
+        )
     if q_c.ndim not in (2, 3):
         raise ValueError(f"Expected 2D or 3D w_q, got shape {tuple(q_c.shape)}")
     norm_dim = quant_dim if quant_dim < 0 else quant_dim - q_c.ndim
@@ -4652,7 +5323,7 @@ def dequant_dense_3d_bf16(
         k_tiles = _ceil_div(sf_k, block_sf_k)
         total_tiles = e * n_row_tiles * k_tiles
         grid = (min(total_tiles, _MAX_TRITON_GRID_X),)
-        with torch.cuda.device(q3.device):
+        with _maybe_cuda_device(q3.device):
             _dequant_dense_3d_dimm1_kernel[grid](
                 q3,
                 sf_u8,
@@ -4683,7 +5354,7 @@ def dequant_dense_3d_bf16(
         n_tiles = _ceil_div(d1, block_n)
         total_tiles = e * sf_k * n_tiles
         grid = (min(total_tiles, _MAX_TRITON_GRID_X),)
-        with torch.cuda.device(q3.device):
+        with _maybe_cuda_device(q3.device):
             _dequant_dense_3d_dimm2_kernel[grid](
                 q3,
                 sf_u8,
@@ -4706,7 +5377,7 @@ def dequant_dense_3d_bf16(
                 USE_FP64=use_f64,
                 num_warps=4,
             )
-    if can_write_flag:
+    if can_write_flag and not _flag_trusted:
         _mark_tensor_mutated(_boundary_flag)
     _record_graph_mutated_tensor(out3)
     return out3.squeeze(0) if is_2d else out3
@@ -4719,6 +5390,7 @@ def dequant_varlen_k_bf16(
     *,
     out_dtype: torch.dtype = torch.bfloat16,
     _boundary_flag: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
 ) -> Tensor:
     """Zero-sync Triton dequantization of ``varlen_k`` ``(MN, total_K)`` -> row-major ``(total_K, MN)``."""
     _require_mxfp8_triton_cuda(q_mn_k.device, "dequant_varlen_k_bf16")
@@ -4729,15 +5401,17 @@ def dequant_varlen_k_bf16(
         q_fp8 = torch._neg_view(q_fp8)
     sf_e8 = _as_e8m0(sf_mn_k)
     _assert_same_device("q_mn_k", q_fp8, "sf_mn_k", sf_e8)
-    _validate_boundary_flag(
-        _boundary_flag, q_fp8.device, min_slots=1, disjoint_from=(q_mn_k, q_fp8, sf_mn_k, sf_e8, cu_seqlens_k)
-    )
+    if _boundary_flag is not None and not _flag_trusted:
+        _validate_boundary_flag(
+            _boundary_flag, q_fp8.device, min_slots=1, disjoint_from=(q_mn_k, q_fp8, sf_mn_k, sf_e8, cu_seqlens_k)
+        )
     if q_fp8.ndim != 2:
         raise ValueError(f"Expected 2D q_mn_k, got shape {tuple(q_fp8.shape)}")
     mn, total_k = int(q_fp8.shape[0]), int(q_fp8.shape[1])
 
     sf_6d, total_tiles, cu_i32 = _validate_varlen_k_sf(sf_e8, mn, total_k, cu_seqlens_k, q_fp8.device)
-    _validate_boundary_flag(_boundary_flag, q_fp8.device, min_slots=1, disjoint_from=(cu_i32,))
+    if _boundary_flag is not None and not _flag_trusted:
+        _validate_boundary_flag(_boundary_flag, q_fp8.device, min_slots=1, disjoint_from=(cu_i32,))
     num_experts = int(cu_i32.numel()) - 1
     if total_k == 0 or mn == 0:
         return torch.empty((total_k, mn), dtype=out_dtype, device=q_fp8.device)
@@ -4760,7 +5434,7 @@ def dequant_varlen_k_bf16(
     use_f64 = out_dtype == torch.float64
     can_write_flag = (_boundary_flag is not None) and (not use_f64)
     flag_ptr = _boundary_flag if can_write_flag else cu_i32
-    with torch.cuda.device(q_row.device):
+    with _maybe_cuda_device(q_row.device):
         _dequant_varlen_k_to_row_kernel[grid](
             q_row,
             sf_u8,
@@ -4781,7 +5455,7 @@ def dequant_varlen_k_bf16(
             USE_FP64=use_f64,
             num_warps=4,
         )
-    if can_write_flag:
+    if can_write_flag and not _flag_trusted:
         _mark_tensor_mutated(_boundary_flag)
     _record_graph_mutated_tensor(out_row)
     return out_row
@@ -4791,147 +5465,229 @@ def quant_dequant_1x32_row_bf16(
     x: Tensor,
     *,
     _boundary_flag: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
+    _trusted: bool = False,
+    _dev_ready: bool = False,
 ) -> Tensor:
     """Single-pass Triton exact B300 1x32 RCEIL MXFP8 quant+dequant along ``dim=-1`` -> BF16."""
-    _require_mxfp8_triton_cuda(x.device, "quant_dequant_1x32_row_bf16")
-    _assert_supported_mxfp8_dtype("x", x)
-    _reject_unsupported_ad("quant_dequant_1x32_row_bf16", ("x", x))
-    if x.ndim < 1 or int(x.shape[-1]) % MXFP8_BLOCK_SIZE != 0:
-        raise ValueError(f"Last dim {x.shape[-1] if x.ndim >= 1 else None} must be divisible by 32")
-    x_c = _to_contiguous_resolved(x)
-    _validate_boundary_flag(_boundary_flag, x_c.device, min_slots=1, disjoint_from=(x, x_c))
-    orig_shape = x_c.shape
-    k = int(orig_shape[-1])
-    m = int(math.prod(orig_shape[:-1]))
+    if _trusted:
+        x_c = x
+        orig_shape = x_c.shape
+        k = int(orig_shape[-1])
+        m = int(orig_shape[0]) if x_c.ndim == 2 else int(math.prod(orig_shape[:-1]))
+    else:
+        _require_mxfp8_triton_cuda(x.device, "quant_dequant_1x32_row_bf16")
+        _assert_supported_mxfp8_dtype("x", x)
+        _reject_unsupported_ad("quant_dequant_1x32_row_bf16", ("x", x))
+        if x.ndim < 1 or int(x.shape[-1]) % MXFP8_BLOCK_SIZE != 0:
+            raise ValueError(f"Last dim {x.shape[-1] if x.ndim >= 1 else None} must be divisible by 32")
+        x_c = _to_contiguous_resolved(x)
+        if _boundary_flag is not None and not _flag_trusted:
+            _validate_boundary_flag(_boundary_flag, x_c.device, min_slots=1, disjoint_from=(x, x_c))
+        orig_shape = x_c.shape
+        k = int(orig_shape[-1])
+        m = int(orig_shape[0]) if x_c.ndim == 2 else int(math.prod(orig_shape[:-1]))
+    dev = x_c.device
     if m == 0 or k == 0:
-        return torch.empty(orig_shape, dtype=torch.bfloat16, device=x_c.device)
-    x_2d = x_c.view(m, k)
-    out_2d = torch.empty((m, k), dtype=torch.bfloat16, device=x_c.device)
-    sf_k = k // MXFP8_BLOCK_SIZE
-    block_m = 16
-    block_sf_k = 8
-    k_tiles = _ceil_div(sf_k, block_sf_k)
-    total_tiles = _ceil_div(m, block_m) * k_tiles
-    grid = (min(total_tiles, _MAX_TRITON_GRID_X),)
+        return torch.empty(orig_shape, dtype=torch.bfloat16, device=dev)
+    x_2d = x_c if x_c.ndim == 2 else x_c.view(m, k)
+    out_2d = torch.empty((m, k), dtype=torch.bfloat16, device=dev)
+    sf_k = k >> 5
+    k_tiles = (sf_k + 7) >> 3
+    total_tiles = ((m + 15) >> 4) * k_tiles
+    grid_x = total_tiles if total_tiles < _MAX_TRITON_GRID_X else _MAX_TRITON_GRID_X
     has_flag = _boundary_flag is not None
     flag_ptr = _boundary_flag if has_flag else out_2d
-    with torch.cuda.device(x_c.device):
-        _quant_dequant_1x32_row_bf16_kernel[grid](
-            x_2d,
-            out_2d,
-            flag_ptr,
-            m,
-            k,
-            k_tiles,
-            total_tiles,
-            BLOCK_M=block_m,
-            BLOCK_SF_K=block_sf_k,
-            HAS_BOUNDARY_FLAG=has_flag,
-            num_warps=4,
-        )
-    if has_flag:
-        _mark_tensor_mutated(_boundary_flag)
-    _record_graph_mutated_tensor(out_2d)
-    return out_2d.view(orig_shape)
+    kfn = _quant_dequant_1x32_row_bf16_kernel
+    ck_key = (
+        (id(kfn), dev.index, x_2d.dtype, flag_ptr.dtype, has_flag)
+        if (((x_2d.data_ptr() | out_2d.data_ptr()) & 15) == 0 and k <= _INT32_MAX)
+        else None
+    )
+    _triton_launch_1d(
+        kfn,
+        grid_x,
+        dev,
+        ck_key,
+        (x_2d, out_2d, flag_ptr, m, k, k_tiles, total_tiles),
+        {"BLOCK_M": 16, "BLOCK_SF_K": 8, "HAS_BOUNDARY_FLAG": has_flag, "num_warps": 4},
+        dev_ready=_dev_ready,
+    )
+    if not _trusted:
+        if has_flag and not _flag_trusted:
+            _mark_tensor_mutated(_boundary_flag)
+        _record_graph_mutated_tensor(out_2d)
+    return out_2d if x_c.ndim == 2 else out_2d.view(orig_shape)
 
 
 def quant_dequant_1x32_col_bf16(
     x: Tensor,
     *,
     _boundary_flag: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
+    _trusted: bool = False,
+    _dev_ready: bool = False,
 ) -> Tensor:
     """Single-pass Triton exact B300 1x32 RCEIL MXFP8 quant+dequant along ``dim=-2`` -> BF16."""
-    _require_mxfp8_triton_cuda(x.device, "quant_dequant_1x32_col_bf16")
-    _assert_supported_mxfp8_dtype("x", x)
-    _reject_unsupported_ad("quant_dequant_1x32_col_bf16", ("x", x))
-    if x.ndim not in (2, 3):
-        raise ValueError(f"Expected 2D or 3D tensor, got shape {tuple(x.shape)}")
-    x_c = _to_contiguous_resolved(x)
-    _validate_boundary_flag(_boundary_flag, x_c.device, min_slots=1, disjoint_from=(x, x_c))
+    if _trusted:
+        x_c = x
+    else:
+        _require_mxfp8_triton_cuda(x.device, "quant_dequant_1x32_col_bf16")
+        _assert_supported_mxfp8_dtype("x", x)
+        _reject_unsupported_ad("quant_dequant_1x32_col_bf16", ("x", x))
+        if x.ndim not in (2, 3):
+            raise ValueError(f"Expected 2D or 3D tensor, got shape {tuple(x.shape)}")
+        x_c = _to_contiguous_resolved(x)
+        if _boundary_flag is not None and not _flag_trusted:
+            _validate_boundary_flag(_boundary_flag, x_c.device, min_slots=1, disjoint_from=(x, x_c))
     is_2d = x_c.ndim == 2
-    x3 = x_c.unsqueeze(0) if is_2d else x_c
-    e, m, n = int(x3.shape[0]), int(x3.shape[1]), int(x3.shape[2])
-    out3 = torch.empty((e, m, n), dtype=torch.bfloat16, device=x3.device)
+    dev = x_c.device
+    if is_2d:
+        e = 1
+        m, n = int(x_c.shape[0]), int(x_c.shape[1])
+        x3 = x_c
+        out3 = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+        s_xb = m * n
+        s_xm = n
+        s_ob = s_xb
+        s_om = n
+    else:
+        e, m, n = int(x_c.shape[0]), int(x_c.shape[1]), int(x_c.shape[2])
+        x3 = x_c
+        out3 = torch.empty((e, m, n), dtype=torch.bfloat16, device=dev)
+        s_xb, s_xm = int(x3.stride(0)), int(x3.stride(1))
+        s_ob, s_om = int(out3.stride(0)), int(out3.stride(1))
     if e > 0 and m > 0 and n > 0:
-        nm_blks = _ceil_div(m, MXFP8_BLOCK_SIZE)
-        block_n = 64
-        n_tiles = _ceil_div(n, block_n)
+        nm_blks = (m + 31) >> 5
+        n_tiles = (n + 63) >> 6
         tiles_per_e = nm_blks * n_tiles
         total_tiles = e * tiles_per_e
-        grid = (min(total_tiles, _MAX_TRITON_GRID_X),)
+        grid_x = total_tiles if total_tiles < _MAX_TRITON_GRID_X else _MAX_TRITON_GRID_X
         has_flag = _boundary_flag is not None
         flag_ptr = _boundary_flag if has_flag else out3
-        with torch.cuda.device(x3.device):
-            _quant_dequant_1x32_col_bf16_kernel[grid](
-                x3,
-                out3,
-                flag_ptr,
-                m,
-                n,
-                n_tiles,
-                tiles_per_e,
-                x3.stride(0),
-                x3.stride(1),
-                out3.stride(0),
-                out3.stride(1),
-                total_tiles,
-                BLOCK_N=block_n,
-                HAS_BOUNDARY_FLAG=has_flag,
-                num_warps=2,
+        kfn = _quant_dequant_1x32_col_bf16_kernel
+        ck_key = (
+            (id(kfn), dev.index, x3.dtype, flag_ptr.dtype, has_flag)
+            if (
+                ((x3.data_ptr() | out3.data_ptr()) & 15) == 0
+                and n >= 16
+                and (n & 15) == 0
+                and s_xb >= 16
+                and (s_xb & 15) == 0
+                and s_xm >= 16
+                and (s_xm & 15) == 0
+                and s_ob >= 16
+                and (s_ob & 15) == 0
+                and s_om >= 16
+                and (s_om & 15) == 0
             )
-        if has_flag:
-            _mark_tensor_mutated(_boundary_flag)
-        _record_graph_mutated_tensor(out3)
-    return out3.squeeze(0) if is_2d else out3
+            else None
+        )
+        _triton_launch_1d(
+            kfn,
+            grid_x,
+            dev,
+            ck_key,
+            (x3, out3, flag_ptr, m, n, n_tiles, tiles_per_e, s_xb, s_xm, s_ob, s_om, total_tiles),
+            {"BLOCK_N": 64, "HAS_BOUNDARY_FLAG": has_flag, "num_warps": 2},
+            dev_ready=_dev_ready,
+        )
+        if not _trusted:
+            if has_flag and not _flag_trusted:
+                _mark_tensor_mutated(_boundary_flag)
+            _record_graph_mutated_tensor(out3)
+    return out3
 
 
 def quant_dequant_32x32_bf16(
     w: Tensor,
     *,
     _boundary_flag: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
+    _trusted: bool = False,
+    _dev_ready: bool = False,
 ) -> Tensor:
     """Single-pass Triton exact B300 32x32 tile-constant RCEIL MXFP8 quant+dequant -> BF16."""
-    _require_mxfp8_triton_cuda(w.device, "quant_dequant_32x32_bf16")
-    _assert_supported_mxfp8_dtype("w", w)
-    _reject_unsupported_ad("quant_dequant_32x32_bf16", ("w", w))
-    if w.ndim not in (2, 3):
-        raise ValueError(f"Expected 2D or 3D weight tensor, got shape {tuple(w.shape)}")
-    m, k = int(w.shape[-2]), int(w.shape[-1])
-    if m % MXFP8_BLOCK_SIZE != 0 or k % MXFP8_BLOCK_SIZE != 0:
-        raise ValueError(f"Both matrix dims ({m}, {k}) must be divisible by 32")
-    w_c = _to_contiguous_resolved(w)
-    _validate_boundary_flag(_boundary_flag, w_c.device, min_slots=1, disjoint_from=(w, w_c))
+    if _trusted:
+        w_c = w
+        m, k = int(w_c.shape[-2]), int(w_c.shape[-1])
+    else:
+        _require_mxfp8_triton_cuda(w.device, "quant_dequant_32x32_bf16")
+        _assert_supported_mxfp8_dtype("w", w)
+        _reject_unsupported_ad("quant_dequant_32x32_bf16", ("w", w))
+        if w.ndim not in (2, 3):
+            raise ValueError(f"Expected 2D or 3D weight tensor, got shape {tuple(w.shape)}")
+        m, k = int(w.shape[-2]), int(w.shape[-1])
+        if m % MXFP8_BLOCK_SIZE != 0 or k % MXFP8_BLOCK_SIZE != 0:
+            raise ValueError(f"Both matrix dims ({m}, {k}) must be divisible by 32")
+        w_c = _to_contiguous_resolved(w)
+        if _boundary_flag is not None and not _flag_trusted:
+            _validate_boundary_flag(_boundary_flag, w_c.device, min_slots=1, disjoint_from=(w, w_c))
     is_2d = w_c.ndim == 2
-    w3 = w_c.unsqueeze(0) if is_2d else w_c
-    e = int(w3.shape[0])
-    out3 = torch.empty((e, m, k), dtype=torch.bfloat16, device=w3.device)
+    dev = w_c.device
+    if is_2d:
+        e = 1
+        w3 = w_c
+        out3 = torch.empty((m, k), dtype=torch.bfloat16, device=dev)
+        s_wb = m * k
+        s_wm = k
+        s_ob = s_wb
+        s_om = k
+    else:
+        e = int(w_c.shape[0])
+        w3 = w_c
+        out3 = torch.empty((e, m, k), dtype=torch.bfloat16, device=dev)
+        s_wb, s_wm = int(w3.stride(0)), int(w3.stride(1))
+        s_ob, s_om = int(out3.stride(0)), int(out3.stride(1))
     if e > 0 and m > 0 and k > 0:
-        nm_tiles = m // MXFP8_BLOCK_SIZE
-        nk_tiles = k // MXFP8_BLOCK_SIZE
+        nm_tiles = m >> 5
+        nk_tiles = k >> 5
         tiles_per_e = nm_tiles * nk_tiles
         total_tiles = e * tiles_per_e
-        grid = (min(total_tiles, _MAX_TRITON_GRID_X),)
+        grid_x = total_tiles if total_tiles < _MAX_TRITON_GRID_X else _MAX_TRITON_GRID_X
         has_flag = _boundary_flag is not None
         flag_ptr = _boundary_flag if has_flag else out3
-        with torch.cuda.device(w3.device):
-            _quant_dequant_32x32_bf16_kernel[grid](
+        kfn = _quant_dequant_32x32_bf16_kernel
+        ck_key = (
+            (id(kfn), dev.index, w3.dtype, flag_ptr.dtype, has_flag)
+            if (
+                ((w3.data_ptr() | out3.data_ptr()) & 15) == 0
+                and s_wb >= 16
+                and (s_wb & 15) == 0
+                and s_wm >= 16
+                and (s_wm & 15) == 0
+                and s_ob >= 16
+                and (s_ob & 15) == 0
+                and s_om >= 16
+                and (s_om & 15) == 0
+            )
+            else None
+        )
+        _triton_launch_1d(
+            kfn,
+            grid_x,
+            dev,
+            ck_key,
+            (
                 w3,
                 out3,
                 flag_ptr,
                 tiles_per_e,
                 nk_tiles,
-                w3.stride(0),
-                w3.stride(1),
-                out3.stride(0),
-                out3.stride(1),
+                s_wb,
+                s_wm,
+                s_ob,
+                s_om,
                 total_tiles,
-                HAS_BOUNDARY_FLAG=has_flag,
-                num_warps=4,
-            )
-        if has_flag:
-            _mark_tensor_mutated(_boundary_flag)
-        _record_graph_mutated_tensor(out3)
-    return out3.squeeze(0) if is_2d else out3
+            ),
+            {"HAS_BOUNDARY_FLAG": has_flag, "num_warps": 4},
+            dev_ready=_dev_ready,
+        )
+        if not _trusted:
+            if has_flag and not _flag_trusted:
+                _mark_tensor_mutated(_boundary_flag)
+            _record_graph_mutated_tensor(out3)
+    return out3
 
 
 def quant_dequant_varlen_k_bf16(
@@ -4939,55 +5695,69 @@ def quant_dequant_varlen_k_bf16(
     cu_seqlens_k: Tensor,
     *,
     _boundary_flag: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
+    _cu_blks: Optional[Tensor] = None,
+    _trusted: bool = False,
+    _dev_ready: bool = False,
 ) -> Tensor:
     """Zero-sync per-expert isolated 1x32 col-wise quant+dequant along ``cu_seqlens_k`` -> BF16 ``(total_K, MN)``."""
-    _require_mxfp8_triton_cuda(x_rows.device, "quant_dequant_varlen_k_bf16")
-    _assert_supported_mxfp8_dtype("x_rows", x_rows)
-    _reject_unsupported_ad("quant_dequant_varlen_k_bf16", ("x_rows", x_rows))
-    _validate_boundary_flag(
-        _boundary_flag, x_rows.device, min_slots=1, disjoint_from=(x_rows, cu_seqlens_k)
-    )
-    if x_rows.ndim != 2:
-        raise ValueError(f"Expected 2D x_rows, got shape {tuple(x_rows.shape)}")
-    x_c = _to_contiguous_resolved(x_rows)
-    total_k, mn = int(x_c.shape[0]), int(x_c.shape[1])
-    cu_i32 = _cu_to_i32(cu_seqlens_k, x_c.device, expected_total_rows=total_k)
-    _validate_boundary_flag(_boundary_flag, x_c.device, min_slots=1, disjoint_from=(x_c, cu_i32))
+    if _trusted:
+        x_c = x_rows
+        cu_i32 = cu_seqlens_k
+        total_k, mn = int(x_c.shape[0]), int(x_c.shape[1])
+    else:
+        _require_mxfp8_triton_cuda(x_rows.device, "quant_dequant_varlen_k_bf16")
+        _assert_supported_mxfp8_dtype("x_rows", x_rows)
+        _reject_unsupported_ad("quant_dequant_varlen_k_bf16", ("x_rows", x_rows))
+        if _boundary_flag is not None and not _flag_trusted:
+            _validate_boundary_flag(
+                _boundary_flag, x_rows.device, min_slots=1, disjoint_from=(x_rows, cu_seqlens_k)
+            )
+        if x_rows.ndim != 2:
+            raise ValueError(f"Expected 2D x_rows, got shape {tuple(x_rows.shape)}")
+        x_c = _to_contiguous_resolved(x_rows)
+        total_k, mn = int(x_c.shape[0]), int(x_c.shape[1])
+        cu_i32 = _cu_to_i32(cu_seqlens_k, x_c.device, expected_total_rows=total_k)
+        if _boundary_flag is not None and not _flag_trusted:
+            _validate_boundary_flag(_boundary_flag, x_c.device, min_slots=1, disjoint_from=(x_c, cu_i32))
+    dev = x_c.device
     num_experts = int(cu_i32.numel()) - 1
     if total_k == 0 or mn == 0:
-        return torch.empty((total_k, mn), dtype=torch.bfloat16, device=x_c.device)
+        return torch.empty((total_k, mn), dtype=torch.bfloat16, device=dev)
     if num_experts <= 0:
         raise ValueError(f"Cannot quantize {total_k} rows with {num_experts} experts")
     if num_experts == 1:
-        return quant_dequant_1x32_col_bf16(x_c, _boundary_flag=_boundary_flag)
+        return quant_dequant_1x32_col_bf16(
+            x_c, _boundary_flag=_boundary_flag, _flag_trusted=_flag_trusted, _trusted=_trusted, _dev_ready=_dev_ready
+        )
 
-    cu_blks = _compute_varlen_k_cu_blks_i32(cu_i32)
-    max_blks = min(total_k, (total_k // MXFP8_BLOCK_SIZE) + num_experts)
+    cu_blks = _cu_blks if _cu_blks is not None else _compute_varlen_k_cu_blks_i32(cu_i32, _dev_ready=_dev_ready)
+    max_blks = min(total_k, (total_k >> 5) + num_experts)
 
-    out = torch.empty((total_k, mn), dtype=torch.bfloat16, device=x_c.device)
-    block_n = 64
-    n_tiles = _ceil_div(mn, block_n)
-    grid = (min(max_blks * n_tiles, _MAX_TRITON_GRID_X),)
+    out = torch.empty((total_k, mn), dtype=torch.bfloat16, device=dev)
+    n_tiles = (mn + 63) >> 6
+    grid_x = min(max_blks * n_tiles, _MAX_TRITON_GRID_X)
     has_flag = _boundary_flag is not None
     flag_ptr = _boundary_flag if has_flag else cu_i32
-    with torch.cuda.device(x_c.device):
-        _quant_dequant_varlen_k_bf16_kernel[grid](
-            x_c,
-            out,
-            flag_ptr,
-            cu_i32,
-            cu_blks,
-            mn,
-            n_tiles,
-            num_experts,
-            _bsearch_steps(num_experts),
-            BLOCK_N=block_n,
-            HAS_BOUNDARY_FLAG=has_flag,
-            num_warps=2,
-        )
-    if has_flag:
-        _mark_tensor_mutated(_boundary_flag)
-    _record_graph_mutated_tensor(out)
+    kfn = _quant_dequant_varlen_k_bf16_kernel
+    ck_key = (
+        (id(kfn), dev.index, x_c.dtype, flag_ptr.dtype, cu_i32.dtype, cu_blks.dtype, has_flag)
+        if (((x_c.data_ptr() | out.data_ptr()) & 15) == 0 and 16 <= mn <= _INT32_MAX and (mn & 15) == 0)
+        else None
+    )
+    _triton_launch_1d(
+        kfn,
+        grid_x,
+        dev,
+        ck_key,
+        (x_c, out, flag_ptr, cu_i32, cu_blks, mn, n_tiles, num_experts, _bsearch_steps(num_experts)),
+        {"BLOCK_N": 64, "HAS_BOUNDARY_FLAG": has_flag, "num_warps": 2},
+        dev_ready=_dev_ready,
+    )
+    if not _trusted:
+        if has_flag and not _flag_trusted:
+            _mark_tensor_mutated(_boundary_flag)
+        _record_graph_mutated_tensor(out)
     return out
 
 
@@ -4995,47 +5765,57 @@ def fused_swiglu_quant_dequant_1x32_bf16(
     g13: Tensor,
     *,
     _boundary_flag: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
+    _trusted: bool = False,
+    _dev_ready: bool = False,
 ) -> Tensor:
     """Single-pass Triton SwiGLU + 1x32 RCEIL MXFP8 quant_dequant -> BF16 ``(R, H_e)``."""
-    _require_mxfp8_triton_cuda(g13.device, "fused_swiglu_quant_dequant_1x32_bf16")
-    _assert_supported_mxfp8_dtype("g13", g13)
-    _reject_unsupported_ad("fused_swiglu_quant_dequant_1x32_bf16", ("g13", g13))
-    if g13.ndim != 2 or int(g13.shape[1]) % 2 != 0:
-        raise ValueError(f"Expected 2D g13 with even last dim, got {tuple(g13.shape)}")
-    g13_c = _to_contiguous_resolved(g13)
-    _validate_boundary_flag(_boundary_flag, g13_c.device, min_slots=1, disjoint_from=(g13, g13_c))
-    rows, two_he = int(g13_c.shape[0]), int(g13_c.shape[1])
-    he = two_he // 2
-    if he % MXFP8_BLOCK_SIZE != 0:
-        raise ValueError(f"SwiGLU hidden dim {he} must be divisible by {MXFP8_BLOCK_SIZE}")
-    out = torch.empty((rows, he), dtype=torch.bfloat16, device=g13_c.device)
+    if _trusted:
+        g13_c = g13
+        rows, two_he = int(g13_c.shape[0]), int(g13_c.shape[1])
+        he = two_he >> 1
+    else:
+        _require_mxfp8_triton_cuda(g13.device, "fused_swiglu_quant_dequant_1x32_bf16")
+        _assert_supported_mxfp8_dtype("g13", g13)
+        _reject_unsupported_ad("fused_swiglu_quant_dequant_1x32_bf16", ("g13", g13))
+        if g13.ndim != 2 or int(g13.shape[1]) % 2 != 0:
+            raise ValueError(f"Expected 2D g13 with even last dim, got {tuple(g13.shape)}")
+        g13_c = _to_contiguous_resolved(g13)
+        if _boundary_flag is not None and not _flag_trusted:
+            _validate_boundary_flag(_boundary_flag, g13_c.device, min_slots=1, disjoint_from=(g13, g13_c))
+        rows, two_he = int(g13_c.shape[0]), int(g13_c.shape[1])
+        he = two_he >> 1
+        if he % MXFP8_BLOCK_SIZE != 0:
+            raise ValueError(f"SwiGLU hidden dim {he} must be divisible by {MXFP8_BLOCK_SIZE}")
+    dev = g13_c.device
+    out = torch.empty((rows, he), dtype=torch.bfloat16, device=dev)
     if rows == 0 or he == 0:
         return out
-    sf_k = he // MXFP8_BLOCK_SIZE
-    block_m = 8
-    block_sf_k = 8
-    k_tiles = _ceil_div(sf_k, block_sf_k)
-    total_tiles = _ceil_div(rows, block_m) * k_tiles
-    grid = (min(total_tiles, _MAX_TRITON_GRID_X),)
+    sf_k = he >> 5
+    k_tiles = (sf_k + 7) >> 3
+    total_tiles = ((rows + 7) >> 3) * k_tiles
+    grid_x = total_tiles if total_tiles < _MAX_TRITON_GRID_X else _MAX_TRITON_GRID_X
     has_flag = _boundary_flag is not None
     flag_ptr = _boundary_flag if has_flag else out
-    with torch.cuda.device(g13_c.device):
-        _fused_swiglu_quant_dequant_bf16_kernel[grid](
-            g13_c,
-            out,
-            flag_ptr,
-            rows,
-            he,
-            k_tiles,
-            total_tiles,
-            BLOCK_M=block_m,
-            BLOCK_SF_K=block_sf_k,
-            HAS_BOUNDARY_FLAG=has_flag,
-            num_warps=4,
-        )
-    if has_flag:
-        _mark_tensor_mutated(_boundary_flag)
-    _record_graph_mutated_tensor(out)
+    kfn = _fused_swiglu_quant_dequant_bf16_kernel
+    ck_key = (
+        (id(kfn), dev.index, g13_c.dtype, flag_ptr.dtype, has_flag)
+        if (((g13_c.data_ptr() | out.data_ptr()) & 15) == 0 and he <= _INT32_MAX)
+        else None
+    )
+    _triton_launch_1d(
+        kfn,
+        grid_x,
+        dev,
+        ck_key,
+        (g13_c, out, flag_ptr, rows, he, k_tiles, total_tiles),
+        {"BLOCK_M": 8, "BLOCK_SF_K": 8, "HAS_BOUNDARY_FLAG": has_flag, "num_warps": 4},
+        dev_ready=_dev_ready,
+    )
+    if not _trusted:
+        if has_flag and not _flag_trusted:
+            _mark_tensor_mutated(_boundary_flag)
+        _record_graph_mutated_tensor(out)
     return out
 
 
@@ -5048,81 +5828,111 @@ def fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16(
     need_dg13_col: bool = True,
     need_dg13_row: bool = True,
     _boundary_flags: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
+    _cu_blks: Optional[Tensor] = None,
+    _trusted: bool = False,
+    _dev_ready: bool = False,
 ) -> Tuple[Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
     """Single-pass K5-dual exact FP32 SwiGLU bwd emitting ``(h_col_hat, dg13_col_hat, dg13_row_hat)`` BF16."""
-    _require_mxfp8_triton_cuda(g13.device, "fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16")
-    _assert_supported_mxfp8_dtype("g13", g13)
-    _reject_unsupported_ad("fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16", ("g13", g13), ("dh", dh))
-    _validate_boundary_flag(
-        _boundary_flags, g13.device, min_slots=3, name="_boundary_flags", disjoint_from=(g13, dh, cu_seqlens_m)
-    )
-    g13_c = _to_contiguous_resolved(g13)
-    if g13_c.ndim != 2 or int(g13_c.shape[1]) % 2 != 0:
-        raise ValueError(f"Expected 2D g13 with even last dim, got {tuple(g13_c.shape)}")
-    rows, two_he = int(g13_c.shape[0]), int(g13_c.shape[1])
-    he = two_he // 2
-    if he % MXFP8_BLOCK_SIZE != 0:
-        raise ValueError(f"SwiGLU hidden dim {he} must be divisible by {MXFP8_BLOCK_SIZE}")
-    need_dh = bool(need_dg13_col or need_dg13_row)
-    if need_dh:
-        if dh is None:
-            raise ValueError("dh is required when need_dg13_col or need_dg13_row is True")
-        _assert_supported_mxfp8_dtype("dh", dh)
-        dh_c = _to_contiguous_resolved(dh)
-        _assert_same_device("g13", g13_c, "dh", dh_c)
-        if tuple(dh_c.shape) != (rows, he):
-            raise ValueError(f"Expected dh shape {(rows, he)}, got {tuple(dh_c.shape)}")
+    if _trusted:
+        g13_c = g13
+        rows, two_he = int(g13_c.shape[0]), int(g13_c.shape[1])
+        he = two_he >> 1
+        dh_c = dh if dh is not None else g13_c
+        cu_i32 = cu_seqlens_m
     else:
-        dh_c = g13_c
-
-    cu_i32 = _cu_to_i32(cu_seqlens_m, g13_c.device, expected_total_rows=rows)
-    _validate_boundary_flag(
-        _boundary_flags, g13_c.device, min_slots=3, name="_boundary_flags", disjoint_from=(g13_c, dh_c, cu_i32)
-    )
+        _require_mxfp8_triton_cuda(g13.device, "fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16")
+        _assert_supported_mxfp8_dtype("g13", g13)
+        _reject_unsupported_ad("fused_swiglu_bwd_dual_quant_dequant_varlen_k_bf16", ("g13", g13), ("dh", dh))
+        if _boundary_flags is not None and not _flag_trusted:
+            _validate_boundary_flag(
+                _boundary_flags, g13.device, min_slots=3, name="_boundary_flags", disjoint_from=(g13, dh, cu_seqlens_m)
+            )
+        g13_c = _to_contiguous_resolved(g13)
+        if g13_c.ndim != 2 or int(g13_c.shape[1]) % 2 != 0:
+            raise ValueError(f"Expected 2D g13 with even last dim, got {tuple(g13_c.shape)}")
+        rows, two_he = int(g13_c.shape[0]), int(g13_c.shape[1])
+        he = two_he >> 1
+        if he % MXFP8_BLOCK_SIZE != 0:
+            raise ValueError(f"SwiGLU hidden dim {he} must be divisible by {MXFP8_BLOCK_SIZE}")
+        need_dh = bool(need_dg13_col or need_dg13_row)
+        if need_dh:
+            if dh is None:
+                raise ValueError("dh is required when need_dg13_col or need_dg13_row is True")
+            _assert_supported_mxfp8_dtype("dh", dh)
+            dh_c = _to_contiguous_resolved(dh)
+            _assert_same_device("g13", g13_c, "dh", dh_c)
+            if tuple(dh_c.shape) != (rows, he):
+                raise ValueError(f"Expected dh shape {(rows, he)}, got {tuple(dh_c.shape)}")
+        else:
+            dh_c = g13_c
+        cu_i32 = _cu_to_i32(cu_seqlens_m, g13_c.device, expected_total_rows=rows)
+        if _boundary_flags is not None and not _flag_trusted:
+            _validate_boundary_flag(
+                _boundary_flags, g13_c.device, min_slots=3, name="_boundary_flags", disjoint_from=(g13_c, dh_c, cu_i32)
+            )
+    dev = g13_c.device
     num_experts = int(cu_i32.numel()) - 1
 
-    h_col = torch.empty((rows, he), dtype=torch.bfloat16, device=g13_c.device) if need_h_col else None
-    dg13_col = torch.empty((rows, two_he), dtype=torch.bfloat16, device=g13_c.device) if need_dg13_col else None
-    dg13_row = torch.empty((rows, two_he), dtype=torch.bfloat16, device=g13_c.device) if need_dg13_row else None
+    h_col = torch.empty((rows, he), dtype=torch.bfloat16, device=dev) if need_h_col else None
+    dg13_col = torch.empty((rows, two_he), dtype=torch.bfloat16, device=dev) if need_dg13_col else None
+    dg13_row = torch.empty((rows, two_he), dtype=torch.bfloat16, device=dev) if need_dg13_row else None
     if rows == 0 or he == 0 or not (need_h_col or need_dg13_col or need_dg13_row):
         return h_col, dg13_col, dg13_row
     if num_experts <= 0:
         raise ValueError(f"Cannot run SwiGLU backward on {rows} rows with {num_experts} experts")
 
-    cu_blks = _compute_varlen_k_cu_blks_i32(cu_i32)
-    max_blks = min(rows, (rows // MXFP8_BLOCK_SIZE) + num_experts)
+    cu_blks = _cu_blks if _cu_blks is not None else _compute_varlen_k_cu_blks_i32(cu_i32, _dev_ready=_dev_ready)
+    max_blks = min(rows, (rows >> 5) + num_experts)
 
     dummy = h_col if h_col is not None else (dg13_col if dg13_col is not None else dg13_row)
     assert dummy is not None
+    h_p = h_col if h_col is not None else dummy
+    dc_p = dg13_col if dg13_col is not None else dummy
+    dr_p = dg13_row if dg13_row is not None else dummy
     has_flag = _boundary_flags is not None
     flags_ptr = _boundary_flags if has_flag else cu_i32
-    h_tiles = _ceil_div(he, 32)
-    grid = (min(max_blks * h_tiles, _MAX_TRITON_GRID_X),)
-    with torch.cuda.device(g13_c.device):
-        _fused_swiglu_bwd_dual_varlen_k_bf16_kernel[grid](
-            g13_c,
-            dh_c,
-            cu_i32,
-            cu_blks,
-            h_col if h_col is not None else dummy,
-            dg13_col if dg13_col is not None else dummy,
-            dg13_row if dg13_row is not None else dummy,
-            flags_ptr,
-            he,
-            h_tiles,
-            num_experts,
-            _bsearch_steps(num_experts),
-            NEED_H_COL=bool(need_h_col),
-            NEED_DG13_COL=bool(need_dg13_col),
-            NEED_DG13_ROW=bool(need_dg13_row),
-            HAS_BOUNDARY_FLAG=has_flag,
-            num_warps=4,
+    h_tiles = he >> 5
+    grid_x = min(max_blks * h_tiles, _MAX_TRITON_GRID_X)
+    kfn = _fused_swiglu_bwd_dual_varlen_k_bf16_kernel
+    ck_key = (
+        (
+            id(kfn),
+            dev.index,
+            g13_c.dtype,
+            dh_c.dtype,
+            cu_i32.dtype,
+            cu_blks.dtype,
+            flags_ptr.dtype,
+            bool(need_h_col),
+            bool(need_dg13_col),
+            bool(need_dg13_row),
+            has_flag,
         )
-    if has_flag:
-        _mark_tensor_mutated(_boundary_flags)
-    _record_graph_mutated_tensor(h_col)
-    _record_graph_mutated_tensor(dg13_col)
-    _record_graph_mutated_tensor(dg13_row)
+        if (((g13_c.data_ptr() | dh_c.data_ptr() | h_p.data_ptr() | dc_p.data_ptr() | dr_p.data_ptr()) & 15) == 0 and he <= _INT32_MAX)
+        else None
+    )
+    _triton_launch_1d(
+        kfn,
+        grid_x,
+        dev,
+        ck_key,
+        (g13_c, dh_c, cu_i32, cu_blks, h_p, dc_p, dr_p, flags_ptr, he, h_tiles, num_experts, _bsearch_steps(num_experts)),
+        {
+            "NEED_H_COL": bool(need_h_col),
+            "NEED_DG13_COL": bool(need_dg13_col),
+            "NEED_DG13_ROW": bool(need_dg13_row),
+            "HAS_BOUNDARY_FLAG": has_flag,
+            "num_warps": 4,
+        },
+        dev_ready=_dev_ready,
+    )
+    if not _trusted:
+        if has_flag and not _flag_trusted:
+            _mark_tensor_mutated(_boundary_flags)
+        _record_graph_mutated_tensor(h_col)
+        _record_graph_mutated_tensor(dg13_col)
+        _record_graph_mutated_tensor(dg13_row)
     return h_col, dg13_col, dg13_row
 
 
@@ -5130,46 +5940,55 @@ def fused_tanh_gelu_quant_dequant_1x32_bf16(
     preact: Tensor,
     *,
     _boundary_flag: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
+    _trusted: bool = False,
+    _dev_ready: bool = False,
 ) -> Tensor:
     """Single-pass Triton tanh-GELU + exact 1x32 RCEIL MXFP8 quant_dequant -> BF16."""
-    _require_mxfp8_triton_cuda(preact.device, "fused_tanh_gelu_quant_dequant_1x32_bf16")
-    _assert_supported_mxfp8_dtype("preact", preact)
-    _reject_unsupported_ad("fused_tanh_gelu_quant_dequant_1x32_bf16", ("preact", preact))
-    pre_c = _to_contiguous_resolved(preact)
-    _validate_boundary_flag(_boundary_flag, pre_c.device, min_slots=1, disjoint_from=(preact, pre_c))
-    if pre_c.ndim != 2:
-        raise ValueError(f"Expected 2D preact, got shape {tuple(pre_c.shape)}")
-    rows, cols = int(pre_c.shape[0]), int(pre_c.shape[1])
-    if cols % MXFP8_BLOCK_SIZE != 0:
-        raise ValueError(f"preact cols ({cols}) must be divisible by {MXFP8_BLOCK_SIZE}")
-    out = torch.empty((rows, cols), dtype=torch.bfloat16, device=pre_c.device)
+    if _trusted:
+        pre_c = preact
+        rows, cols = int(pre_c.shape[0]), int(pre_c.shape[1])
+    else:
+        _require_mxfp8_triton_cuda(preact.device, "fused_tanh_gelu_quant_dequant_1x32_bf16")
+        _assert_supported_mxfp8_dtype("preact", preact)
+        _reject_unsupported_ad("fused_tanh_gelu_quant_dequant_1x32_bf16", ("preact", preact))
+        pre_c = _to_contiguous_resolved(preact)
+        if _boundary_flag is not None and not _flag_trusted:
+            _validate_boundary_flag(_boundary_flag, pre_c.device, min_slots=1, disjoint_from=(preact, pre_c))
+        if pre_c.ndim != 2:
+            raise ValueError(f"Expected 2D preact, got shape {tuple(pre_c.shape)}")
+        rows, cols = int(pre_c.shape[0]), int(pre_c.shape[1])
+        if cols % MXFP8_BLOCK_SIZE != 0:
+            raise ValueError(f"preact cols ({cols}) must be divisible by {MXFP8_BLOCK_SIZE}")
+    dev = pre_c.device
+    out = torch.empty((rows, cols), dtype=torch.bfloat16, device=dev)
     if rows == 0 or cols == 0:
         return out
-    sf_k = cols // MXFP8_BLOCK_SIZE
-    block_m = 8
-    block_sf_k = 8
-    k_tiles = _ceil_div(sf_k, block_sf_k)
-    total_tiles = _ceil_div(rows, block_m) * k_tiles
-    grid = (min(total_tiles, _MAX_TRITON_GRID_X),)
+    sf_k = cols >> 5
+    k_tiles = (sf_k + 7) >> 3
+    total_tiles = ((rows + 7) >> 3) * k_tiles
+    grid_x = total_tiles if total_tiles < _MAX_TRITON_GRID_X else _MAX_TRITON_GRID_X
     has_flag = _boundary_flag is not None
     flag_ptr = _boundary_flag if has_flag else out
-    with torch.cuda.device(pre_c.device):
-        _fused_tanh_gelu_quant_dequant_bf16_kernel[grid](
-            pre_c,
-            out,
-            flag_ptr,
-            rows,
-            cols,
-            k_tiles,
-            total_tiles,
-            BLOCK_M=block_m,
-            BLOCK_SF_K=block_sf_k,
-            HAS_BOUNDARY_FLAG=has_flag,
-            num_warps=4,
-        )
-    if has_flag:
-        _mark_tensor_mutated(_boundary_flag)
-    _record_graph_mutated_tensor(out)
+    kfn = _fused_tanh_gelu_quant_dequant_bf16_kernel
+    ck_key = (
+        (id(kfn), dev.index, pre_c.dtype, flag_ptr.dtype, has_flag)
+        if (((pre_c.data_ptr() | out.data_ptr()) & 15) == 0 and cols <= _INT32_MAX)
+        else None
+    )
+    _triton_launch_1d(
+        kfn,
+        grid_x,
+        dev,
+        ck_key,
+        (pre_c, out, flag_ptr, rows, cols, k_tiles, total_tiles),
+        {"BLOCK_M": 8, "BLOCK_SF_K": 8, "HAS_BOUNDARY_FLAG": has_flag, "num_warps": 4},
+        dev_ready=_dev_ready,
+    )
+    if not _trusted:
+        if has_flag and not _flag_trusted:
+            _mark_tensor_mutated(_boundary_flag)
+        _record_graph_mutated_tensor(out)
     return out
 
 
@@ -5424,34 +6243,56 @@ def fused_tanh_gelu_fwd_bwd_bf16(
     dpost: Tensor,
     *,
     out_dtype: torch.dtype = torch.bfloat16,
+    _trusted: bool = False,
+    _dev_ready: bool = False,
 ) -> Tuple[Tensor, Tensor]:
     """Single-pass coalesced ``(post, dpre)`` from ``(preact, dpost)`` in ``out_dtype`` (default BF16)."""
-    _require_mxfp8_triton_cuda(preact.device, "fused_tanh_gelu_fwd_bwd_bf16")
-    _assert_supported_mxfp8_dtype("preact", preact)
-    _assert_supported_mxfp8_dtype("dpost", dpost)
-    _reject_unsupported_ad("fused_tanh_gelu_fwd_bwd_bf16", ("preact", preact), ("dpost", dpost))
-    if out_dtype not in _SUPPORTED_GEMM_OUT_DTYPES:
-        raise ValueError(
-            f"Unsupported out_dtype {out_dtype}; expected one of {_SUPPORTED_GEMM_OUT_DTYPES}"
-        )
-    pre_c = _to_contiguous_resolved(preact)
-    dp_c = _to_contiguous_resolved(dpost)
-    _assert_same_device("preact", pre_c, "dpost", dp_c)
-    if pre_c.shape != dp_c.shape:
-        raise ValueError(f"Shape mismatch: preact={tuple(pre_c.shape)} vs dpost={tuple(dp_c.shape)}")
-    post = torch.empty(pre_c.shape, dtype=out_dtype, device=pre_c.device)
-    dpre = torch.empty(pre_c.shape, dtype=out_dtype, device=pre_c.device)
+    if _trusted:
+        pre_c = preact
+        dp_c = dpost
+    else:
+        _require_mxfp8_triton_cuda(preact.device, "fused_tanh_gelu_fwd_bwd_bf16")
+        _assert_supported_mxfp8_dtype("preact", preact)
+        _assert_supported_mxfp8_dtype("dpost", dpost)
+        _reject_unsupported_ad("fused_tanh_gelu_fwd_bwd_bf16", ("preact", preact), ("dpost", dpost))
+        if out_dtype not in _SUPPORTED_GEMM_OUT_DTYPES:
+            raise ValueError(
+                f"Unsupported out_dtype {out_dtype}; expected one of {_SUPPORTED_GEMM_OUT_DTYPES}"
+            )
+        pre_c = _to_contiguous_resolved(preact)
+        dp_c = _to_contiguous_resolved(dpost)
+        _assert_same_device("preact", pre_c, "dpost", dp_c)
+        if pre_c.shape != dp_c.shape:
+            raise ValueError(f"Shape mismatch: preact={tuple(pre_c.shape)} vs dpost={tuple(dp_c.shape)}")
+    dev = pre_c.device
+    post = torch.empty(pre_c.shape, dtype=out_dtype, device=dev)
+    dpre = torch.empty(pre_c.shape, dtype=out_dtype, device=dev)
     n = int(pre_c.numel())
     if n > 0:
-        block = 4096
-        total_blocks = triton.cdiv(n, block)
-        grid = (min(total_blocks, _MAX_TRITON_GRID_X),)
-        with torch.cuda.device(pre_c.device):
-            _tanh_gelu_fwd_bwd_bf16_kernel[grid](
-                pre_c, dp_c, post, dpre, n, total_blocks, BLOCK=block, num_warps=8
+        total_blocks = (n + 4095) >> 12
+        grid_x = total_blocks if total_blocks < _MAX_TRITON_GRID_X else _MAX_TRITON_GRID_X
+        kfn = _tanh_gelu_fwd_bwd_bf16_kernel
+        ck_key = (
+            (id(kfn), dev.index, pre_c.dtype, dp_c.dtype, out_dtype)
+            if (
+                ((pre_c.data_ptr() | dp_c.data_ptr() | post.data_ptr() | dpre.data_ptr()) & 15) == 0
+                and n >= 16
+                and (n & 15) == 0
             )
-        _record_graph_mutated_tensor(post)
-        _record_graph_mutated_tensor(dpre)
+            else None
+        )
+        _triton_launch_1d(
+            kfn,
+            grid_x,
+            dev,
+            ck_key,
+            (pre_c, dp_c, post, dpre, n, total_blocks),
+            {"BLOCK": 4096, "num_warps": 8},
+            dev_ready=_dev_ready,
+        )
+        if not _trusted:
+            _record_graph_mutated_tensor(post)
+            _record_graph_mutated_tensor(dpre)
     return post, dpre
 
 
@@ -5547,14 +6388,23 @@ def _sm90_bf16_grouped_varlen_m(
     rhs_3d = b_c.transpose(1, 2) if b_is_nk else b_c
     sel = sm90_mxfp8_grouped_backend()
     quack_ok = _can_use_quack_sm90_bf16(dev)
+    out_el = 4 if eff_dtype == torch.float32 else 2
+    ops_16b_ok = _is_16b_pitched_aligned(a_c) and _is_16b_pitched_aligned(rhs_3d) and (((n * out_el) & 15) == 0)
+    out_quack_direct = out_direct and out is not None and _is_16b_pitched_aligned(out)
 
     if eff_dtype == torch.bfloat16:
-        use_quack = quack_ok and (sel == "quack" or (sel == "auto" and n > 256)) and a_c.dtype == torch.bfloat16 and rhs_3d.dtype == torch.bfloat16
+        use_quack = (
+            quack_ok
+            and ops_16b_ok
+            and (sel == "quack" or (sel == "auto" and n > 256))
+            and a_c.dtype == torch.bfloat16
+            and rhs_3d.dtype == torch.bfloat16
+        )
         if use_quack:
             import quack.gemm_interface as gi
 
-            with torch.cuda.device(dev):
-                if out_direct:
+            with _maybe_cuda_device(dev):
+                if out_quack_direct:
                     assert out is not None
                     gi.gemm(a_c, rhs_3d, out=out, cu_seqlens_m=cu_i32, tuned=False)
                     _mark_tensor_mutated(out)
@@ -5573,8 +6423,8 @@ def _sm90_bf16_grouped_varlen_m(
             if _can_use_torch_grouped_mm_bf16(dev)
             else None
         )
-        if grouped_mm_fn is not None and a_c.dtype == torch.bfloat16 and rhs_3d.dtype == torch.bfloat16:
-            with torch.cuda.device(dev), torch.amp.autocast(device_type=dev.type, enabled=False):
+        if grouped_mm_fn is not None and ops_16b_ok and a_c.dtype == torch.bfloat16 and rhs_3d.dtype == torch.bfloat16:
+            with _maybe_cuda_device(dev), torch.amp.autocast(device_type=dev.type, enabled=False):
                 offs = cu_i32[1:].contiguous()
                 y_bf16 = grouped_mm_fn(a_c, rhs_3d, offs=offs)
         elif _is_cuda_stream_capturing(dev):
@@ -5623,12 +6473,12 @@ def _sm90_bf16_grouped_varlen_m(
         return y_bf16
 
     # Non-BF16 output (FP32 / FP16): emit directly from FP32 accumulator (single round to eff_dtype).
-    use_quack_hp = quack_ok and sel != "torch" and a_c.dtype == torch.bfloat16 and rhs_3d.dtype == torch.bfloat16
+    use_quack_hp = quack_ok and ops_16b_ok and sel != "torch" and a_c.dtype == torch.bfloat16 and rhs_3d.dtype == torch.bfloat16
     if use_quack_hp:
         import quack.gemm_interface as gi
 
-        with torch.cuda.device(dev):
-            if out_direct and out is not None and out.dtype in (torch.float32, torch.float16):
+        with _maybe_cuda_device(dev):
+            if out_quack_direct and out is not None and out.dtype in (torch.float32, torch.float16):
                 gi.gemm(a_c, rhs_3d, out=out, cu_seqlens_m=cu_i32, tuned=False)
                 _mark_tensor_mutated(out)
                 return out
@@ -5811,19 +6661,28 @@ def _sm90_bf16_grouped_varlen_k(
     b_c = _to_contiguous_resolved(b_row_bf16)
     a_t = a_c.t()  # (M, total_K) stride (1, M)
     sel = sm90_mxfp8_grouped_backend()
-    use_quack = _can_use_quack_sm90_bf16(dev) and sel != "torch" and a_c.dtype == torch.bfloat16 and b_c.dtype == torch.bfloat16
+    out_el = 4 if eff_dtype == torch.float32 else 2
+    ops_16b_ok = _is_16b_pitched_aligned(a_t) and _is_16b_pitched_aligned(b_c) and (((n_out * out_el) & 15) == 0)
+    out_quack_direct = out_direct and out is not None and _is_16b_pitched_aligned(out)
+    use_quack = (
+        _can_use_quack_sm90_bf16(dev)
+        and ops_16b_ok
+        and sel != "torch"
+        and a_c.dtype == torch.bfloat16
+        and b_c.dtype == torch.bfloat16
+    )
 
     if use_quack:
         import quack.gemm_interface as gi
 
-        with torch.cuda.device(dev):
+        with _maybe_cuda_device(dev):
             a_safe = _ensure_quack_varlen_k_min_mapped_bytes(a_c)
             b_safe = _ensure_quack_varlen_k_min_mapped_bytes(b_c)
             a_t_q = a_safe.t()
             if add_to_output:
                 assert out is not None
                 if out.dtype == torch.float32:
-                    if out_direct:
+                    if out_quack_direct:
                         gi.gemm_add_inplace(a_t_q, b_safe, out, alpha=1.0, beta=1.0, cu_seqlens_k=cu_i32, tuned=False)
                         _mark_tensor_mutated(out)
                         return out
@@ -5834,20 +6693,20 @@ def _sm90_bf16_grouped_varlen_k(
                     return out
                 # BF16/FP16 add_to_output: compute FP32 contribution and add via FP64 TwoSum+RTO (single round, -0.0 safe).
                 tmp_f32 = torch.empty((num_experts, m_out, n_out), dtype=torch.float32, device=dev)
-                _zero_empty_groups_sm90(tmp_f32, cu_i32)
+                _zero_empty_groups_sm90(tmp_f32, cu_i32, _trusted_fresh=True)
                 gi.gemm(a_t_q, b_safe, out=tmp_f32, cu_seqlens_k=cu_i32, tuned=False)
                 nonempty = (cu_i32[1:] > cu_i32[:-1]).view(-1, 1, 1)
                 out.copy_(torch.where(nonempty, _add_seed_single_round(out, tmp_f32), out))
                 _record_graph_mutated_tensor(out)
                 return out
 
-            if out_direct and out is not None and out.dtype in _SUPPORTED_GEMM_OUT_DTYPES:
+            if out_quack_direct and out is not None and out.dtype in _SUPPORTED_GEMM_OUT_DTYPES:
                 _zero_empty_groups_sm90(out, cu_i32)
                 gi.gemm(a_t_q, b_safe, out=out, cu_seqlens_k=cu_i32, tuned=False)
                 _mark_tensor_mutated(out)
                 return out
             res_q = torch.empty((num_experts, m_out, n_out), dtype=eff_dtype, device=dev)
-            _zero_empty_groups_sm90(res_q, cu_i32)
+            _zero_empty_groups_sm90(res_q, cu_i32, _trusted_fresh=True)
             gi.gemm(a_t_q, b_safe, out=res_q, cu_seqlens_k=cu_i32, tuned=False)
         if out is not None:
             out.copy_(res_q)
@@ -5864,8 +6723,8 @@ def _sm90_bf16_grouped_varlen_k(
             if _can_use_torch_grouped_mm_bf16(dev)
             else None
         )
-        if grouped_mm_fn is not None and a_t.dtype == torch.bfloat16 and b_c.dtype == torch.bfloat16:
-            with torch.cuda.device(dev), torch.amp.autocast(device_type=dev.type, enabled=False):
+        if grouped_mm_fn is not None and ops_16b_ok and a_t.dtype == torch.bfloat16 and b_c.dtype == torch.bfloat16:
+            with _maybe_cuda_device(dev), torch.amp.autocast(device_type=dev.type, enabled=False):
                 offs = cu_i32[1:].contiguous()
                 res_bf16 = grouped_mm_fn(a_t, b_c, offs=offs)
             if out is not None:
@@ -6006,8 +6865,27 @@ def zero_empty_groups_triton(out: Tensor, cu_seqlens: Tensor) -> bool:
     return True
 
 
-def _zero_empty_groups_sm90(buf: Tensor, cu_i32: Tensor) -> None:
+def _zero_empty_groups_sm90(buf: Tensor, cu_i32: Tensor, *, _trusted_fresh: bool = False) -> None:
     """Zero only empty expert slices ``buf[e]`` where ``cu[e+1] <= cu[e]`` without host sync."""
+    if _trusted_fresh and triton is not None and buf.is_cuda and cu_i32.is_cuda:
+        num_groups = int(buf.shape[0])
+        if num_groups <= 0:
+            return
+        slice_numel = int(buf.numel() // num_groups)
+        if slice_numel > 0:
+            dev = buf.device
+            grid_x = num_groups if num_groups < _MAX_TRITON_GRID_X else _MAX_TRITON_GRID_X
+            kfn = _zero_empty_groups_kernel
+            ck_key = (id(kfn), dev.index, buf.dtype, cu_i32.dtype)
+            _triton_launch_1d(
+                kfn,
+                grid_x,
+                dev,
+                ck_key,
+                (buf, cu_i32, num_groups, slice_numel),
+                {"BLOCK": 4096, "num_warps": 8},
+            )
+        return
     if not zero_empty_groups_triton(buf, cu_i32):
         buf.zero_()
         _record_graph_mutated_tensor(buf)
@@ -6170,85 +7048,92 @@ def sm90_mxfp8_grouped_gemm_fwd(
     flags = _alloc_boundary_flag(dev, 2)
     flag_a, flag_w = flags[0:1], flags[1:2]
 
-    with _trust_validated_cu(cu_i32, total_m, max_sf_tiles=a_sf_tiles):
-        a_bf16 = dequant_varlen_m_bf16(
-            a_q_fp8, a_sf_e8, cu_i32, out_dtype=torch.bfloat16, _boundary_flag=flag_a
-        )
+    with _suppress_internal_capture_recording():
+        with _trust_validated_cu(cu_i32, total_m, max_sf_tiles=a_sf_tiles):
+            a_bf16 = dequant_varlen_m_bf16(
+                a_q_fp8, a_sf_e8, cu_i32, out_dtype=torch.bfloat16, _boundary_flag=flag_a, _flag_trusted=True
+            )
 
-    sf_k = k // MXFP8_BLOCK_SIZE
-    rk_a = _ceil_div(sf_k, SF_TILE_K)
-    a_q_c, neg_a_q = _prep_e4m3_for_dequant(a_q_fp8)
-    a_sf_u8 = (a_sf_6d if a_sf_6d.is_contiguous() else a_sf_6d.contiguous()).view(torch.uint8)
+        sf_k = k // MXFP8_BLOCK_SIZE
+        rk_a = _ceil_div(sf_k, SF_TILE_K)
+        a_q_c, neg_a_q = _prep_e4m3_for_dequant(a_q_fp8)
+        a_sf_u8 = (a_sf_6d if a_sf_6d.is_contiguous() else a_sf_6d.contiguous()).view(torch.uint8)
 
-    b_kind = 3
-    b_src: Tensor
-    b_sf_src: Optional[Tensor] = None
-    neg_b_q = False
-    rn_b = 0
-    rk_b = 0
+        b_kind = 3
+        b_src: Tensor
+        b_sf_src: Optional[Tensor] = None
+        neg_b_q = False
+        rn_b = 0
+        rk_b = 0
 
-    if w_q_fp8 is not None and w_sf_e8 is not None:
-        w_bf16 = dequant_dense_3d_bf16(w_q_fp8, w_sf_e8, quant_dim=-1, out_dtype=torch.bfloat16, _boundary_flag=flag_w)
-        b_kind = 1
-        b_src, neg_b_q = _prep_e4m3_for_dequant(w_q_fp8)
-        wsf_e8 = w_sf_e8
-        if wsf_e8.ndim in (2, 3):
-            wsf_e8 = pack_sf_128x4(wsf_e8)
-        wsf_6d = wsf_e8.unsqueeze(0) if wsf_e8.ndim == 5 else wsf_e8
-        b_sf_src = (wsf_6d if wsf_6d.is_contiguous() else wsf_6d.contiguous()).view(torch.uint8)
-        rn_b = _ceil_div(n, SF_TILE_M)
-        rk_b = rk_a
-    elif is_weight_container:
-        if w.tile_scales is not None:
-            w_bf16 = dequant_weight_32x32_bf16(w.qdata, w.tile_scales, out_dtype=torch.bfloat16, _boundary_flag=flag_w)
-            b_kind = 0
-            b_src, neg_b_q = _prep_e4m3_for_dequant(w.qdata)
-            b_sf_src = _as_e8m0(w.tile_scales).contiguous().view(torch.uint8)
-        else:
-            wsf_packed = w.fprop_scale(sf_pad_byte=sf_pad_byte)
+        if w_q_fp8 is not None and w_sf_e8 is not None:
             w_bf16 = dequant_dense_3d_bf16(
-                w.qdata, wsf_packed, quant_dim=-1, out_dtype=torch.bfloat16, _boundary_flag=flag_w
+                w_q_fp8, w_sf_e8, quant_dim=-1, out_dtype=torch.bfloat16, _boundary_flag=flag_w, _flag_trusted=True
             )
             b_kind = 1
-            b_src, neg_b_q = _prep_e4m3_for_dequant(w.qdata)
-            wsf_6d = _as_e8m0(wsf_packed).unsqueeze(0) if wsf_packed.ndim == 5 else _as_e8m0(wsf_packed)
+            b_src, neg_b_q = _prep_e4m3_for_dequant(w_q_fp8)
+            wsf_e8 = w_sf_e8
+            if wsf_e8.ndim in (2, 3):
+                wsf_e8 = pack_sf_128x4(wsf_e8)
+            wsf_6d = wsf_e8.unsqueeze(0) if wsf_e8.ndim == 5 else wsf_e8
             b_sf_src = (wsf_6d if wsf_6d.is_contiguous() else wsf_6d.contiguous()).view(torch.uint8)
             rn_b = _ceil_div(n, SF_TILE_M)
             rk_b = rk_a
-    else:
-        b_src = _to_contiguous_resolved(w)
-        w_bf16 = quant_dequant_1x32_row_bf16(b_src, _boundary_flag=flag_w)
-        b_kind = 3
+        elif is_weight_container:
+            if w.tile_scales is not None:
+                w_bf16 = dequant_weight_32x32_bf16(
+                    w.qdata, w.tile_scales, out_dtype=torch.bfloat16, _boundary_flag=flag_w, _flag_trusted=True
+                )
+                b_kind = 0
+                b_src, neg_b_q = _prep_e4m3_for_dequant(w.qdata)
+                b_sf_src = _as_e8m0(w.tile_scales).contiguous().view(torch.uint8)
+            else:
+                wsf_packed = w.fprop_scale(sf_pad_byte=sf_pad_byte)
+                w_bf16 = dequant_dense_3d_bf16(
+                    w.qdata, wsf_packed, quant_dim=-1, out_dtype=torch.bfloat16, _boundary_flag=flag_w, _flag_trusted=True
+                )
+                b_kind = 1
+                b_src, neg_b_q = _prep_e4m3_for_dequant(w.qdata)
+                wsf_6d = _as_e8m0(wsf_packed).unsqueeze(0) if wsf_packed.ndim == 5 else _as_e8m0(wsf_packed)
+                b_sf_src = (wsf_6d if wsf_6d.is_contiguous() else wsf_6d.contiguous()).view(torch.uint8)
+                rn_b = _ceil_div(n, SF_TILE_M)
+                rk_b = rk_a
+        else:
+            b_src = _to_contiguous_resolved(w)
+            w_bf16 = quant_dequant_1x32_row_bf16(b_src, _boundary_flag=flag_w, _flag_trusted=True)
+            b_kind = 3
 
-    with _trust_validated_cu(cu_i32, total_m):
-        _sm90_bf16_grouped_varlen_m(
-            a_bf16, w_bf16, cu_i32, b_is_nk=True, out_dtype=res_c.dtype, out=res_c
+        with _trust_validated_cu(cu_i32, total_m):
+            _sm90_bf16_grouped_varlen_m(
+                a_bf16, w_bf16, cu_i32, b_is_nk=True, out_dtype=res_c.dtype, out=res_c
+            )
+        _run_block_scaled_fallback_varlen_m(
+            res_c,
+            a=a_q_c,
+            a_aux=a_sf_u8,
+            b=b_src,
+            b_sf=b_sf_src,
+            cu_i32=cu_i32,
+            flag_a=flag_a,
+            flag_b=flag_w,
+            total_m=total_m,
+            n_out=n,
+            k_dim=k,
+            num_experts=num_experts,
+            rk_a=rk_a,
+            rn_b=rn_b,
+            rk_b=rk_b,
+            a_kind=0,
+            b_kind=b_kind,
+            b_is_nk=True,
+            negate_a_q=neg_a_q,
+            negate_b_q=neg_b_q,
+            _mark_out=False,
+            _inputs_ready=True,
         )
-    _run_block_scaled_fallback_varlen_m(
-        res_c,
-        a=a_q_c,
-        a_aux=a_sf_u8,
-        b=b_src,
-        b_sf=b_sf_src,
-        cu_i32=cu_i32,
-        flag_a=flag_a,
-        flag_b=flag_w,
-        total_m=total_m,
-        n_out=n,
-        k_dim=k,
-        num_experts=num_experts,
-        rk_a=rk_a,
-        rn_b=rn_b,
-        rk_b=rk_b,
-        a_kind=0,
-        b_kind=b_kind,
-        b_is_nk=True,
-        negate_a_q=neg_a_q,
-        negate_b_q=neg_b_q,
-    )
     if need_work:
         res.copy_(res_c)
-        _record_graph_mutated_tensor(res)
+    _record_graph_mutated_tensor(res)
     return res
 
 
@@ -6364,74 +7249,79 @@ def sm90_mxfp8_grouped_gemm_dgrad(
     flags = _alloc_boundary_flag(dev, 2)
     flag_a, flag_w = flags[0:1], flags[1:2]
 
-    with _trust_validated_cu(cu_i32, total_m, max_sf_tiles=dy_sf_tiles):
-        dy_bf16 = dequant_varlen_m_bf16(
-            dy_q_fp8, dy_sf_e8, cu_i32, out_dtype=torch.bfloat16, _boundary_flag=flag_a
-        )
-
-    sf_k = n_fwd // MXFP8_BLOCK_SIZE
-    rk_a = _ceil_div(sf_k, SF_TILE_K)
-    dy_q_c, neg_a_q = _prep_e4m3_for_dequant(dy_q_fp8)
-    dy_sf_u8 = (dy_sf_6d if dy_sf_6d.is_contiguous() else dy_sf_6d.contiguous()).view(torch.uint8)
-
-    b_kind = 3
-    b_src: Tensor
-    b_sf_src: Optional[Tensor] = None
-    neg_b_q = False
-    rn_b = 0
-    rk_b = 0
-
-    if is_weight_container:
-        if w.tile_scales is not None:
-            w_bf16 = dequant_weight_32x32_bf16(w.qdata, w.tile_scales, out_dtype=torch.bfloat16, _boundary_flag=flag_w)
-            b_kind = 0
-            b_src, neg_b_q = _prep_e4m3_for_dequant(w.qdata)
-            b_sf_src = _as_e8m0(w.tile_scales).contiguous().view(torch.uint8)
-        else:
-            wsf_packed = w.dgrad_scale(sf_pad_byte=sf_pad_byte)
-            w_bf16 = dequant_dense_3d_bf16(
-                w.qdata, wsf_packed, quant_dim=-2, out_dtype=torch.bfloat16, _boundary_flag=flag_w
+    with _suppress_internal_capture_recording():
+        with _trust_validated_cu(cu_i32, total_m, max_sf_tiles=dy_sf_tiles):
+            dy_bf16 = dequant_varlen_m_bf16(
+                dy_q_fp8, dy_sf_e8, cu_i32, out_dtype=torch.bfloat16, _boundary_flag=flag_a, _flag_trusted=True
             )
-            b_kind = 1
-            b_src, neg_b_q = _prep_e4m3_for_dequant(w.qdata)
-            wsf_6d = _as_e8m0(wsf_packed).unsqueeze(0) if wsf_packed.ndim == 5 else _as_e8m0(wsf_packed)
-            b_sf_src = (wsf_6d if wsf_6d.is_contiguous() else wsf_6d.contiguous()).view(torch.uint8)
-            rn_b = _ceil_div(k_fwd, SF_TILE_M)
-            rk_b = rk_a
-    else:
-        b_src = _to_contiguous_resolved(w)
-        w_bf16 = quant_dequant_1x32_col_bf16(b_src, _boundary_flag=flag_w)
-        b_kind = 3
 
-    with _trust_validated_cu(cu_i32, total_m):
-        _sm90_bf16_grouped_varlen_m(
-            dy_bf16, w_bf16, cu_i32, b_is_nk=False, out_dtype=res_c.dtype, out=res_c
+        sf_k = n_fwd // MXFP8_BLOCK_SIZE
+        rk_a = _ceil_div(sf_k, SF_TILE_K)
+        dy_q_c, neg_a_q = _prep_e4m3_for_dequant(dy_q_fp8)
+        dy_sf_u8 = (dy_sf_6d if dy_sf_6d.is_contiguous() else dy_sf_6d.contiguous()).view(torch.uint8)
+
+        b_kind = 3
+        b_src: Tensor
+        b_sf_src: Optional[Tensor] = None
+        neg_b_q = False
+        rn_b = 0
+        rk_b = 0
+
+        if is_weight_container:
+            if w.tile_scales is not None:
+                w_bf16 = dequant_weight_32x32_bf16(
+                    w.qdata, w.tile_scales, out_dtype=torch.bfloat16, _boundary_flag=flag_w, _flag_trusted=True
+                )
+                b_kind = 0
+                b_src, neg_b_q = _prep_e4m3_for_dequant(w.qdata)
+                b_sf_src = _as_e8m0(w.tile_scales).contiguous().view(torch.uint8)
+            else:
+                wsf_packed = w.dgrad_scale(sf_pad_byte=sf_pad_byte)
+                w_bf16 = dequant_dense_3d_bf16(
+                    w.qdata, wsf_packed, quant_dim=-2, out_dtype=torch.bfloat16, _boundary_flag=flag_w, _flag_trusted=True
+                )
+                b_kind = 1
+                b_src, neg_b_q = _prep_e4m3_for_dequant(w.qdata)
+                wsf_6d = _as_e8m0(wsf_packed).unsqueeze(0) if wsf_packed.ndim == 5 else _as_e8m0(wsf_packed)
+                b_sf_src = (wsf_6d if wsf_6d.is_contiguous() else wsf_6d.contiguous()).view(torch.uint8)
+                rn_b = _ceil_div(k_fwd, SF_TILE_M)
+                rk_b = rk_a
+        else:
+            b_src = _to_contiguous_resolved(w)
+            w_bf16 = quant_dequant_1x32_col_bf16(b_src, _boundary_flag=flag_w, _flag_trusted=True)
+            b_kind = 3
+
+        with _trust_validated_cu(cu_i32, total_m):
+            _sm90_bf16_grouped_varlen_m(
+                dy_bf16, w_bf16, cu_i32, b_is_nk=False, out_dtype=res_c.dtype, out=res_c
+            )
+        _run_block_scaled_fallback_varlen_m(
+            res_c,
+            a=dy_q_c,
+            a_aux=dy_sf_u8,
+            b=b_src,
+            b_sf=b_sf_src,
+            cu_i32=cu_i32,
+            flag_a=flag_a,
+            flag_b=flag_w,
+            total_m=total_m,
+            n_out=k_fwd,
+            k_dim=n_fwd,
+            num_experts=num_experts,
+            rk_a=rk_a,
+            rn_b=rn_b,
+            rk_b=rk_b,
+            a_kind=0,
+            b_kind=b_kind,
+            b_is_nk=False,
+            negate_a_q=neg_a_q,
+            negate_b_q=neg_b_q,
+            _mark_out=False,
+            _inputs_ready=True,
         )
-    _run_block_scaled_fallback_varlen_m(
-        res_c,
-        a=dy_q_c,
-        a_aux=dy_sf_u8,
-        b=b_src,
-        b_sf=b_sf_src,
-        cu_i32=cu_i32,
-        flag_a=flag_a,
-        flag_b=flag_w,
-        total_m=total_m,
-        n_out=k_fwd,
-        k_dim=n_fwd,
-        num_experts=num_experts,
-        rk_a=rk_a,
-        rn_b=rn_b,
-        rk_b=rk_b,
-        a_kind=0,
-        b_kind=b_kind,
-        b_is_nk=False,
-        negate_a_q=neg_a_q,
-        negate_b_q=neg_b_q,
-    )
     if need_work:
         res.copy_(res_c)
-        _record_graph_mutated_tensor(res)
+    _record_graph_mutated_tensor(res)
     return res
 
 
@@ -6573,53 +7463,57 @@ def sm90_mxfp8_grouped_gemm_wgrad(
     flags = _alloc_boundary_flag(dev, 2)
     flag_a, flag_b = flags[0:1], flags[1:2]
 
-    with _trust_validated_cu(cu_i32, total_k, max_sf_tiles=min(tiles_a, tiles_b)):
-        a_row_bf16 = dequant_varlen_k_bf16(
-            qa_fp8, a_sf_e8, cu_i32, out_dtype=torch.bfloat16, _boundary_flag=flag_a
-        )
-        b_row_bf16 = dequant_varlen_k_bf16(
-            qb_fp8, b_sf_e8, cu_i32, out_dtype=torch.bfloat16, _boundary_flag=flag_b
-        )
-    if add_to_output:
-        assert work is not None
-        # Prevent fast BF16 add_inplace from polluting `work` with Inf/NaN when either operand hit boundary.
-        _zero_pair_if_flag(a_row_bf16, b_row_bf16, flag_a, flag_b)
+    with _suppress_internal_capture_recording():
+        with _trust_validated_cu(cu_i32, total_k, max_sf_tiles=min(tiles_a, tiles_b)):
+            a_row_bf16 = dequant_varlen_k_bf16(
+                qa_fp8, a_sf_e8, cu_i32, out_dtype=torch.bfloat16, _boundary_flag=flag_a, _flag_trusted=True
+            )
+            b_row_bf16 = dequant_varlen_k_bf16(
+                qb_fp8, b_sf_e8, cu_i32, out_dtype=torch.bfloat16, _boundary_flag=flag_b, _flag_trusted=True
+            )
+        if add_to_output:
+            assert work is not None
+            # Prevent fast BF16 add_inplace from polluting `work` with Inf/NaN when either operand hit boundary.
+            _zero_pair_if_flag(a_row_bf16, b_row_bf16, flag_a, flag_b)
 
-    with _trust_validated_cu(cu_i32, total_k):
-        res_target = _sm90_bf16_grouped_varlen_k(
-            a_row_bf16,
-            b_row_bf16,
-            cu_i32,
-            out_dtype=(work.dtype if work is not None else eff_dtype),
-            out=work,
+        with _trust_validated_cu(cu_i32, total_k):
+            res_target = _sm90_bf16_grouped_varlen_k(
+                a_row_bf16,
+                b_row_bf16,
+                cu_i32,
+                out_dtype=(work.dtype if work is not None else eff_dtype),
+                out=work,
+                add_to_output=add_to_output,
+            )
+        _run_block_scaled_fallback_varlen_k(
+            res_target,
+            a=qa_row,
+            a_aux=asf_u8,
+            b=qb_row,
+            b_aux=bsf_u8,
+            cu_i32=cu_i32,
+            flag_a=flag_a,
+            flag_b=flag_b,
+            total_k=total_k,
+            m_out=m_out,
+            n_out=n_out,
+            num_experts=num_experts,
+            total_tiles_a=int(asf_u8.shape[2]),
+            total_tiles_b=int(bsf_u8.shape[2]),
+            a_kind=0,
+            b_kind=0,
+            negate_a_q=neg_a,
+            negate_b_q=neg_b,
             add_to_output=add_to_output,
+            _mark_out=False,
+            _inputs_ready=True,
         )
-    _run_block_scaled_fallback_varlen_k(
-        res_target,
-        a=qa_row,
-        a_aux=asf_u8,
-        b=qb_row,
-        b_aux=bsf_u8,
-        cu_i32=cu_i32,
-        flag_a=flag_a,
-        flag_b=flag_b,
-        total_k=total_k,
-        m_out=m_out,
-        n_out=n_out,
-        num_experts=num_experts,
-        total_tiles_a=int(asf_u8.shape[2]),
-        total_tiles_b=int(bsf_u8.shape[2]),
-        a_kind=0,
-        b_kind=0,
-        negate_a_q=neg_a,
-        negate_b_q=neg_b,
-        add_to_output=add_to_output,
-    )
     if need_work:
         assert out is not None
         out.copy_(res_target)
         _record_graph_mutated_tensor(out)
         return out
+    _record_graph_mutated_tensor(res_target)
     return res_target
 
 
@@ -6715,44 +7609,53 @@ def sm90_mxfp8_grouped_gemm_wgrad_hp(
 
     flags = _alloc_boundary_flag(dev, 2)
     flag_a, flag_b = flags[0:1], flags[1:2]
-    with _trust_validated_cu(cu_i32, total_k):
-        a_row_bf16 = quant_dequant_varlen_k_bf16(lhs_rows, cu_i32, _boundary_flag=flag_a)
-        b_row_bf16 = quant_dequant_varlen_k_bf16(rhs_rows, cu_i32, _boundary_flag=flag_b)
-    if add_to_output:
-        assert work is not None
-        _zero_pair_if_flag(a_row_bf16, b_row_bf16, flag_a, flag_b)
+    with _suppress_internal_capture_recording():
+        cu_blks = _compute_varlen_k_cu_blks_i32(cu_i32) if num_experts > 1 else None
+        with _trust_validated_cu(cu_i32, total_k):
+            a_row_bf16 = quant_dequant_varlen_k_bf16(
+                lhs_rows, cu_i32, _boundary_flag=flag_a, _flag_trusted=True, _cu_blks=cu_blks
+            )
+            b_row_bf16 = quant_dequant_varlen_k_bf16(
+                rhs_rows, cu_i32, _boundary_flag=flag_b, _flag_trusted=True, _cu_blks=cu_blks
+            )
+        if add_to_output:
+            assert work is not None
+            _zero_pair_if_flag(a_row_bf16, b_row_bf16, flag_a, flag_b)
 
-    with _trust_validated_cu(cu_i32, total_k):
-        res_target = _sm90_bf16_grouped_varlen_k(
-            a_row_bf16,
-            b_row_bf16,
-            cu_i32,
-            out_dtype=(work.dtype if work is not None else eff_dtype),
-            out=work,
+        with _trust_validated_cu(cu_i32, total_k):
+            res_target = _sm90_bf16_grouped_varlen_k(
+                a_row_bf16,
+                b_row_bf16,
+                cu_i32,
+                out_dtype=(work.dtype if work is not None else eff_dtype),
+                out=work,
+                add_to_output=add_to_output,
+            )
+        _run_block_scaled_fallback_varlen_k(
+            res_target,
+            a=lhs_rows,
+            a_aux=None,
+            b=rhs_rows,
+            b_aux=None,
+            cu_i32=cu_i32,
+            flag_a=flag_a,
+            flag_b=flag_b,
+            total_k=total_k,
+            m_out=m_out,
+            n_out=n_out,
+            num_experts=num_experts,
+            a_kind=1,
+            b_kind=1,
             add_to_output=add_to_output,
+            _mark_out=False,
+            _inputs_ready=True,
         )
-    _run_block_scaled_fallback_varlen_k(
-        res_target,
-        a=lhs_rows,
-        a_aux=None,
-        b=rhs_rows,
-        b_aux=None,
-        cu_i32=cu_i32,
-        flag_a=flag_a,
-        flag_b=flag_b,
-        total_k=total_k,
-        m_out=m_out,
-        n_out=n_out,
-        num_experts=num_experts,
-        a_kind=1,
-        b_kind=1,
-        add_to_output=add_to_output,
-    )
     if need_work:
         assert out is not None
         out.copy_(res_target)
         _record_graph_mutated_tensor(out)
         return out
+    _record_graph_mutated_tensor(res_target)
     return res_target
 
 
@@ -6762,16 +7665,95 @@ def sm90_mxfp8_grouped_gemm_wgrad_hp(
 
 
 class _ActQdDedupScope:
-    __slots__ = ("slots", "allowed_storages", "closed")
+    __slots__ = ("slots", "allowed_single", "allowed_storages", "closed")
 
-    def __init__(self, allowed_storages: Optional[frozenset[Tuple[int, int]]]) -> None:
+    def __init__(
+        self,
+        allowed_single: Optional[Tuple[int, int]],
+        allowed_storages: Optional[frozenset[Tuple[int, int]]],
+    ) -> None:
         self.slots: Dict[int, Tuple[int, Tuple[Any, ...], Any, Any, int, int, Tensor, Optional[Tensor]]] = {}
+        self.allowed_single = allowed_single
         self.allowed_storages = allowed_storages
         self.closed = False
 
 
-@contextlib.contextmanager
-def sm90_act_qd_dedup_scope(*tensors: Tensor) -> Generator[None, None, None]:
+class _Sm90ActQdDedupScopeCtx:
+    """Lightweight context manager for ``sm90_act_qd_dedup_scope`` (zero generator overhead)."""
+
+    __slots__ = ("_tensors", "_scope", "_stack")
+
+    def __init__(self, tensors: Tuple[Tensor, ...]) -> None:
+        self._tensors = tensors
+        self._scope: Optional[_ActQdDedupScope] = None
+        self._stack: Optional[List[_ActQdDedupScope]] = None
+
+    def __enter__(self) -> None:
+        tensors = self._tensors
+        allowed_single: Optional[Tuple[int, int]] = None
+        allowed: Optional[frozenset[Tuple[int, int]]] = None
+        n_t = len(tensors)
+        if n_t == 1:
+            t = tensors[0]
+            if isinstance(t, Tensor) and t.is_cuda:
+                try:
+                    st = t.untyped_storage()
+                    nb = int(st.nbytes())
+                    if nb > 0:
+                        allowed_single = (int(st.data_ptr()), nb)
+                except Exception:
+                    pass
+            if allowed_single is None:
+                allowed = frozenset()
+        elif n_t > 1:
+            pairs = []
+            for t in tensors:
+                if isinstance(t, Tensor) and t.is_cuda:
+                    try:
+                        st = t.untyped_storage()
+                        nb = int(st.nbytes())
+                        if nb > 0:
+                            pairs.append((int(st.data_ptr()), nb))
+                    except Exception:
+                        pass
+            allowed = frozenset(pairs)
+        scope = _ActQdDedupScope(allowed_single, allowed)
+        stack = getattr(_SM90_ACT_QD_TLS, "scopes", None)
+        if stack is None:
+            stack = []
+            _SM90_ACT_QD_TLS.scopes = stack
+        self._scope = scope
+        self._stack = stack
+        try:
+            with _SM90_ACT_QD_LOCK:
+                _SM90_ACT_QD_ACTIVE_SCOPES.add(scope)
+            stack.append(scope)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        scope = self._scope
+        stack = self._stack
+        self._scope = None
+        self._stack = None
+        if scope is None:
+            return
+        if stack is not None:
+            if stack and stack[-1] is scope:
+                stack.pop()
+            else:
+                for i in range(len(stack) - 1, -1, -1):
+                    if stack[i] is scope:
+                        stack.pop(i)
+                        break
+        with _SM90_ACT_QD_LOCK:
+            scope.closed = True
+            scope.slots.clear()
+            _SM90_ACT_QD_ACTIVE_SCOPES.discard(scope)
+
+
+def sm90_act_qd_dedup_scope(*tensors: Tensor) -> _Sm90ActQdDedupScopeCtx:
     """Scope E=1 dense activation quant-dequant deduplication strictly to sibling projections.
 
     Outside this scope, ``_quant_dequant_e1_row_dedup`` never caches or reads cached GPU tensors.
@@ -6787,38 +7769,7 @@ def sm90_act_qd_dedup_scope(*tensors: Tensor) -> Generator[None, None, None]:
     deduplicated inside the scope. All cached entries are released immediately on scope exit
     (normal return, exception, or ``KeyboardInterrupt``).
     """
-    allowed: Optional[frozenset[Tuple[int, int]]] = None
-    if tensors:
-        pairs = []
-        for t in tensors:
-            if isinstance(t, Tensor) and t.is_cuda:
-                try:
-                    st = t.untyped_storage()
-                    nb = int(st.nbytes())
-                    if nb > 0:
-                        pairs.append((int(st.data_ptr()), nb))
-                except Exception:
-                    pass
-        allowed = frozenset(pairs)
-    scope = _ActQdDedupScope(allowed)
-    stack = getattr(_SM90_ACT_QD_TLS, "scopes", None)
-    if stack is None:
-        stack = []
-        _SM90_ACT_QD_TLS.scopes = stack
-    try:
-        with _SM90_ACT_QD_LOCK:
-            _SM90_ACT_QD_ACTIVE_SCOPES.add(scope)
-        stack.append(scope)
-        yield
-    finally:
-        for i in range(len(stack) - 1, -1, -1):
-            if stack[i] is scope:
-                stack.pop(i)
-                break
-        with _SM90_ACT_QD_LOCK:
-            scope.closed = True
-            scope.slots.clear()
-            _SM90_ACT_QD_ACTIVE_SCOPES.discard(scope)
+    return _Sm90ActQdDedupScopeCtx(tensors)
 
 
 def clear_sm90_act_qd_cache() -> None:
@@ -6848,6 +7799,10 @@ def _cleanup_sm90_act_qd_cache_at_exit() -> None:
                 had_entries = True
             state["graph_records"].clear()
             state["active_by_dev"].clear()
+            state["active_tokens"].clear()
+            state["graph_token"].clear()
+            state["zero_storages"].clear()
+    _TRITON_FAST_CACHE.clear()
     if had_entries and torch.cuda.is_available() and torch.cuda.is_initialized():
         try:
             torch.cuda.empty_cache()
@@ -6861,133 +7816,161 @@ def _install_cuda_graph_replay_hooks() -> None:
     cg_cls = getattr(torch.cuda, "CUDAGraph", None)
     if cg_cls is None:
         return
-    state = getattr(cg_cls, "_xllm_sm90_replay_state", None)
-    if state is None:
-        orig_begin = getattr(cg_cls, "capture_begin", None)
-        orig_end = getattr(cg_cls, "capture_end", None)
-        orig_replay = getattr(cg_cls, "replay", None)
-        orig_reset = getattr(cg_cls, "reset", None)
-        if not (callable(orig_begin) and callable(orig_end) and callable(orig_replay)):
-            return
+    install_lock = torch.cuda.__dict__.setdefault("_xllm_sm90_install_lock", threading.RLock())
+    with install_lock:
+        state = getattr(cg_cls, "_xllm_sm90_replay_state", None)
+        if state is None:
+            orig_begin = getattr(cg_cls, "capture_begin", None)
+            orig_end = getattr(cg_cls, "capture_end", None)
+            orig_replay = getattr(cg_cls, "replay", None)
+            orig_reset = getattr(cg_cls, "reset", None)
+            if not (callable(orig_begin) and callable(orig_end) and callable(orig_replay)):
+                return
 
-        state = {
-            "lock": threading.RLock(),
-            "tls": threading.local(),
-            "active_by_dev": {},
-            "graph_records": {},
-            "clear_callbacks": weakref.WeakSet(),
-        }
+            state = {
+                "lock": threading.RLock(),
+                "tls": threading.local(),
+                "active_by_dev": {},
+                "active_tokens": set(),
+                "graph_token": {},
+                "next_token": 0,
+                "zero_storages": {},
+                "graph_records": {},
+                "clear_callbacks": weakref.WeakSet(),
+            }
 
-        def _evict_record(gid: int, ref: Any) -> None:
-            with state["lock"]:
-                entry = state["graph_records"].get(gid)
-                if entry is not None and entry[0] is ref:
-                    state["graph_records"].pop(gid, None)
+            def _evict_record(gid: int, ref: Any) -> None:
+                with state["lock"]:
+                    entry = state["graph_records"].get(gid)
+                    if entry is not None and entry[0] is ref:
+                        state["graph_records"].pop(gid, None)
 
-        def _clear_all_subscribers() -> None:
-            with state["lock"]:
-                cbs = list(state["clear_callbacks"])
-            for cb in cbs:
-                try:
-                    cb()
-                except Exception:
-                    pass
-
-        def _bump_graph_targets(graph_obj: Any) -> None:
-            gid = id(graph_obj)
-            with state["lock"]:
-                entry = state["graph_records"].get(gid)
-                if entry is None:
-                    return
-                g_ref, bump_views, _ = entry
-                if g_ref() is not graph_obj:
-                    state["graph_records"].pop(gid, None)
-                    return
-                views_snapshot = list(bump_views)
-            with torch.inference_mode(False), torch.no_grad():
-                for bv in views_snapshot:
+            def _clear_all_subscribers() -> None:
+                with state["lock"]:
+                    cbs = list(state["clear_callbacks"])
+                for cb in cbs:
                     try:
-                        bv.zero_()
+                        cb()
                     except Exception:
                         pass
 
-        def _wrapped_capture_begin(self, *args: Any, **kwargs: Any):
-            ret = orig_begin(self, *args, **kwargs)
-            cur_dev = torch.cuda.current_device()
-            cur_stream = int(torch.cuda.current_stream(cur_dev).cuda_stream)
-            stack = getattr(state["tls"], "stack", None)
-            if stack is None:
-                stack = []
-                state["tls"].stack = stack
-            stack.append((self, cur_dev, cur_stream))
-            gid = id(self)
-            try:
-                g_ref = weakref.ref(self, lambda r, k=gid: _evict_record(k, r))
-            except TypeError:
-                g_ref = None
-            with state["lock"]:
-                dev_list = state["active_by_dev"].setdefault(cur_dev, [])
-                dev_list.append(self)
-                if g_ref is not None:
-                    state["graph_records"][gid] = (g_ref, [], {})
-            return ret
-
-        def _wrapped_capture_end(self, *args: Any, **kwargs: Any):
-            try:
-                return orig_end(self, *args, **kwargs)
-            finally:
-                removed_dev: Optional[int] = None
-                stack = getattr(state["tls"], "stack", None)
-                if stack:
-                    for i in range(len(stack) - 1, -1, -1):
-                        if stack[i][0] is self:
-                            removed_dev = stack[i][1]
-                            stack.pop(i)
-                            break
-                with state["lock"]:
-                    if removed_dev is not None:
-                        dev_list = state["active_by_dev"].get(removed_dev)
-                        if dev_list:
-                            for i in range(len(dev_list) - 1, -1, -1):
-                                if dev_list[i] is self:
-                                    dev_list.pop(i)
-                                    break
-                            if not dev_list:
-                                state["active_by_dev"].pop(removed_dev, None)
-                    else:
-                        for d_key, dev_list in list(state["active_by_dev"].items()):
-                            for i in range(len(dev_list) - 1, -1, -1):
-                                if dev_list[i] is self:
-                                    dev_list.pop(i)
-                            if not dev_list:
-                                state["active_by_dev"].pop(d_key, None)
-
-        def _wrapped_replay(self, *args: Any, **kwargs: Any):
-            _clear_all_subscribers()
-            ret = orig_replay(self, *args, **kwargs)
-            _clear_all_subscribers()
-            _bump_graph_targets(self)
-            return ret
-
-        cg_cls.capture_begin = _wrapped_capture_begin  # type: ignore[method-assign]
-        cg_cls.capture_end = _wrapped_capture_end  # type: ignore[method-assign]
-        cg_cls.replay = _wrapped_replay  # type: ignore[method-assign]
-        if callable(orig_reset):
-            def _wrapped_reset(self, *args: Any, **kwargs: Any):
-                gid = id(self)
+            def _bump_graph_targets(graph_obj: Any) -> None:
+                gid = id(graph_obj)
                 with state["lock"]:
                     entry = state["graph_records"].get(gid)
-                    if entry is not None and entry[0]() is self:
+                    if entry is None:
+                        return
+                    g_ref, bump_views, _ = entry
+                    if g_ref() is not graph_obj:
                         state["graph_records"].pop(gid, None)
-                return orig_reset(self, *args, **kwargs)
+                        return
+                    views_snapshot = list(bump_views)
+                with torch.inference_mode(False), torch.no_grad():
+                    for bv in views_snapshot:
+                        try:
+                            bv.zero_()
+                        except Exception:
+                            pass
 
-            cg_cls.reset = _wrapped_reset  # type: ignore[method-assign]
-        cg_cls._xllm_sm90_replay_state = state  # type: ignore[attr-defined]
-        cg_cls._xllm_sm90_replay_hooked = True  # type: ignore[attr-defined]
+            def _wrapped_capture_begin(self, *args: Any, **kwargs: Any):
+                # Pre-allocate a shared 0-byte UntypedStorage per device BEFORE entering graph capture
+                # so captured version-bump handles pin 0 GPU bytes of discarded capture temporaries.
+                pre_dev = torch.cuda.current_device()
+                with state["lock"]:
+                    has_zero = pre_dev in state["zero_storages"]
+                if not has_zero:
+                    with torch.inference_mode(False), torch.no_grad():
+                        zero_st = torch.empty(
+                            (0,), dtype=torch.uint8, device=torch.device("cuda", pre_dev)
+                        ).untyped_storage()
+                    with state["lock"]:
+                        state["zero_storages"].setdefault(pre_dev, zero_st)
+                ret = orig_begin(self, *args, **kwargs)
+                cur_dev = torch.cuda.current_device()
+                cur_stream = int(torch.cuda.current_stream(cur_dev).cuda_stream)
+                gid = id(self)
+                try:
+                    g_ref = weakref.ref(self, lambda r, k=gid: _evict_record(k, r))
+                except TypeError:
+                    g_ref = None
+                with state["lock"]:
+                    state["next_token"] += 1
+                    cap_token = state["next_token"]
+                    state["active_tokens"].add(cap_token)
+                    state["graph_token"][gid] = cap_token
+                    dev_list = state["active_by_dev"].setdefault(cur_dev, [])
+                    dev_list.append((self, cur_stream, cap_token))
+                    if g_ref is not None:
+                        state["graph_records"][gid] = (g_ref, [], {})
+                stack = getattr(state["tls"], "stack", None)
+                if stack is None:
+                    stack = []
+                    state["tls"].stack = stack
+                stack.append((self, cur_dev, cur_stream, cap_token))
+                return ret
 
-    with state["lock"]:
-        state["clear_callbacks"].add(clear_sm90_act_qd_cache)
-    _CG_REPLAY_STATE = state
+            def _wrapped_capture_end(self, *args: Any, **kwargs: Any):
+                try:
+                    return orig_end(self, *args, **kwargs)
+                finally:
+                    gid = id(self)
+                    removed_dev: Optional[int] = None
+                    stack = getattr(state["tls"], "stack", None)
+                    if stack:
+                        for i in range(len(stack) - 1, -1, -1):
+                            if stack[i][0] is self:
+                                removed_dev = stack[i][1]
+                                stack.pop(i)
+                                break
+                    with state["lock"]:
+                        tok = state["graph_token"].pop(gid, None)
+                        if tok is not None:
+                            state["active_tokens"].discard(tok)
+                        if removed_dev is not None:
+                            dev_list = state["active_by_dev"].get(removed_dev)
+                            if dev_list:
+                                for i in range(len(dev_list) - 1, -1, -1):
+                                    if dev_list[i][0] is self:
+                                        state["active_tokens"].discard(dev_list[i][2])
+                                        dev_list.pop(i)
+                                        break
+                                if not dev_list:
+                                    state["active_by_dev"].pop(removed_dev, None)
+                        else:
+                            for d_key, dev_list in list(state["active_by_dev"].items()):
+                                for i in range(len(dev_list) - 1, -1, -1):
+                                    if dev_list[i][0] is self:
+                                        state["active_tokens"].discard(dev_list[i][2])
+                                        dev_list.pop(i)
+                                if not dev_list:
+                                    state["active_by_dev"].pop(d_key, None)
+
+            def _wrapped_replay(self, *args: Any, **kwargs: Any):
+                _clear_all_subscribers()
+                ret = orig_replay(self, *args, **kwargs)
+                _clear_all_subscribers()
+                _bump_graph_targets(self)
+                return ret
+
+            cg_cls.capture_begin = _wrapped_capture_begin  # type: ignore[method-assign]
+            cg_cls.capture_end = _wrapped_capture_end  # type: ignore[method-assign]
+            cg_cls.replay = _wrapped_replay  # type: ignore[method-assign]
+            if callable(orig_reset):
+                def _wrapped_reset(self, *args: Any, **kwargs: Any):
+                    gid = id(self)
+                    with state["lock"]:
+                        entry = state["graph_records"].get(gid)
+                        if entry is not None and entry[0]() is self:
+                            state["graph_records"].pop(gid, None)
+                    return orig_reset(self, *args, **kwargs)
+
+                cg_cls.reset = _wrapped_reset  # type: ignore[method-assign]
+            cg_cls._xllm_sm90_replay_state = state  # type: ignore[attr-defined]
+            cg_cls._xllm_sm90_replay_hooked = True  # type: ignore[attr-defined]
+
+        with state["lock"]:
+            state["clear_callbacks"].add(clear_sm90_act_qd_cache)
+        _CG_REPLAY_STATE = state
 
 
 _install_cuda_graph_replay_hooks()
@@ -7007,6 +7990,10 @@ def _quant_dequant_e1_row_dedup(
     owner_hint: Optional[Tensor] = None,
     *,
     return_boundary_flag: bool = False,
+    flag_slot: Optional[Tensor] = None,
+    _flag_trusted: bool = False,
+    _trusted: bool = False,
+    _dev_ready: bool = False,
 ) -> Any:
     """Scoped 1-slot per-device weakref-guarded dedup for ``quant_dequant_1x32_row_bf16(x_c)``.
 
@@ -7017,11 +8004,29 @@ def _quant_dequant_e1_row_dedup(
     """
     global _SM90_ACT_QD_NEXT_ID
 
+    if not _SM90_ACT_QD_ACTIVE_SCOPES:
+        if return_boundary_flag:
+            flag = flag_slot if flag_slot is not None else _alloc_boundary_flag(x_c.device)
+            return quant_dequant_1x32_row_bf16(
+                x_c,
+                _boundary_flag=flag,
+                _flag_trusted=(_flag_trusted or flag_slot is None),
+                _trusted=_trusted,
+                _dev_ready=_dev_ready,
+            ), flag
+        return quant_dequant_1x32_row_bf16(x_c, _trusted=_trusted, _dev_ready=_dev_ready)
+
     def _compute_fresh() -> Any:
         if return_boundary_flag:
-            flag = _alloc_boundary_flag(x_c.device)
-            return quant_dequant_1x32_row_bf16(x_c, _boundary_flag=flag), flag
-        return quant_dequant_1x32_row_bf16(x_c)
+            flag = flag_slot if flag_slot is not None else _alloc_boundary_flag(x_c.device)
+            return quant_dequant_1x32_row_bf16(
+                x_c,
+                _boundary_flag=flag,
+                _flag_trusted=(_flag_trusted or flag_slot is None),
+                _trusted=_trusted,
+                _dev_ready=_dev_ready,
+            ), flag
+        return quant_dequant_1x32_row_bf16(x_c, _trusted=_trusted, _dev_ready=_dev_ready)
 
     stack = getattr(_SM90_ACT_QD_TLS, "scopes", None)
     if not stack:
@@ -7036,42 +8041,53 @@ def _quant_dequant_e1_row_dedup(
         or x_c.is_neg()
         or x_c.is_inference()
         or torch.is_inference_mode_enabled()
-        or _is_cuda_stream_capturing(x_c.device)
+        or _is_cuda_stream_capturing(x_c.device, _dev_ready=_dev_ready)
     ):
         return _compute_fresh()
 
-    dev_key = x_c.device.index if x_c.device.index is not None else torch.cuda.current_device()
-    stream_key = int(torch.cuda.current_stream(x_c.device).cuda_stream)
+    dev_key = x_c.device.index if x_c.device.index is not None else _CUDA_GET_DEVICE()
+    stream_key = (
+        int(_CUDA_GET_RAW_STREAM(dev_key))
+        if callable(_CUDA_GET_RAW_STREAM)
+        else int(torch.cuda.current_stream(x_c.device).cuda_stream)
+    )
 
     raw_owner = x_c._base if x_c._base is not None else x_c
-    if owner_hint is not None:
+    if owner_hint is not None and owner_hint is not raw_owner:
         if owner_hint.is_inference() or owner_hint.is_neg():
             return _compute_fresh()
         hint_base = owner_hint._base if owner_hint._base is not None else owner_hint
-        if hint_base.untyped_storage().data_ptr() == raw_owner.untyped_storage().data_ptr():
+        if hint_base is raw_owner or hint_base.untyped_storage().data_ptr() == raw_owner.untyped_storage().data_ptr():
             owner = hint_base
         else:
             owner = raw_owner
     else:
         owner = raw_owner
 
-    if owner.is_inference() or owner.is_neg():
+    if owner is not x_c and (owner.is_inference() or owner.is_neg()):
         return _compute_fresh()
 
     try:
         storage = x_c.untyped_storage()
-        owner_storage = owner.untyped_storage()
         storage_nbytes = int(storage.nbytes())
-        owner_storage_nbytes = int(owner_storage.nbytes())
-        if storage_nbytes <= 0 or owner_storage_nbytes <= 0:
+        if storage_nbytes <= 0:
             return _compute_fresh()
+        if owner is x_c:
+            owner_storage_nbytes = storage_nbytes
+        else:
+            owner_storage_nbytes = int(owner.untyped_storage().nbytes())
+            if owner_storage_nbytes <= 0:
+                return _compute_fresh()
         storage_ptr = int(storage.data_ptr())
-        if scope.allowed_storages is not None and (storage_ptr, storage_nbytes) not in scope.allowed_storages:
+        if scope.allowed_single is not None:
+            if (storage_ptr, storage_nbytes) != scope.allowed_single:
+                return _compute_fresh()
+        elif scope.allowed_storages is not None and (storage_ptr, storage_nbytes) not in scope.allowed_storages:
             return _compute_fresh()
         data_ptr = int(x_c.data_ptr())
         storage_offset = int(x_c.storage_offset())
         x_ver = int(x_c._version)
-        owner_ver = int(owner._version)
+        owner_ver = x_ver if owner is x_c else int(owner._version)
         hint_ver = int(owner_hint._version) if (owner_hint is not None and owner_hint is not x_c and owner_hint is not owner) else -1
     except Exception:
         return _compute_fresh()
@@ -7107,8 +8123,18 @@ def _quant_dequant_e1_row_dedup(
             ):
                 return (prev_x_hat, prev_flag) if return_boundary_flag else prev_x_hat
 
-    x_flag: Optional[Tensor] = _alloc_boundary_flag(x_c.device) if return_boundary_flag else None
-    x_hat = quant_dequant_1x32_row_bf16(x_c, _boundary_flag=x_flag)
+    x_flag: Optional[Tensor] = (
+        (flag_slot if flag_slot is not None else _alloc_boundary_flag(x_c.device))
+        if return_boundary_flag
+        else None
+    )
+    x_hat = quant_dequant_1x32_row_bf16(
+        x_c,
+        _boundary_flag=x_flag,
+        _flag_trusted=(_flag_trusted or flag_slot is None),
+        _trusted=_trusted,
+        _dev_ready=_dev_ready,
+    )
     try:
         with _SM90_ACT_QD_LOCK:
             if not scope.closed and _SM90_ACT_QD_CLEAR_GEN == clear_gen:
@@ -7140,17 +8166,51 @@ def _quant_dequant_e1_row_dedup(
 # =============================================================================
 
 
-def _mm_with_dtype(a: Tensor, b: Tensor, out_dtype: torch.dtype) -> Tensor:
+def _reduce_grad_to_shape(grad: Tensor, target_shape: Tuple[int, ...]) -> Tensor:
+    """Reduce broadcast upstream gradient to ``target_shape`` matching PyTorch ``AddBackward``."""
+    if tuple(grad.shape) == target_shape:
+        return grad
+    g = grad
+    extra_dims = g.ndim - len(target_shape)
+    reduce_dims = list(range(extra_dims))
+    for i, s in enumerate(target_shape):
+        if s == 1 and int(g.shape[extra_dims + i]) != 1:
+            reduce_dims.append(extra_dims + i)
+    if reduce_dims:
+        g = g.sum(dim=reduce_dims, keepdim=True)
+    return g.reshape(target_shape)
+
+
+def _mm_with_dtype(
+    a: Tensor,
+    b: Tensor,
+    out_dtype: torch.dtype,
+    *,
+    _aligned: bool = False,
+    out: Optional[Tensor] = None,
+) -> Tensor:
     """Execute dense GEMM, keeping fast BF16 cuBLAS for BF16 and exact IEEE FP32 for FP32/FP16."""
-    _require_aligned_tensor("a", a)
-    _require_aligned_tensor("b", b)
+    if not _aligned:
+        _require_aligned_tensor("a", a)
+        _require_aligned_tensor("b", b)
     if out_dtype == torch.bfloat16:
-        with torch.amp.autocast(device_type=a.device.type, enabled=False):
-            res = torch.mm(a, b)
-            _record_graph_mutated_tensor(res)
-            return res
-    y_f32 = _mm_f32_exact(a, b)
-    res = y_f32 if out_dtype == torch.float32 else y_f32.to(out_dtype)
+        dev_type = "cuda" if a.is_cuda else a.device.type
+        if torch.is_autocast_enabled(dev_type):
+            with torch.amp.autocast(device_type=dev_type, enabled=False):
+                res = torch.mm(a, b, out=out) if out is not None else torch.mm(a, b)
+        else:
+            res = torch.mm(a, b, out=out) if out is not None else torch.mm(a, b)
+        _record_graph_mutated_tensor(res)
+        return res
+    if out_dtype == torch.float32:
+        res = _mm_f32_exact(a, b, out=out)
+    else:
+        y_f32 = _mm_f32_exact(a, b)
+        if out is not None:
+            out.copy_(y_f32)
+            res = out
+        else:
+            res = y_f32.to(out_dtype)
     _record_graph_mutated_tensor(res)
     return res
 
@@ -7158,7 +8218,7 @@ def _mm_with_dtype(a: Tensor, b: Tensor, out_dtype: torch.dtype) -> Tensor:
 class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
     """Fused single-pass ``E == 1`` exact MXFP8 linear (``32x32`` or ``1x32`` weights, ``bf16`` backend).
 
-    - Forward: ``quant_dequant_1x32_row_bf16(x)`` (scoped 1-slot dedup) @ ``w_fwd_hat^T``
+    - Forward: ``quant_dequant_1x32_row_bf16(x)`` (scoped 1-slot dedup) @ ``w_fwd_hat^T`` (+ optional ``bias``)
     - Dgrad: ``quant_dequant_1x32_row_bf16(dy)`` @ ``w_dg_hat`` (cached when ``32x32``)
     - Wgrad: ``quant_dequant_1x32_col_bf16(dy)^T`` @ ``quant_dequant_1x32_col_bf16(x)``
     """
@@ -7166,146 +8226,232 @@ class _Sm90Mxfp8LinearFunc(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx,
-        x_2d: Tensor,
+        x_in: Tensor,
         weight: Tensor,
         orig_x: Optional[Tensor],
         use_32x32_weights: bool,
         cache_mxfp8_weights: bool,
+        bias: Optional[Tensor] = None,
     ) -> Tensor:
-        x_c = _to_contiguous_resolved(x_2d)
-        _assert_same_device("x_2d", x_c, "weight", weight)
-        _assert_supported_mxfp8_dtype("x_2d", x_c)
+        _assert_supported_mxfp8_dtype("x", x_in)
         _assert_supported_mxfp8_dtype("weight", weight)
-        x_dtype = x_c.dtype
-        w_in = _to_contiguous_resolved(weight)
-        flag_w = _alloc_boundary_flag(x_c.device)
-        w_hat = (
-            quant_dequant_32x32_bf16(w_in, _boundary_flag=flag_w)
-            if use_32x32_weights
-            else quant_dequant_1x32_row_bf16(w_in, _boundary_flag=flag_w)
-        )
-        x_hat, flag_x = _quant_dequant_e1_row_dedup(x_c, owner_hint=orig_x, return_boundary_flag=True)
+        _assert_same_device("x", x_in, "weight", weight)
+        dev = x_in.device
+        _require_mxfp8_triton_cuda(dev, "_Sm90Mxfp8LinearFunc")
+        if bias is not None:
+            _assert_supported_mxfp8_dtype("bias", bias)
+            _assert_same_device("x", x_in, "bias", bias)
+            _require_aligned_tensor("bias", bias)
+        if x_in.ndim < 1:
+            raise ValueError(f"Expected x.ndim >= 1, got shape {tuple(x_in.shape)}")
+        if weight.ndim != 2:
+            raise ValueError(f"Expected 2D weight, got shape {tuple(weight.shape)}")
+        orig_shape = tuple(x_in.shape)
+        k = int(orig_shape[-1])
+        n = int(weight.shape[0])
+        if k % MXFP8_BLOCK_SIZE != 0 or (use_32x32_weights and n % MXFP8_BLOCK_SIZE != 0):
+            raise ValueError(f"Linear dims ({n}, {k}) must be divisible by {MXFP8_BLOCK_SIZE}")
+        m = int(orig_shape[0]) if x_in.ndim == 2 else int(math.prod(orig_shape[:-1]))
+        x_dtype = x_in.dtype
 
-        y = _mm_with_dtype(x_hat, w_hat.t(), x_dtype)
-        _run_block_scaled_fallback_varlen_m(
-            y,
-            a=x_c,
-            a_aux=None,
-            b=w_in,
-            b_sf=None,
-            cu_i32=None,
-            flag_a=flag_x,
-            flag_b=flag_w,
-            total_m=int(x_c.shape[0]),
-            n_out=int(w_in.shape[0]),
-            k_dim=int(x_c.shape[1]),
-            num_experts=1,
-            a_kind=1,
-            b_kind=(2 if use_32x32_weights else 3),
-            b_is_nk=True,
-        )
+        with _maybe_cuda_device(dev), _suppress_internal_capture_recording():
+            x_c = _to_contiguous_resolved(x_in)
+            x_2d = x_c if x_c.ndim == 2 else x_c.view(m, k)
+            w_in = _to_contiguous_resolved(weight)
+            if cache_mxfp8_weights and use_32x32_weights:
+                w_ver = _safe_tensor_version(weight)
+                can_cache = w_ver >= 0 and not _is_cuda_stream_capturing(dev, _dev_ready=True)
+            else:
+                w_ver = -1
+                can_cache = False
+            if can_cache or _SM90_ACT_QD_ACTIVE_SCOPES:
+                flags = _alloc_boundary_flag(dev, 2)
+                flag_w, flag_x_slot = flags[0:1], flags[1:2]
+            else:
+                flag_w = _alloc_boundary_flag(dev, 1)
+                flag_x_slot = flag_w
+            w_hat = (
+                quant_dequant_32x32_bf16(w_in, _boundary_flag=flag_w, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                if use_32x32_weights
+                else quant_dequant_1x32_row_bf16(w_in, _boundary_flag=flag_w, _flag_trusted=True, _trusted=True, _dev_ready=True)
+            )
+            x_hat, flag_x = _quant_dequant_e1_row_dedup(
+                x_2d,
+                owner_hint=(orig_x if orig_x is not None else x_in),
+                return_boundary_flag=True,
+                flag_slot=flag_x_slot,
+                _flag_trusted=True,
+                _trusted=True,
+                _dev_ready=True,
+            )
 
-        fwd_capturing = _is_cuda_stream_capturing(x_c.device)
-        ctx.save_for_backward(x_c, weight)
+            y_shape = (*orig_shape[:-1], n)
+            if len(y_shape) == 2:
+                y_2d = _mm_with_dtype(x_hat, w_hat.t(), x_dtype, _aligned=True)
+                out = y_2d
+            else:
+                out = torch.empty(y_shape, dtype=x_dtype, device=dev)
+                y_2d = out.view(m, n)
+                _mm_with_dtype(x_hat, w_hat.t(), x_dtype, _aligned=True, out=y_2d)
+            _run_block_scaled_fallback_varlen_m(
+                y_2d,
+                a=x_2d,
+                a_aux=None,
+                b=w_in,
+                b_sf=None,
+                cu_i32=None,
+                flag_a=flag_x,
+                flag_b=flag_w,
+                total_m=m,
+                n_out=n,
+                k_dim=k,
+                num_experts=1,
+                a_kind=1,
+                b_kind=(2 if use_32x32_weights else 3),
+                b_is_nk=True,
+                _mark_out=False,
+                _inputs_ready=True,
+                _dev_ready=True,
+            )
+            del y_2d
+            if bias is not None:
+                out = out + bias
+        _record_graph_mutated_tensor(out)
+
+        ctx.save_for_backward(x_2d, weight)
+        ctx.orig_shape = orig_shape
+        ctx.y_shape = y_shape
         ctx.x_dtype = x_dtype
+        ctx.has_bias = bias is not None
+        ctx.bias_shape = tuple(bias.shape) if bias is not None else ()
+        ctx.bias_dtype = bias.dtype if bias is not None else x_dtype
         ctx.use_32x32_weights = bool(use_32x32_weights)
-        ctx.w_version = _safe_tensor_version(weight)
-        can_cache = cache_mxfp8_weights and use_32x32_weights and not fwd_capturing and ctx.w_version >= 0
+        ctx.w_version = w_ver
         ctx.cached_w_hat = w_hat if can_cache else None
         ctx.cached_w_flag = flag_w if can_cache else None
-        return y
+        return out
 
     @staticmethod
     def backward(ctx, dy: Tensor):
-        x_c, weight = ctx.saved_tensors
+        x_2d, weight = ctx.saved_tensors
+        dev = x_2d.device
         x_dtype = ctx.x_dtype
         w_hat: Optional[Tensor] = ctx.cached_w_hat
         flag_w: Optional[Tensor] = ctx.cached_w_flag
         ctx.cached_w_hat = None
         ctx.cached_w_flag = None
-        if w_hat is not None:
-            if _is_cuda_stream_capturing(x_c.device) or _safe_tensor_version(weight) != ctx.w_version:
-                w_hat = None
-                flag_w = None
 
-        _assert_same_device("x_c", x_c, "dy", dy)
+        _assert_same_device("x", x_2d, "dy", dy)
         _assert_supported_mxfp8_dtype("dy", dy)
         _require_aligned_tensor("dy", dy)
-        dy_c = dy
-        if dy_c.ndim != 2:
-            dy_c = dy_c.reshape(-1, int(dy_c.shape[-1]))
-        dy_c = _to_contiguous_resolved(dy_c)
 
         need_dx = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
-        dy_hat: Optional[Tensor] = None
-        dy_col: Optional[Tensor] = None
-        flag_dy_row: Optional[Tensor] = None
-        flag_dy_col: Optional[Tensor] = None
-        if need_dx:
-            flag_dy_row = _alloc_boundary_flag(x_c.device)
-            dy_hat = quant_dequant_1x32_row_bf16(dy_c, _boundary_flag=flag_dy_row)
-        if need_dw:
-            flag_dy_col = _alloc_boundary_flag(x_c.device)
-            dy_col = quant_dequant_1x32_col_bf16(dy_c, _boundary_flag=flag_dy_col)
+        n_inputs = len(ctx.needs_input_grad)
+        need_dbias = bool(ctx.has_bias and n_inputs > 5 and ctx.needs_input_grad[5])
+        if not (need_dx or need_dw or need_dbias):
+            return (None, None, None, None, None) if n_inputs == 5 else (None, None, None, None, None, None)
 
+        dbias: Optional[Tensor] = None
         dx: Optional[Tensor] = None
-        if need_dx:
-            assert dy_hat is not None and flag_dy_row is not None
-            w_in = _to_contiguous_resolved(weight)
-            if w_hat is None or flag_w is None:
-                flag_w = _alloc_boundary_flag(x_c.device)
-                w_hat = (
-                    quant_dequant_32x32_bf16(w_in, _boundary_flag=flag_w)
-                    if ctx.use_32x32_weights
-                    else quant_dequant_1x32_col_bf16(w_in, _boundary_flag=flag_w)
-                )
-            dx = _mm_with_dtype(dy_hat, w_hat, x_dtype)
-            _run_block_scaled_fallback_varlen_m(
-                dx,
-                a=dy_c,
-                a_aux=None,
-                b=w_in,
-                b_sf=None,
-                cu_i32=None,
-                flag_a=flag_dy_row,
-                flag_b=flag_w,
-                total_m=int(dy_c.shape[0]),
-                n_out=int(w_in.shape[1]),
-                k_dim=int(dy_c.shape[1]),
-                num_experts=1,
-                a_kind=1,
-                b_kind=(2 if ctx.use_32x32_weights else 3),
-                b_is_nk=False,
-            )
-        del dy_hat, w_hat
-
         dw: Optional[Tensor] = None
-        if need_dw:
-            assert dy_col is not None and flag_dy_col is not None
-            flag_x_col = _alloc_boundary_flag(x_c.device)
-            x_col = quant_dequant_1x32_col_bf16(x_c, _boundary_flag=flag_x_col)
-            dw = _mm_with_dtype(dy_col.t(), x_col, weight.dtype)
-            _run_block_scaled_fallback_varlen_k(
-                dw,
-                a=dy_c,
-                a_aux=None,
-                b=x_c,
-                b_aux=None,
-                cu_i32=None,
-                flag_a=flag_dy_col,
-                flag_b=flag_x_col,
-                total_k=int(dy_c.shape[0]),
-                m_out=int(dy_c.shape[1]),
-                n_out=int(x_c.shape[1]),
-                num_experts=1,
-                a_kind=1,
-                b_kind=1,
-                add_to_output=False,
-            )
-            del dy_col, x_col
+        with _maybe_cuda_device(dev), _suppress_internal_capture_recording():
+            if w_hat is not None:
+                if _is_cuda_stream_capturing(dev, _dev_ready=True) or _safe_tensor_version(weight) != ctx.w_version:
+                    w_hat = None
+                    flag_w = None
+            if need_dbias:
+                db = _reduce_grad_to_shape(dy, ctx.bias_shape)
+                dbias = db if db.dtype == ctx.bias_dtype else db.to(dtype=ctx.bias_dtype)
 
-        return dx, dw, None, None, None
+            if need_dx or need_dw:
+                dy_y = _reduce_grad_to_shape(dy, ctx.y_shape) if ctx.has_bias else dy
+                if ctx.has_bias and dy_y.dtype != x_dtype:
+                    dy_y = dy_y.to(dtype=x_dtype)
+                dy_res = _to_contiguous_resolved(dy_y)
+                m = int(x_2d.shape[0])
+                n = int(weight.shape[0])
+                dy_c = dy_res if dy_res.ndim == 2 else dy_res.view(m, n)
+
+                flags = _alloc_boundary_flag(dev, 2)
+                flag_dx, flag_dw = flags[0:1], flags[1:2]
+                dy_hat: Optional[Tensor] = (
+                    quant_dequant_1x32_row_bf16(dy_c, _boundary_flag=flag_dx, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                    if need_dx
+                    else None
+                )
+                dy_col: Optional[Tensor] = (
+                    quant_dequant_1x32_col_bf16(dy_c, _boundary_flag=flag_dw, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                    if need_dw
+                    else None
+                )
+
+                if need_dx:
+                    assert dy_hat is not None
+                    w_in = _to_contiguous_resolved(weight)
+                    if w_hat is None or flag_w is None:
+                        flag_w = flag_dx
+                        w_hat = (
+                            quant_dequant_32x32_bf16(w_in, _boundary_flag=flag_w, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                            if ctx.use_32x32_weights
+                            else quant_dequant_1x32_col_bf16(w_in, _boundary_flag=flag_w, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                        )
+                    dx_2d = _mm_with_dtype(dy_hat, w_hat, x_dtype, _aligned=True)
+                    _run_block_scaled_fallback_varlen_m(
+                        dx_2d,
+                        a=dy_c,
+                        a_aux=None,
+                        b=w_in,
+                        b_sf=None,
+                        cu_i32=None,
+                        flag_a=flag_dx,
+                        flag_b=flag_w,
+                        total_m=m,
+                        n_out=int(w_in.shape[1]),
+                        k_dim=n,
+                        num_experts=1,
+                        a_kind=1,
+                        b_kind=(2 if ctx.use_32x32_weights else 3),
+                        b_is_nk=False,
+                        _mark_out=False,
+                        _inputs_ready=True,
+                        _dev_ready=True,
+                    )
+                    dx = dx_2d if dx_2d.shape == ctx.orig_shape else dx_2d.view(ctx.orig_shape)
+                del dy_hat, w_hat
+
+                if need_dw:
+                    assert dy_col is not None
+                    x_col = quant_dequant_1x32_col_bf16(x_2d, _boundary_flag=flag_dw, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                    dw = _mm_with_dtype(dy_col.t(), x_col, weight.dtype, _aligned=True)
+                    _run_block_scaled_fallback_varlen_k(
+                        dw,
+                        a=dy_c,
+                        a_aux=None,
+                        b=x_2d,
+                        b_aux=None,
+                        cu_i32=None,
+                        flag_a=flag_dw,
+                        flag_b=flag_dw,
+                        total_k=m,
+                        m_out=n,
+                        n_out=int(x_2d.shape[1]),
+                        num_experts=1,
+                        a_kind=1,
+                        b_kind=1,
+                        add_to_output=False,
+                        _mark_out=False,
+                        _inputs_ready=True,
+                        _dev_ready=True,
+                    )
+                    del dy_col, x_col
+        _record_graph_mutated_tensor(dx)
+        _record_graph_mutated_tensor(dw)
+        _record_graph_mutated_tensor(dbias)
+
+        if n_inputs == 5:
+            return dx, dw, None, None, None
+        return dx, dw, None, None, None, dbias
 
 
 def _linear_fallback(x: Tensor, weight: Tensor, bias: Optional[Tensor] = None) -> Tensor:
@@ -7350,31 +8496,25 @@ def sm90_mxfp8_linear_fn(
     _assert_supported_mxfp8_dtype("weight", weight)
     if bias is not None:
         _assert_supported_mxfp8_dtype("bias", bias)
-    _require_aligned_tensor("x", x)
-    _require_aligned_tensor("weight", weight)
-    if bias is not None:
-        _require_aligned_tensor("bias", bias)
+    if x.ndim < 1:
+        raise ValueError(f"Expected x.ndim >= 1, got shape {tuple(x.shape)}")
+    if weight.ndim != 2:
+        raise ValueError(f"Expected 2D weight, got shape {tuple(weight.shape)}")
     orig_shape = x.shape
     k = int(orig_shape[-1])
     n = int(weight.shape[0])
-    m = int(math.prod(orig_shape[:-1]))
+    m = int(orig_shape[0]) if x.ndim == 2 else int(math.prod(orig_shape[:-1]))
     if (
         m == 0
         or k == 0
         or n == 0
-        or (k % MXFP8_BLOCK_SIZE != 0)
-        or (n % MXFP8_BLOCK_SIZE != 0)
+        or (k & 31) != 0
+        or (n & 31) != 0
     ):
         return _linear_fallback(x, weight, bias)
-    x_2d = x.reshape(m, k)
-    y_2d = _Sm90Mxfp8LinearFunc.apply(
-        x_2d, weight, x, bool(use_32x32_weights), bool(cache_mxfp8_weights)
+    return _Sm90Mxfp8LinearFunc.apply(
+        x, weight, x, bool(use_32x32_weights), bool(cache_mxfp8_weights), bias
     )
-    out = y_2d.reshape(*orig_shape[:-1], n)
-    if bias is not None:
-        out = out + bias
-    _record_graph_mutated_tensor(out)
-    return out
 
 
 class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
@@ -7393,6 +8533,8 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
         x_c = _to_contiguous_resolved(x)
         if x_c.ndim != 2:
             raise ValueError(f"Expected 2D x, got shape {tuple(x_c.shape)}")
+        dev = x_c.device
+        _require_mxfp8_triton_cuda(dev, "_Sm90Mxfp8GroupedLinearFunc")
         x_dtype = x_c.dtype
         w_was_2d = w.ndim == 2 and num_groups > 0
         if w_was_2d:
@@ -7407,55 +8549,72 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
         _assert_supported_mxfp8_dtype("x", x_c)
         _assert_supported_mxfp8_dtype("w", w_3d)
         total_rows = int(x_c.shape[0])
+        k_in = int(x_c.shape[1])
+        n_out = int(w_3d.shape[1])
+        if (k_in & 31) != 0 or (use_32x32_weights and (n_out & 31) != 0):
+            raise ValueError(f"Grouped linear dims ({n_out}, {k_in}) must be divisible by {MXFP8_BLOCK_SIZE}")
         was_trusted = _is_trusted_cu(cu_seqlens_m, total_rows)
-        cu_i32 = _cu_to_i32(cu_seqlens_m, x_c.device, expected_total_rows=total_rows)
+        cu_i32 = _cu_to_i32(cu_seqlens_m, dev, expected_total_rows=total_rows)
         if not was_trusted and cu_i32 is cu_seqlens_m:
             # Own an immutable private copy so direct .apply() callers cannot mutate saved offsets before backward.
             cu_i32 = cu_i32.clone()
         num_e = int(cu_i32.numel()) - 1
         if int(w_3d.shape[0]) != num_e:
             raise ValueError(f"Expert count mismatch: cu_seqlens_m has {num_e} experts vs weight.shape[0]={int(w_3d.shape[0])}")
-        if int(w_3d.shape[2]) != int(x_c.shape[1]):
-            raise ValueError(f"x.shape[1] ({int(x_c.shape[1])}) != weight in_dim ({int(w_3d.shape[2])})")
+        if int(w_3d.shape[2]) != k_in:
+            raise ValueError(f"x.shape[1] ({k_in}) != weight in_dim ({int(w_3d.shape[2])})")
         w_in = w_3d
-        flags = _alloc_boundary_flag(x_c.device, 2)
-        flag_x, flag_w = flags[0:1], flags[1:2]
-        w_hat = (
-            quant_dequant_32x32_bf16(w_in, _boundary_flag=flag_w)
-            if use_32x32_weights
-            else quant_dequant_1x32_row_bf16(w_in, _boundary_flag=flag_w)
-        )
-        x_hat = quant_dequant_1x32_row_bf16(x_c, _boundary_flag=flag_x)
-        with _trust_validated_cu(cu_i32, total_rows):
-            y = _sm90_bf16_grouped_varlen_m(
-                x_hat, w_hat, cu_i32, b_is_nk=True, out_dtype=x_dtype
+        with _maybe_cuda_device(dev), _suppress_internal_capture_recording():
+            if cache_mxfp8_weights and use_32x32_weights:
+                w_ver = _safe_tensor_version(w)
+                can_cache = w_ver >= 0 and not _is_cuda_stream_capturing(dev, _dev_ready=True)
+            else:
+                w_ver = -1
+                can_cache = False
+            if can_cache:
+                flags = _alloc_boundary_flag(dev, 2)
+                flag_x, flag_w = flags[0:1], flags[1:2]
+            else:
+                flag_x = _alloc_boundary_flag(dev, 1)
+                flag_w = flag_x
+            w_hat = (
+                quant_dequant_32x32_bf16(w_in, _boundary_flag=flag_w, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                if use_32x32_weights
+                else quant_dequant_1x32_row_bf16(w_in, _boundary_flag=flag_w, _flag_trusted=True, _trusted=True, _dev_ready=True)
             )
-        _run_block_scaled_fallback_varlen_m(
-            y,
-            a=x_c,
-            a_aux=None,
-            b=w_in,
-            b_sf=None,
-            cu_i32=cu_i32,
-            flag_a=flag_x,
-            flag_b=flag_w,
-            total_m=total_rows,
-            n_out=int(w_in.shape[1]),
-            k_dim=int(x_c.shape[1]),
-            num_experts=num_e,
-            a_kind=1,
-            b_kind=(2 if use_32x32_weights else 3),
-            b_is_nk=True,
-        )
+            x_hat = quant_dequant_1x32_row_bf16(x_c, _boundary_flag=flag_x, _flag_trusted=True, _trusted=True, _dev_ready=True)
+            with _trust_validated_cu(cu_i32, total_rows):
+                y = _sm90_bf16_grouped_varlen_m(
+                    x_hat, w_hat, cu_i32, b_is_nk=True, out_dtype=x_dtype
+                )
+            _run_block_scaled_fallback_varlen_m(
+                y,
+                a=x_c,
+                a_aux=None,
+                b=w_in,
+                b_sf=None,
+                cu_i32=cu_i32,
+                flag_a=flag_x,
+                flag_b=flag_w,
+                total_m=total_rows,
+                n_out=n_out,
+                k_dim=k_in,
+                num_experts=num_e,
+                a_kind=1,
+                b_kind=(2 if use_32x32_weights else 3),
+                b_is_nk=True,
+                _mark_out=False,
+                _inputs_ready=True,
+                _dev_ready=True,
+            )
+        _record_graph_mutated_tensor(y)
 
-        fwd_capturing = _is_cuda_stream_capturing(x_c.device)
         ctx.save_for_backward(x_c, w, cu_i32)
         ctx.x_dtype = x_dtype
         ctx.w_was_2d = bool(w_was_2d)
         ctx.num_groups = int(num_groups)
         ctx.use_32x32_weights = bool(use_32x32_weights)
-        ctx.w_version = _safe_tensor_version(w)
-        can_cache = cache_mxfp8_weights and use_32x32_weights and not fwd_capturing and ctx.w_version >= 0
+        ctx.w_version = w_ver
         ctx.cached_w_hat = w_hat if can_cache else None
         ctx.cached_w_flag = flag_w if can_cache else None
         return y
@@ -7463,6 +8622,7 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy: Tensor):
         x_c, w, cu_seqlens_m = ctx.saved_tensors
+        dev = x_c.device
         _assert_same_device("x_c", x_c, "dy", dy)
         _assert_supported_mxfp8_dtype("dy", dy)
         _require_aligned_tensor("dy", dy)
@@ -7471,34 +8631,41 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
         flag_w: Optional[Tensor] = ctx.cached_w_flag
         ctx.cached_w_hat = None
         ctx.cached_w_flag = None
-        if w_hat is not None:
-            if _is_cuda_stream_capturing(x_c.device) or _safe_tensor_version(w) != ctx.w_version:
-                w_hat = None
-                flag_w = None
+
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        if not (need_dx or need_dw):
+            return None, None, None, None, None, None
 
         dy_c = _to_contiguous_resolved(dy)
         num_e = int(cu_seqlens_m.numel()) - 1
         total_rows = int(x_c.shape[0])
 
-        need_dx = bool(ctx.needs_input_grad[0])
-        need_dw = bool(ctx.needs_input_grad[1])
-        dy_hat: Optional[Tensor] = None
-        dy_col: Optional[Tensor] = None
-        flag_dy_row: Optional[Tensor] = None
-        flag_dy_col: Optional[Tensor] = None
-        with _trust_validated_cu(cu_seqlens_m, total_rows):
-            if need_dx:
-                flag_dy_row = _alloc_boundary_flag(x_c.device)
-                dy_hat = quant_dequant_1x32_row_bf16(dy_c, _boundary_flag=flag_dy_row)
-            if need_dw:
-                flag_dy_col = _alloc_boundary_flag(x_c.device)
-                dy_col = quant_dequant_varlen_k_bf16(
-                    dy_c, cu_seqlens_m, _boundary_flag=flag_dy_col
+        dx: Optional[Tensor] = None
+        dw: Optional[Tensor] = None
+        with _maybe_cuda_device(dev), _suppress_internal_capture_recording(), _trust_validated_cu(cu_seqlens_m, total_rows):
+            if w_hat is not None:
+                if _is_cuda_stream_capturing(dev, _dev_ready=True) or _safe_tensor_version(w) != ctx.w_version:
+                    w_hat = None
+                    flag_w = None
+            cu_blks = _compute_varlen_k_cu_blks_i32(cu_seqlens_m, _dev_ready=True) if (need_dw and num_e > 1) else None
+            flags = _alloc_boundary_flag(dev, 2)
+            flag_dx, flag_dw = flags[0:1], flags[1:2]
+            dy_hat: Optional[Tensor] = (
+                quant_dequant_1x32_row_bf16(dy_c, _boundary_flag=flag_dx, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                if need_dx
+                else None
+            )
+            dy_col: Optional[Tensor] = (
+                quant_dequant_varlen_k_bf16(
+                    dy_c, cu_seqlens_m, _boundary_flag=flag_dw, _flag_trusted=True, _cu_blks=cu_blks, _trusted=True, _dev_ready=True
                 )
+                if need_dw
+                else None
+            )
 
-            dx: Optional[Tensor] = None
             if need_dx:
-                assert dy_hat is not None and flag_dy_row is not None
+                assert dy_hat is not None
                 w_3d = (
                     _to_contiguous_resolved(w).view(ctx.num_groups, int(w.shape[0]) // ctx.num_groups, int(w.shape[1]))
                     if ctx.w_was_2d
@@ -7506,11 +8673,11 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
                 )
                 w_in = w_3d
                 if w_hat is None or flag_w is None:
-                    flag_w = _alloc_boundary_flag(x_c.device)
+                    flag_w = flag_dx
                     w_hat = (
-                        quant_dequant_32x32_bf16(w_in, _boundary_flag=flag_w)
+                        quant_dequant_32x32_bf16(w_in, _boundary_flag=flag_w, _flag_trusted=True, _trusted=True, _dev_ready=True)
                         if ctx.use_32x32_weights
-                        else quant_dequant_1x32_col_bf16(w_in, _boundary_flag=flag_w)
+                        else quant_dequant_1x32_col_bf16(w_in, _boundary_flag=flag_w, _flag_trusted=True, _trusted=True, _dev_ready=True)
                     )
                 dx = _sm90_bf16_grouped_varlen_m(
                     dy_hat, w_hat, cu_seqlens_m, b_is_nk=False, out_dtype=x_dtype
@@ -7522,7 +8689,7 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
                     b=w_in,
                     b_sf=None,
                     cu_i32=cu_seqlens_m,
-                    flag_a=flag_dy_row,
+                    flag_a=flag_dx,
                     flag_b=flag_w,
                     total_m=int(dy_c.shape[0]),
                     n_out=int(w_in.shape[2]),
@@ -7531,15 +8698,16 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
                     a_kind=1,
                     b_kind=(2 if ctx.use_32x32_weights else 3),
                     b_is_nk=False,
+                    _mark_out=False,
+                    _inputs_ready=True,
+                    _dev_ready=True,
                 )
             del dy_hat, w_hat
 
-            dw: Optional[Tensor] = None
             if need_dw:
-                assert dy_col is not None and flag_dy_col is not None
-                flag_x_col = _alloc_boundary_flag(x_c.device)
+                assert dy_col is not None
                 x_col = quant_dequant_varlen_k_bf16(
-                    x_c, cu_seqlens_m, _boundary_flag=flag_x_col
+                    x_c, cu_seqlens_m, _boundary_flag=flag_dw, _flag_trusted=True, _cu_blks=cu_blks, _trusted=True, _dev_ready=True
                 )
                 dw_3d = _sm90_bf16_grouped_varlen_k(
                     dy_col, x_col, cu_seqlens_m, out_dtype=w.dtype
@@ -7551,8 +8719,8 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
                     b=x_c,
                     b_aux=None,
                     cu_i32=cu_seqlens_m,
-                    flag_a=flag_dy_col,
-                    flag_b=flag_x_col,
+                    flag_a=flag_dw,
+                    flag_b=flag_dw,
                     total_k=int(dy_c.shape[0]),
                     m_out=int(dy_c.shape[1]),
                     n_out=int(x_c.shape[1]),
@@ -7560,9 +8728,14 @@ class _Sm90Mxfp8GroupedLinearFunc(torch.autograd.Function):
                     a_kind=1,
                     b_kind=1,
                     add_to_output=False,
+                    _mark_out=False,
+                    _inputs_ready=True,
+                    _dev_ready=True,
                 )
                 dw = dw_3d.reshape(w.shape) if ctx.w_was_2d else dw_3d
                 del dy_col, x_col
+        _record_graph_mutated_tensor(dx)
+        _record_graph_mutated_tensor(dw)
 
         return dx, dw, None, None, None, None
 
@@ -7656,80 +8829,95 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
         )
         w13_in = w13_3d
 
-        fwd_capturing = _is_cuda_stream_capturing(x_c.device)
-        w13_ver = _safe_tensor_version(w13) if w13 is not None else -1
-        w1_ver = _safe_tensor_version(w1)
-        w3_ver = _safe_tensor_version(w3)
-        w2_ver = _safe_tensor_version(w2)
-        can_cache_w13 = (
-            cache_mxfp8_weights
-            and use_32x32_weights
-            and not fwd_capturing
-            and ((w13_ver >= 0) if w13 is not None else (w1_ver >= 0 and w3_ver >= 0))
-        )
-        can_cache_w2 = cache_mxfp8_weights and use_32x32_weights and not fwd_capturing and w2_ver >= 0
-
-        flags = _alloc_boundary_flag(x_c.device, 4)
-        flag_x, flag_w13, flag_h, flag_w2 = flags[0:1], flags[1:2], flags[2:3], flags[3:4]
-
-        with _trust_validated_cu(cu_i32, rows):
-            if use_32x32_weights:
-                w13_hat = quant_dequant_32x32_bf16(w13_in, _boundary_flag=flag_w13)
+        dev = x_c.device
+        _require_mxfp8_triton_cuda(dev, "_Sm90Mxfp8GroupedExpertsFunc")
+        if (dim & 31) != 0 or (e & 31) != 0:
+            raise ValueError(f"Grouped experts dims (dim={dim}, e={e}) must be divisible by {MXFP8_BLOCK_SIZE}")
+        with _maybe_cuda_device(dev), _suppress_internal_capture_recording():
+            if cache_mxfp8_weights and use_32x32_weights:
+                fwd_capturing = _is_cuda_stream_capturing(dev, _dev_ready=True)
+                w13_ver = _safe_tensor_version(w13) if w13 is not None else -1
+                w1_ver = _safe_tensor_version(w1)
+                w3_ver = _safe_tensor_version(w3)
+                w2_ver = _safe_tensor_version(w2)
+                can_cache_w13 = (
+                    not fwd_capturing
+                    and ((w13_ver >= 0) if w13 is not None else (w1_ver >= 0 and w3_ver >= 0))
+                )
+                can_cache_w2 = not fwd_capturing and w2_ver >= 0
             else:
-                w13_hat = quant_dequant_1x32_row_bf16(w13_in, _boundary_flag=flag_w13)
-            x_hat = quant_dequant_1x32_row_bf16(x_c, _boundary_flag=flag_x)
-            g13 = _sm90_bf16_grouped_varlen_m(
-                x_hat, w13_hat, cu_i32, b_is_nk=True, out_dtype=x_dtype
-            )
-            _run_block_scaled_fallback_varlen_m(
-                g13,
-                a=x_c,
-                a_aux=None,
-                b=w13_in,
-                b_sf=None,
-                cu_i32=cu_i32,
-                flag_a=flag_x,
-                flag_b=flag_w13,
-                total_m=rows,
-                n_out=2 * e,
-                k_dim=dim,
-                num_experts=n_local,
-                a_kind=1,
-                b_kind=(2 if use_32x32_weights else 3),
-                b_is_nk=True,
-            )
-            cached_w13 = w13_hat if can_cache_w13 else None
-            cached_w13_flag = flag_w13 if can_cache_w13 else None
-            del x_hat, w13_hat, w13_3d, w13_in
+                w13_ver = w1_ver = w3_ver = w2_ver = -1
+                can_cache_w13 = False
+                can_cache_w2 = False
 
-            h_hat = fused_swiglu_quant_dequant_1x32_bf16(g13, _boundary_flag=flag_h)
+            flags = _alloc_boundary_flag(dev, 4)
+            flag_x, flag_w13, flag_h, flag_w2 = flags[0:1], flags[1:2], flags[2:3], flags[3:4]
 
-            w2_3d = _to_contiguous_resolved(w2).view(n_local, dim, e)
-            w2_in = w2_3d
-            if use_32x32_weights:
-                w2_hat = quant_dequant_32x32_bf16(w2_in, _boundary_flag=flag_w2)
-            else:
-                w2_hat = quant_dequant_1x32_row_bf16(w2_in, _boundary_flag=flag_w2)
-            y = _sm90_bf16_grouped_varlen_m(
-                h_hat, w2_hat, cu_i32, b_is_nk=True, out_dtype=x_dtype
-            )
-            _run_block_scaled_fallback_varlen_m(
-                y,
-                a=g13,
-                a_aux=None,
-                b=w2_in,
-                b_sf=None,
-                cu_i32=cu_i32,
-                flag_a=flag_h,
-                flag_b=flag_w2,
-                total_m=rows,
-                n_out=dim,
-                k_dim=e,
-                num_experts=n_local,
-                a_kind=2,
-                b_kind=(2 if use_32x32_weights else 3),
-                b_is_nk=True,
-            )
+            with _trust_validated_cu(cu_i32, rows):
+                if use_32x32_weights:
+                    w13_hat = quant_dequant_32x32_bf16(w13_in, _boundary_flag=flag_w13, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                else:
+                    w13_hat = quant_dequant_1x32_row_bf16(w13_in, _boundary_flag=flag_w13, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                x_hat = quant_dequant_1x32_row_bf16(x_c, _boundary_flag=flag_x, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                g13 = _sm90_bf16_grouped_varlen_m(
+                    x_hat, w13_hat, cu_i32, b_is_nk=True, out_dtype=x_dtype
+                )
+                _run_block_scaled_fallback_varlen_m(
+                    g13,
+                    a=x_c,
+                    a_aux=None,
+                    b=w13_in,
+                    b_sf=None,
+                    cu_i32=cu_i32,
+                    flag_a=flag_x,
+                    flag_b=flag_w13,
+                    total_m=rows,
+                    n_out=2 * e,
+                    k_dim=dim,
+                    num_experts=n_local,
+                    a_kind=1,
+                    b_kind=(2 if use_32x32_weights else 3),
+                    b_is_nk=True,
+                    _mark_out=False,
+                    _inputs_ready=True,
+                    _dev_ready=True,
+                )
+                cached_w13 = w13_hat if can_cache_w13 else None
+                cached_w13_flag = flag_w13 if can_cache_w13 else None
+                del x_hat, w13_hat, w13_3d, w13_in
+
+                h_hat = fused_swiglu_quant_dequant_1x32_bf16(g13, _boundary_flag=flag_h, _flag_trusted=True, _trusted=True, _dev_ready=True)
+
+                w2_3d = _to_contiguous_resolved(w2).view(n_local, dim, e)
+                w2_in = w2_3d
+                if use_32x32_weights:
+                    w2_hat = quant_dequant_32x32_bf16(w2_in, _boundary_flag=flag_w2, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                else:
+                    w2_hat = quant_dequant_1x32_row_bf16(w2_in, _boundary_flag=flag_w2, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                y = _sm90_bf16_grouped_varlen_m(
+                    h_hat, w2_hat, cu_i32, b_is_nk=True, out_dtype=x_dtype
+                )
+                _run_block_scaled_fallback_varlen_m(
+                    y,
+                    a=g13,
+                    a_aux=None,
+                    b=w2_in,
+                    b_sf=None,
+                    cu_i32=cu_i32,
+                    flag_a=flag_h,
+                    flag_b=flag_w2,
+                    total_m=rows,
+                    n_out=dim,
+                    k_dim=e,
+                    num_experts=n_local,
+                    a_kind=2,
+                    b_kind=(2 if use_32x32_weights else 3),
+                    b_is_nk=True,
+                    _mark_out=False,
+                    _inputs_ready=True,
+                    _dev_ready=True,
+                )
+        _record_graph_mutated_tensor(y)
         cached_w2 = w2_hat if can_cache_w2 else None
         cached_w2_flag = flag_w2 if can_cache_w2 else None
         del h_hat, w2_hat, w2_3d, w2_in
@@ -7783,19 +8971,6 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
         ctx.cached_w13 = None
         ctx.cached_w2_flag = None
         ctx.cached_w13_flag = None
-        bwd_capturing = _is_cuda_stream_capturing(x_c.device)
-        if bwd_capturing or _safe_tensor_version(w2) != ctx.w2_ver:
-            cached_w2 = None
-            cached_w2_flag = None
-        if bwd_capturing or (
-            (_safe_tensor_version(w13) != ctx.w13_ver)
-            if ctx.has_w13
-            else (_safe_tensor_version(w1) != ctx.w1_ver or _safe_tensor_version(w3) != ctx.w3_ver)
-        ):
-            cached_w13 = None
-            cached_w13_flag = None
-
-        dy_c = _to_contiguous_resolved(dy)
 
         need_dx = bool(ctx.needs_input_grad[0])
         need_w2 = bool(ctx.needs_input_grad[1])
@@ -7805,16 +8980,42 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
         if not (need_dx or need_w2 or need_w13):
             return None, None, None, None, None, None, None, None, None
 
-        b_flags = _alloc_boundary_flag(x_c.device, 8)
-        f_dy_col, f_dy_row, f_w2, f_x_col, f_w13 = (
-            b_flags[0:1], b_flags[1:2], b_flags[2:3], b_flags[3:4], b_flags[4:5]
-        )
-        f_swiglu = b_flags[5:8]  # [h_col, dg13_col, dg13_row]
+        dy_c = _to_contiguous_resolved(dy)
+        dw2: Optional[Tensor] = None
+        dw1: Optional[Tensor] = None
+        dw3: Optional[Tensor] = None
+        dw13: Optional[Tensor] = None
+        dx: Optional[Tensor] = None
 
-        with _trust_validated_cu(cu_seqlens_m, rows):
+        dev = x_c.device
+        with _maybe_cuda_device(dev), _suppress_internal_capture_recording(), _trust_validated_cu(cu_seqlens_m, rows):
+            if cached_w2 is not None or cached_w13 is not None:
+                bwd_capturing = _is_cuda_stream_capturing(dev, _dev_ready=True)
+                if cached_w2 is not None and (bwd_capturing or _safe_tensor_version(w2) != ctx.w2_ver):
+                    cached_w2 = None
+                    cached_w2_flag = None
+                if cached_w13 is not None and (
+                    bwd_capturing
+                    or (
+                        (_safe_tensor_version(w13) != ctx.w13_ver)
+                        if ctx.has_w13
+                        else (_safe_tensor_version(w1) != ctx.w1_ver or _safe_tensor_version(w3) != ctx.w3_ver)
+                    )
+                ):
+                    cached_w13 = None
+                    cached_w13_flag = None
+            cu_blks = _compute_varlen_k_cu_blks_i32(cu_seqlens_m, _dev_ready=True) if rows > 0 else None
+            b_flags = _alloc_boundary_flag(dev, 8)
+            f_dy_col, f_dy_row, f_w2, f_x_col, f_w13 = (
+                b_flags[0:1], b_flags[1:2], b_flags[2:3], b_flags[3:4], b_flags[4:5]
+            )
+            f_swiglu = b_flags[5:8]  # [h_col, dg13_col, dg13_row]
+
             # 1. w2 dgrad -> dh (skipped when only w2 grad is requested) + dy_col for w2 wgrad
             dy_col: Optional[Tensor] = (
-                quant_dequant_varlen_k_bf16(dy_c, cu_seqlens_m, _boundary_flag=f_dy_col)
+                quant_dequant_varlen_k_bf16(
+                    dy_c, cu_seqlens_m, _boundary_flag=f_dy_col, _flag_trusted=True, _cu_blks=cu_blks, _trusted=True, _dev_ready=True
+                )
                 if need_w2
                 else None
             )
@@ -7827,12 +9028,12 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                     w2_dg_flag = cached_w2_flag
                 else:
                     w2_dg_hat = (
-                        quant_dequant_32x32_bf16(w2_in, _boundary_flag=f_w2)
+                        quant_dequant_32x32_bf16(w2_in, _boundary_flag=f_w2, _flag_trusted=True, _trusted=True, _dev_ready=True)
                         if ctx.use_32x32_weights
-                        else quant_dequant_1x32_col_bf16(w2_in, _boundary_flag=f_w2)
+                        else quant_dequant_1x32_col_bf16(w2_in, _boundary_flag=f_w2, _flag_trusted=True, _trusted=True, _dev_ready=True)
                     )
                     w2_dg_flag = f_w2
-                dy_row_hat = quant_dequant_1x32_row_bf16(dy_c, _boundary_flag=f_dy_row)
+                dy_row_hat = quant_dequant_1x32_row_bf16(dy_c, _boundary_flag=f_dy_row, _flag_trusted=True, _trusted=True, _dev_ready=True)
                 dh = _sm90_bf16_grouped_varlen_m(
                     dy_row_hat, w2_dg_hat, cu_seqlens_m, b_is_nk=False, out_dtype=x_dtype
                 )
@@ -7852,6 +9053,9 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                     a_kind=1,
                     b_kind=(2 if ctx.use_32x32_weights else 3),
                     b_is_nk=False,
+                    _mark_out=False,
+                    _inputs_ready=True,
+                    _dev_ready=True,
                 )
                 del dy_row_hat, w2_dg_hat, w2_3d, w2_in
 
@@ -7864,10 +9068,13 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                 need_dg13_col=need_w13,
                 need_dg13_row=need_dx,
                 _boundary_flags=f_swiglu,
+                _flag_trusted=True,
+                _cu_blks=cu_blks,
+                _trusted=True,
+                _dev_ready=True,
             )
 
             # 3. w2 wgrad
-            dw2: Optional[Tensor] = None
             if need_w2:
                 assert h_col is not None and dy_col is not None
                 dw2_3d = _sm90_bf16_grouped_varlen_k(
@@ -7889,19 +9096,19 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                     a_kind=1,
                     b_kind=2,
                     add_to_output=False,
+                    _mark_out=False,
+                    _inputs_ready=True,
+                    _dev_ready=True,
                 )
                 dw2 = dw2_3d.reshape(w2.shape)
                 del dw2_3d
             del h_col, dy_col, dy_c
 
             # 4. w13 wgrad (preserves exact per-weight dtype & single-round finalization for mixed-dtype w1/w3!)
-            dw1: Optional[Tensor] = None
-            dw3: Optional[Tensor] = None
-            dw13: Optional[Tensor] = None
             if need_w13:
                 assert dg13_col is not None and dh is not None
                 x_col = quant_dequant_varlen_k_bf16(
-                    x_c, cu_seqlens_m, _boundary_flag=f_x_col
+                    x_c, cu_seqlens_m, _boundary_flag=f_x_col, _flag_trusted=True, _cu_blks=cu_blks, _trusted=True, _dev_ready=True
                 )
 
                 def _compute_w13_grad_for_dtype(target_dtype: torch.dtype) -> Tensor:
@@ -7924,6 +9131,9 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                         a_kind=2,
                         b_kind=1,
                         add_to_output=False,
+                        _mark_out=False,
+                        _inputs_ready=True,
+                        _dev_ready=True,
                     )
                     return buf
 
@@ -7953,7 +9163,6 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
             del dg13_col
 
             # 5. w13 dgrad -> dx
-            dx: Optional[Tensor] = None
             if need_dx:
                 assert dg13_row_hat is not None and dh is not None
                 _, w13_3d = _unpack_w13_3d(w1, w3, w13, n_local, dim)
@@ -7963,9 +9172,9 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                     w13_dg_flag = cached_w13_flag
                 else:
                     w13_dg_hat = (
-                        quant_dequant_32x32_bf16(w13_in, _boundary_flag=f_w13)
+                        quant_dequant_32x32_bf16(w13_in, _boundary_flag=f_w13, _flag_trusted=True, _trusted=True, _dev_ready=True)
                         if ctx.use_32x32_weights
-                        else quant_dequant_1x32_col_bf16(w13_in, _boundary_flag=f_w13)
+                        else quant_dequant_1x32_col_bf16(w13_in, _boundary_flag=f_w13, _flag_trusted=True, _trusted=True, _dev_ready=True)
                     )
                     w13_dg_flag = f_w13
                 dx = _sm90_bf16_grouped_varlen_m(
@@ -7987,10 +9196,18 @@ class _Sm90Mxfp8GroupedExpertsFunc(torch.autograd.Function):
                     a_kind=4,
                     b_kind=(2 if ctx.use_32x32_weights else 3),
                     b_is_nk=False,
+                    _mark_out=False,
+                    _inputs_ready=True,
+                    _dev_ready=True,
                 )
                 del w13_dg_hat, w13_3d, w13_in
             del dg13_row_hat, dh
 
+        _record_graph_mutated_tensor(dx)
+        _record_graph_mutated_tensor(dw2)
+        _record_graph_mutated_tensor(dw1)
+        _record_graph_mutated_tensor(dw3)
+        _record_graph_mutated_tensor(dw13)
         return dx, dw2, dw1, dw3, dw13, None, None, None, None
 
 
@@ -8051,83 +9268,30 @@ def sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad(x_2d: Tensor, w0: Tensor, w1: Tensor) -
     _require_aligned_tensor("w0", w0)
     _require_aligned_tensor("w1", w1)
     _reject_unsupported_ad("sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad", ("x_2d", x_2d), ("w0", w0), ("w1", w1))
-    x_c = _to_contiguous_resolved(x_2d)
-    _assert_same_device("x_2d", x_c, "w0", w0)
-    _assert_same_device("x_2d", x_c, "w1", w1)
-    x_dtype = x_c.dtype
-    flags = _alloc_boundary_flag(x_c.device, 4)
-    f_x, f_w0, f_post, f_w1 = flags[0:1], flags[1:2], flags[2:3], flags[3:4]
-
-    w0_in = _to_contiguous_resolved(w0)
-    w0_hat = quant_dequant_32x32_bf16(w0_in, _boundary_flag=f_w0)
-    x_hat = quant_dequant_1x32_row_bf16(x_c, _boundary_flag=f_x)
-    preact = _mm_with_dtype(x_hat, w0_hat.t(), x_dtype)
-    _run_block_scaled_fallback_varlen_m(
-        preact,
-        a=x_c,
-        a_aux=None,
-        b=w0_in,
-        b_sf=None,
-        cu_i32=None,
-        flag_a=f_x,
-        flag_b=f_w0,
-        total_m=int(x_c.shape[0]),
-        n_out=int(w0_in.shape[0]),
-        k_dim=int(x_c.shape[1]),
-        num_experts=1,
-        a_kind=1,
-        b_kind=2,
-        b_is_nk=True,
-    )
-    del x_hat, w0_hat, w0_in
-
-    post_hat = fused_tanh_gelu_quant_dequant_1x32_bf16(preact, _boundary_flag=f_post)
-    w1_in = _to_contiguous_resolved(w1)
-    w1_hat = quant_dequant_32x32_bf16(w1_in, _boundary_flag=f_w1)
-    out = _mm_with_dtype(post_hat, w1_hat.t(), x_dtype)
-    _run_block_scaled_fallback_varlen_m(
-        out,
-        a=preact,
-        a_aux=None,
-        b=w1_in,
-        b_sf=None,
-        cu_i32=None,
-        flag_a=f_post,
-        flag_b=f_w1,
-        total_m=int(preact.shape[0]),
-        n_out=int(w1_in.shape[0]),
-        k_dim=int(preact.shape[1]),
-        num_experts=1,
-        a_kind=3,
-        b_kind=2,
-        b_is_nk=True,
-    )
-    return out
-
-
-class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
-    """Fused 2-layer MXFP8 tanh-GELU MLP on SM90 (``bf16`` backend, FP32-direct bwd activation quant)."""
-
-    @staticmethod
-    def forward(ctx, x_2d: Tensor, w0: Tensor, w1: Tensor, cache_mxfp8_weights: bool) -> Tensor:
-        x_c = _to_contiguous_resolved(x_2d)
-        _assert_same_device("x_2d", x_c, "w0", w0)
-        _assert_same_device("x_2d", x_c, "w1", w1)
-        _assert_supported_mxfp8_dtype("x_2d", x_c)
-        _assert_supported_mxfp8_dtype("w0", w0)
-        _assert_supported_mxfp8_dtype("w1", w1)
-        x_dtype = x_c.dtype
-        fwd_capturing = _is_cuda_stream_capturing(x_c.device)
-        w0_ver = _safe_tensor_version(w0)
-        w1_ver = _safe_tensor_version(w1)
-
-        flags = _alloc_boundary_flag(x_c.device, 4)
-        f_x, f_w0, f_post, f_w1 = flags[0:1], flags[1:2], flags[2:3], flags[3:4]
+    if x_2d.ndim < 1:
+        raise ValueError(f"Expected x_2d.ndim >= 1, got shape {tuple(x_2d.shape)}")
+    dev = x_2d.device
+    _require_mxfp8_triton_cuda(dev, "sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad")
+    orig_shape = tuple(x_2d.shape)
+    k = int(orig_shape[-1])
+    m = int(orig_shape[0]) if x_2d.ndim == 2 else int(math.prod(orig_shape[:-1]))
+    h = int(w0.shape[0])
+    n = int(w1.shape[0])
+    if (k & 31) != 0 or (h & 31) != 0 or (n & 31) != 0:
+        raise ValueError(f"MLP dims (k={k}, h={h}, n={n}) must be divisible by {MXFP8_BLOCK_SIZE}")
+    _assert_same_device("x_2d", x_2d, "w0", w0)
+    _assert_same_device("x_2d", x_2d, "w1", w1)
+    x_dtype = x_2d.dtype
+    with _maybe_cuda_device(dev), _suppress_internal_capture_recording():
+        x_res = _to_contiguous_resolved(x_2d)
+        x_c = x_res if x_res.ndim == 2 else x_res.view(m, k)
+        flags = _alloc_boundary_flag(dev, 2)
+        f0, f1 = flags[0:1], flags[1:2]
 
         w0_in = _to_contiguous_resolved(w0)
-        w0_hat = quant_dequant_32x32_bf16(w0_in, _boundary_flag=f_w0)
-        x_hat = quant_dequant_1x32_row_bf16(x_c, _boundary_flag=f_x)
-        preact = _mm_with_dtype(x_hat, w0_hat.t(), x_dtype)
+        w0_hat = quant_dequant_32x32_bf16(w0_in, _boundary_flag=f0, _flag_trusted=True, _trusted=True, _dev_ready=True)
+        x_hat = quant_dequant_1x32_row_bf16(x_c, _boundary_flag=f0, _flag_trusted=True, _trusted=True, _dev_ready=True)
+        preact = _mm_with_dtype(x_hat, w0_hat.t(), x_dtype, _aligned=True)
         _run_block_scaled_fallback_varlen_m(
             preact,
             a=x_c,
@@ -8135,50 +9299,159 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
             b=w0_in,
             b_sf=None,
             cu_i32=None,
-            flag_a=f_x,
-            flag_b=f_w0,
-            total_m=int(x_c.shape[0]),
-            n_out=int(w0_in.shape[0]),
-            k_dim=int(x_c.shape[1]),
+            flag_a=f0,
+            flag_b=f0,
+            total_m=m,
+            n_out=h,
+            k_dim=k,
             num_experts=1,
             a_kind=1,
             b_kind=2,
             b_is_nk=True,
+            _mark_out=False,
+            _inputs_ready=True,
+            _dev_ready=True,
         )
-        del x_hat, w0_in
-        can_cache_w0 = cache_mxfp8_weights and not fwd_capturing and w0_ver >= 0
-        ctx.cached_w0 = w0_hat if can_cache_w0 else None
-        ctx.cached_w0_flag = f_w0 if can_cache_w0 else None
-        del w0_hat
+        del x_hat, w0_hat, w0_in
 
-        post_hat = fused_tanh_gelu_quant_dequant_1x32_bf16(preact, _boundary_flag=f_post)
+        post_hat = fused_tanh_gelu_quant_dequant_1x32_bf16(preact, _boundary_flag=f1, _flag_trusted=True, _trusted=True, _dev_ready=True)
         w1_in = _to_contiguous_resolved(w1)
-        w1_hat = quant_dequant_32x32_bf16(w1_in, _boundary_flag=f_w1)
-        out = _mm_with_dtype(post_hat, w1_hat.t(), x_dtype)
+        w1_hat = quant_dequant_32x32_bf16(w1_in, _boundary_flag=f1, _flag_trusted=True, _trusted=True, _dev_ready=True)
+        out_2d = _mm_with_dtype(post_hat, w1_hat.t(), x_dtype, _aligned=True)
         _run_block_scaled_fallback_varlen_m(
-            out,
+            out_2d,
             a=preact,
             a_aux=None,
             b=w1_in,
             b_sf=None,
             cu_i32=None,
-            flag_a=f_post,
-            flag_b=f_w1,
-            total_m=int(preact.shape[0]),
-            n_out=int(w1_in.shape[0]),
-            k_dim=int(preact.shape[1]),
+            flag_a=f1,
+            flag_b=f1,
+            total_m=m,
+            n_out=n,
+            k_dim=h,
             num_experts=1,
             a_kind=3,
             b_kind=2,
             b_is_nk=True,
+            _mark_out=False,
+            _inputs_ready=True,
+            _dev_ready=True,
         )
-        del post_hat, w1_in
-        can_cache_w1 = cache_mxfp8_weights and not fwd_capturing and w1_ver >= 0
-        ctx.cached_w1 = w1_hat if can_cache_w1 else None
-        ctx.cached_w1_flag = f_w1 if can_cache_w1 else None
-        del w1_hat
+        out_shape = (*orig_shape[:-1], n)
+        out = out_2d if out_2d.shape == out_shape else out_2d.view(out_shape)
+    _record_graph_mutated_tensor(out)
+    return out
+
+
+class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
+    """Fused 2-layer MXFP8 tanh-GELU MLP on SM90 (``bf16`` backend, FP32-direct bwd activation quant)."""
+
+    @staticmethod
+    def forward(ctx, x_in: Tensor, w0: Tensor, w1: Tensor, cache_mxfp8_weights: bool) -> Tensor:
+        _assert_supported_mxfp8_dtype("x", x_in)
+        _assert_supported_mxfp8_dtype("w0", w0)
+        _assert_supported_mxfp8_dtype("w1", w1)
+        _assert_same_device("x", x_in, "w0", w0)
+        _assert_same_device("x", x_in, "w1", w1)
+        dev = x_in.device
+        _require_mxfp8_triton_cuda(dev, "_Sm90Mxfp8TanhGeluMLPFunc")
+        if x_in.ndim < 1:
+            raise ValueError(f"Expected x.ndim >= 1, got shape {tuple(x_in.shape)}")
+        orig_shape = tuple(x_in.shape)
+        k = int(orig_shape[-1])
+        m = int(orig_shape[0]) if x_in.ndim == 2 else int(math.prod(orig_shape[:-1]))
+        h = int(w0.shape[0])
+        n = int(w1.shape[0])
+        if (k & 31) != 0 or (h & 31) != 0 or (n & 31) != 0:
+            raise ValueError(f"MLP dims (k={k}, h={h}, n={n}) must be divisible by {MXFP8_BLOCK_SIZE}")
+        x_dtype = x_in.dtype
+
+        with _maybe_cuda_device(dev), _suppress_internal_capture_recording():
+            if cache_mxfp8_weights:
+                fwd_capturing = _is_cuda_stream_capturing(dev, _dev_ready=True)
+                w0_ver = _safe_tensor_version(w0)
+                w1_ver = _safe_tensor_version(w1)
+                can_cache_w0 = not fwd_capturing and w0_ver >= 0
+                can_cache_w1 = not fwd_capturing and w1_ver >= 0
+            else:
+                w0_ver = w1_ver = -1
+                can_cache_w0 = False
+                can_cache_w1 = False
+
+            x_res = _to_contiguous_resolved(x_in)
+            x_c = x_res if x_res.ndim == 2 else x_res.view(m, k)
+            flags = _alloc_boundary_flag(dev, 4)
+            f_x, f_w0, f_post, f_w1 = flags[0:1], flags[1:2], flags[2:3], flags[3:4]
+
+            w0_in = _to_contiguous_resolved(w0)
+            w0_hat = quant_dequant_32x32_bf16(w0_in, _boundary_flag=f_w0, _flag_trusted=True, _trusted=True, _dev_ready=True)
+            x_hat = quant_dequant_1x32_row_bf16(x_c, _boundary_flag=f_x, _flag_trusted=True, _trusted=True, _dev_ready=True)
+            preact = _mm_with_dtype(x_hat, w0_hat.t(), x_dtype, _aligned=True)
+            _run_block_scaled_fallback_varlen_m(
+                preact,
+                a=x_c,
+                a_aux=None,
+                b=w0_in,
+                b_sf=None,
+                cu_i32=None,
+                flag_a=f_x,
+                flag_b=f_w0,
+                total_m=m,
+                n_out=h,
+                k_dim=k,
+                num_experts=1,
+                a_kind=1,
+                b_kind=2,
+                b_is_nk=True,
+                _mark_out=False,
+                _inputs_ready=True,
+                _dev_ready=True,
+            )
+            del x_hat, w0_in
+            ctx.cached_w0 = w0_hat if can_cache_w0 else None
+            ctx.cached_w0_flag = f_w0 if can_cache_w0 else None
+            del w0_hat
+
+            post_hat = fused_tanh_gelu_quant_dequant_1x32_bf16(preact, _boundary_flag=f_post, _flag_trusted=True, _trusted=True, _dev_ready=True)
+            w1_in = _to_contiguous_resolved(w1)
+            w1_hat = quant_dequant_32x32_bf16(w1_in, _boundary_flag=f_w1, _flag_trusted=True, _trusted=True, _dev_ready=True)
+            out_shape = (*orig_shape[:-1], n)
+            if len(out_shape) == 2:
+                out_2d = _mm_with_dtype(post_hat, w1_hat.t(), x_dtype, _aligned=True)
+                out = out_2d
+            else:
+                out = torch.empty(out_shape, dtype=x_dtype, device=dev)
+                out_2d = out.view(m, n)
+                _mm_with_dtype(post_hat, w1_hat.t(), x_dtype, _aligned=True, out=out_2d)
+            _run_block_scaled_fallback_varlen_m(
+                out_2d,
+                a=preact,
+                a_aux=None,
+                b=w1_in,
+                b_sf=None,
+                cu_i32=None,
+                flag_a=f_post,
+                flag_b=f_w1,
+                total_m=m,
+                n_out=n,
+                k_dim=h,
+                num_experts=1,
+                a_kind=3,
+                b_kind=2,
+                b_is_nk=True,
+                _mark_out=False,
+                _inputs_ready=True,
+                _dev_ready=True,
+            )
+            del post_hat, w1_in, out_2d
+            ctx.cached_w1 = w1_hat if can_cache_w1 else None
+            ctx.cached_w1_flag = f_w1 if can_cache_w1 else None
+            del w1_hat
+        _record_graph_mutated_tensor(out)
 
         ctx.save_for_backward(x_c, preact, w0, w1)
+        ctx.orig_shape = orig_shape
         ctx.x_dtype = x_dtype
         ctx.w0_ver = w0_ver
         ctx.w1_ver = w1_ver
@@ -8187,6 +9460,7 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy: Tensor):
         x_c, preact, w0, w1 = ctx.saved_tensors
+        dev = x_c.device
         _assert_same_device("x_c", x_c, "dy", dy)
         _assert_supported_mxfp8_dtype("dy", dy)
         _require_aligned_tensor("dy", dy)
@@ -8199,13 +9473,6 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
         ctx.cached_w1 = None
         ctx.cached_w0_flag = None
         ctx.cached_w1_flag = None
-        bwd_capturing = _is_cuda_stream_capturing(x_c.device)
-        if bwd_capturing or _safe_tensor_version(w0) != ctx.w0_ver:
-            w0_hat = None
-            w0_flag = None
-        if bwd_capturing or _safe_tensor_version(w1) != ctx.w1_ver:
-            w1_hat = None
-            w1_flag = None
 
         need_x = bool(ctx.needs_input_grad[0])
         need_w0 = bool(ctx.needs_input_grad[1])
@@ -8213,128 +9480,164 @@ class _Sm90Mxfp8TanhGeluMLPFunc(torch.autograd.Function):
         if not (need_x or need_w0 or need_w1):
             return None, None, None, None
 
-        dy_c = _to_contiguous_resolved(dy)
-        flags = _alloc_boundary_flag(x_c.device, 8)
-        f_w1, f_dy_row, f_dy_col, f_post_col, f_dpre_row, f_dpre_col, f_w0, f_x_col = (
-            flags[0:1], flags[1:2], flags[2:3], flags[3:4], flags[4:5], flags[5:6], flags[6:7], flags[7:8]
-        )
-
-        w1_in = _to_contiguous_resolved(w1)
-        if w1_hat is None or w1_flag is None:
-            w1_hat = quant_dequant_32x32_bf16(w1_in, _boundary_flag=f_w1)
-            w1_flag = f_w1
-        dy_row_hat = quant_dequant_1x32_row_bf16(dy_c, _boundary_flag=f_dy_row)
-        dy_col: Optional[Tensor] = quant_dequant_1x32_col_bf16(dy_c, _boundary_flag=f_dy_col) if need_w1 else None
-        dpost = _mm_with_dtype(dy_row_hat, w1_hat, x_dtype)
-        _run_block_scaled_fallback_varlen_m(
-            dpost,
-            a=dy_c,
-            a_aux=None,
-            b=w1_in,
-            b_sf=None,
-            cu_i32=None,
-            flag_a=f_dy_row,
-            flag_b=w1_flag,
-            total_m=int(dy_c.shape[0]),
-            n_out=int(w1_in.shape[1]),
-            k_dim=int(dy_c.shape[1]),
-            num_experts=1,
-            a_kind=1,
-            b_kind=2,
-            b_is_nk=False,
-        )
-        del dy_row_hat, w1_hat, w1_in
-
-        # Quantize recomputed post and dpre directly from FP32 (matching forward's FP32->E4M3 semantics!)
-        post_f32, dpre_f32 = fused_tanh_gelu_fwd_bwd_bf16(preact, dpost, out_dtype=torch.float32)
-        del dpost
-
+        dx: Optional[Tensor] = None
+        dw0: Optional[Tensor] = None
         dw1: Optional[Tensor] = None
-        if need_w1:
-            assert dy_col is not None
-            post_col = quant_dequant_1x32_col_bf16(post_f32, _boundary_flag=f_post_col)
-            dw1 = _mm_with_dtype(dy_col.t(), post_col, w1.dtype)
-            _run_block_scaled_fallback_varlen_k(
-                dw1,
+        with _maybe_cuda_device(dev), _suppress_internal_capture_recording():
+            if w0_hat is not None or w1_hat is not None:
+                bwd_capturing = _is_cuda_stream_capturing(dev, _dev_ready=True)
+                if w0_hat is not None and (bwd_capturing or _safe_tensor_version(w0) != ctx.w0_ver):
+                    w0_hat = None
+                    w0_flag = None
+                if w1_hat is not None and (bwd_capturing or _safe_tensor_version(w1) != ctx.w1_ver):
+                    w1_hat = None
+                    w1_flag = None
+            m = int(x_c.shape[0])
+            n = int(w1.shape[0])
+            dy_res = _to_contiguous_resolved(dy)
+            dy_c = dy_res if dy_res.ndim == 2 else dy_res.view(m, n)
+            flags = _alloc_boundary_flag(dev, 4)
+            f_dpost, f_dw1, f_dx, f_dw0 = flags[0:1], flags[1:2], flags[2:3], flags[3:4]
+
+            w1_in = _to_contiguous_resolved(w1)
+            if w1_hat is None or w1_flag is None:
+                w1_hat = quant_dequant_32x32_bf16(w1_in, _boundary_flag=f_dpost, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                w1_flag = f_dpost
+            dy_row_hat = quant_dequant_1x32_row_bf16(dy_c, _boundary_flag=f_dpost, _flag_trusted=True, _trusted=True, _dev_ready=True)
+            dy_col: Optional[Tensor] = (
+                quant_dequant_1x32_col_bf16(dy_c, _boundary_flag=f_dw1, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                if need_w1
+                else None
+            )
+            dpost = _mm_with_dtype(dy_row_hat, w1_hat, x_dtype, _aligned=True)
+            _run_block_scaled_fallback_varlen_m(
+                dpost,
                 a=dy_c,
                 a_aux=None,
-                b=post_f32,
-                b_aux=None,
-                cu_i32=None,
-                flag_a=f_dy_col,
-                flag_b=f_post_col,
-                total_k=int(dy_c.shape[0]),
-                m_out=int(dy_c.shape[1]),
-                n_out=int(post_f32.shape[1]),
-                num_experts=1,
-                a_kind=1,
-                b_kind=1,
-                add_to_output=False,
-            )
-            del post_col
-        del dy_col, dy_c, post_f32
-
-        dpre_row_hat: Optional[Tensor] = None
-        dpre_col: Optional[Tensor] = None
-        if need_x:
-            dpre_row_hat = quant_dequant_1x32_row_bf16(dpre_f32, _boundary_flag=f_dpre_row)
-        if need_w0:
-            dpre_col = quant_dequant_1x32_col_bf16(dpre_f32, _boundary_flag=f_dpre_col)
-
-        dx: Optional[Tensor] = None
-        if need_x:
-            assert dpre_row_hat is not None
-            w0_in = _to_contiguous_resolved(w0)
-            if w0_hat is None or w0_flag is None:
-                w0_hat = quant_dequant_32x32_bf16(w0_in, _boundary_flag=f_w0)
-                w0_flag = f_w0
-            dx = _mm_with_dtype(dpre_row_hat, w0_hat, x_dtype)
-            _run_block_scaled_fallback_varlen_m(
-                dx,
-                a=dpre_f32,
-                a_aux=None,
-                b=w0_in,
+                b=w1_in,
                 b_sf=None,
                 cu_i32=None,
-                flag_a=f_dpre_row,
-                flag_b=w0_flag,
-                total_m=int(dpre_f32.shape[0]),
-                n_out=int(w0_in.shape[1]),
-                k_dim=int(dpre_f32.shape[1]),
+                flag_a=f_dpost,
+                flag_b=w1_flag,
+                total_m=m,
+                n_out=int(w1_in.shape[1]),
+                k_dim=n,
                 num_experts=1,
                 a_kind=1,
                 b_kind=2,
                 b_is_nk=False,
+                _mark_out=False,
+                _inputs_ready=True,
+                _dev_ready=True,
             )
-            del w0_hat, w0_in
-        else:
-            del w0_hat
-        del dpre_row_hat
+            del dy_row_hat, w1_hat, w1_in
 
-        dw0: Optional[Tensor] = None
-        if need_w0:
-            assert dpre_col is not None
-            x_col = quant_dequant_1x32_col_bf16(x_c, _boundary_flag=f_x_col)
-            dw0 = _mm_with_dtype(dpre_col.t(), x_col, w0.dtype)
-            _run_block_scaled_fallback_varlen_k(
-                dw0,
-                a=dpre_f32,
-                a_aux=None,
-                b=x_c,
-                b_aux=None,
-                cu_i32=None,
-                flag_a=f_dpre_col,
-                flag_b=f_x_col,
-                total_k=int(dpre_f32.shape[0]),
-                m_out=int(dpre_f32.shape[1]),
-                n_out=int(x_c.shape[1]),
-                num_experts=1,
-                a_kind=1,
-                b_kind=1,
-                add_to_output=False,
+            # Quantize recomputed post and dpre directly from FP32 (matching forward's FP32->E4M3 semantics!)
+            post_f32, dpre_f32 = fused_tanh_gelu_fwd_bwd_bf16(
+                preact, dpost, out_dtype=torch.float32, _trusted=True, _dev_ready=True
             )
-            del x_col
-        del dpre_col, dpre_f32
+            del dpost
+
+            if need_w1:
+                assert dy_col is not None
+                post_col = quant_dequant_1x32_col_bf16(post_f32, _boundary_flag=f_dw1, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                dw1 = _mm_with_dtype(dy_col.t(), post_col, w1.dtype, _aligned=True)
+                _run_block_scaled_fallback_varlen_k(
+                    dw1,
+                    a=dy_c,
+                    a_aux=None,
+                    b=post_f32,
+                    b_aux=None,
+                    cu_i32=None,
+                    flag_a=f_dw1,
+                    flag_b=f_dw1,
+                    total_k=m,
+                    m_out=n,
+                    n_out=int(post_f32.shape[1]),
+                    num_experts=1,
+                    a_kind=1,
+                    b_kind=1,
+                    add_to_output=False,
+                    _mark_out=False,
+                    _inputs_ready=True,
+                    _dev_ready=True,
+                )
+                del post_col
+            del dy_col, dy_c, post_f32
+
+            dpre_row_hat: Optional[Tensor] = (
+                quant_dequant_1x32_row_bf16(dpre_f32, _boundary_flag=f_dx, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                if need_x
+                else None
+            )
+            dpre_col: Optional[Tensor] = (
+                quant_dequant_1x32_col_bf16(dpre_f32, _boundary_flag=f_dw0, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                if need_w0
+                else None
+            )
+
+            if need_x:
+                assert dpre_row_hat is not None
+                w0_in = _to_contiguous_resolved(w0)
+                if w0_hat is None or w0_flag is None:
+                    w0_hat = quant_dequant_32x32_bf16(w0_in, _boundary_flag=f_dx, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                    w0_flag = f_dx
+                dx_2d = _mm_with_dtype(dpre_row_hat, w0_hat, x_dtype, _aligned=True)
+                _run_block_scaled_fallback_varlen_m(
+                    dx_2d,
+                    a=dpre_f32,
+                    a_aux=None,
+                    b=w0_in,
+                    b_sf=None,
+                    cu_i32=None,
+                    flag_a=f_dx,
+                    flag_b=w0_flag,
+                    total_m=m,
+                    n_out=int(w0_in.shape[1]),
+                    k_dim=int(dpre_f32.shape[1]),
+                    num_experts=1,
+                    a_kind=1,
+                    b_kind=2,
+                    b_is_nk=False,
+                    _mark_out=False,
+                    _inputs_ready=True,
+                    _dev_ready=True,
+                )
+                dx = dx_2d if dx_2d.shape == ctx.orig_shape else dx_2d.view(ctx.orig_shape)
+                del w0_hat, w0_in
+            else:
+                del w0_hat
+            del dpre_row_hat
+
+            if need_w0:
+                assert dpre_col is not None
+                x_col = quant_dequant_1x32_col_bf16(x_c, _boundary_flag=f_dw0, _flag_trusted=True, _trusted=True, _dev_ready=True)
+                dw0 = _mm_with_dtype(dpre_col.t(), x_col, w0.dtype, _aligned=True)
+                _run_block_scaled_fallback_varlen_k(
+                    dw0,
+                    a=dpre_f32,
+                    a_aux=None,
+                    b=x_c,
+                    b_aux=None,
+                    cu_i32=None,
+                    flag_a=f_dw0,
+                    flag_b=f_dw0,
+                    total_k=m,
+                    m_out=int(dpre_f32.shape[1]),
+                    n_out=int(x_c.shape[1]),
+                    num_experts=1,
+                    a_kind=1,
+                    b_kind=1,
+                    add_to_output=False,
+                    _mark_out=False,
+                    _inputs_ready=True,
+                    _dev_ready=True,
+                )
+                del x_col
+            del dpre_col, dpre_f32
+        _record_graph_mutated_tensor(dx)
+        _record_graph_mutated_tensor(dw0)
+        _record_graph_mutated_tensor(dw1)
 
         return dx, dw0, dw1, None
 
@@ -8350,32 +9653,26 @@ def sm90_mxfp8_tanh_gelu_mlp_fn(
     _assert_supported_mxfp8_dtype("x", x)
     _assert_supported_mxfp8_dtype("w0", w0)
     _assert_supported_mxfp8_dtype("w1", w1)
-    _require_aligned_tensor("x", x)
-    _require_aligned_tensor("w0", w0)
-    _require_aligned_tensor("w1", w1)
+    if x.ndim < 1:
+        raise ValueError(f"Expected x.ndim >= 1, got shape {tuple(x.shape)}")
     orig_shape = x.shape
     k = int(orig_shape[-1])
     h = int(w0.shape[0])
     n = int(w1.shape[0])
-    m = int(math.prod(orig_shape[:-1]))
+    m = int(orig_shape[0]) if x.ndim == 2 else int(math.prod(orig_shape[:-1]))
     if (
         m == 0
         or k == 0
         or h == 0
         or n == 0
-        or (k % MXFP8_BLOCK_SIZE != 0)
-        or (h % MXFP8_BLOCK_SIZE != 0)
-        or (n % MXFP8_BLOCK_SIZE != 0)
+        or (k & 31) != 0
+        or (h & 31) != 0
+        or (n & 31) != 0
     ):
         return _linear_fallback(F.gelu(_linear_fallback(x, w0), approximate="tanh"), w1)
-    x_2d = x.reshape(m, k)
     if not torch.is_grad_enabled():
-        y_2d = sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad(x_2d, w0, w1)
-    else:
-        y_2d = _Sm90Mxfp8TanhGeluMLPFunc.apply(x_2d, w0, w1, bool(cache_mxfp8_weights))
-    out = y_2d.reshape(*orig_shape[:-1], n)
-    _record_graph_mutated_tensor(out)
-    return out
+        return sm90_mxfp8_tanh_gelu_mlp_fwd_no_grad(x, w0, w1)
+    return _Sm90Mxfp8TanhGeluMLPFunc.apply(x, w0, w1, bool(cache_mxfp8_weights))
 
 
 __all__ = [
