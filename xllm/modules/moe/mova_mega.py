@@ -157,17 +157,6 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
             memory_efficient=True,
         )
 
-        self.cema = MultiHeadComplexEMA(
-            mdim, ndim, cema_backend, cema_residual
-        )
-        self.cema_norm = GroupRMSNorm(
-            mdim,
-            num_groups=self.num_kv_heads,
-            elementwise_affine=False,
-            eps=rmsnorm_eps,
-            memory_efficient=True,
-        )
-
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
         # router
         self.router = build_router(
