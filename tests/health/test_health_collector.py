@@ -76,7 +76,8 @@ SCALAR = torch.tensor(1.0)
 
 @pytest.mark.parametrize("flags, record, error", [
     ({}, lambda c: [c.record_activation(0, ONES) for _ in range(2)], "Duplicate activation"),
-    ({}, lambda c: c.record_activation(0, torch.empty(0)), "Empty activation"),
+    ({}, lambda c: c.record_activation(0, torch.empty(0), "post_attention"),
+     r"Empty activation tensor for layer 0 \(post_attention\)"),
     ({}, lambda c: c.record_activation(0, ONES, "mlp"), "Unknown activation point"),
     ({"enable_query_key_stats": True}, lambda c: [c.record_query_key_stats(0, ONES, ONES) for _ in range(2)], "Duplicate query/key"),
     ({"enable_query_key_stats": True}, lambda c: c.record_query_key_stats(0, torch.empty(0), ONES), "Empty query/key"),

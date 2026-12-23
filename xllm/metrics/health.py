@@ -353,7 +353,7 @@ class HealthMetricCollector:
         if layer_idx in records:
             raise RuntimeError(f"Duplicate activation statistics for layer {layer_idx} ({point})")
         if x.numel() == 0:
-            raise RuntimeError(f"Empty activation tensor for layer {layer_idx}")
+            raise RuntimeError(f"Empty activation tensor for layer {layer_idx} ({point})")
 
         records[layer_idx] = self._local_stats(x)
 
