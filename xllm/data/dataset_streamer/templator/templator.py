@@ -19,6 +19,16 @@ except ImportError:  # jinja2 is only needed for chat templates
 # skipping it made the skipped samples depend on thread timing and desynchronized TP ranks.
 _EXPECTED_TEMPLATE_ERRORS = (_JinjaTemplateError, TypeError, KeyError)
 
+# The chat-bricks backend (optional) reports the same kind of data problems with its own
+# errors: a malformed conversation, a template argument it does not accept, or an assistant
+# turn that does not fit the thinking setting. They are deterministic too.
+try:
+    from chat_bricks import ConversationError, PrefillMismatchError, TemplateArgumentError
+except ImportError:  # chat-bricks is only needed for chat_template.backend "chat_bricks"
+    pass
+else:
+    _EXPECTED_TEMPLATE_ERRORS += (ConversationError, PrefillMismatchError, TemplateArgumentError)
+
 
 class Templator:
     def render(self, raw_record: Any) -> str:
@@ -102,11 +112,49 @@ class ChatTemplateError(RuntimeError):
     """A record could not be rendered by the configured chat template."""
 
 
+def _tokenize(
+    conversation: List[Dict[str, Any]],
+    tokenizer: Tokenizer,
+    text_format: str,
+    kwargs: Dict[str, Any],
+    chat_bricks_template: Optional[str],
+) -> Any:
+    """Token ids and assistant mask of a prepared conversation.
+
+    By default the tokenizer's chat template named ``text_format`` does it. With
+    ``chat_bricks_template`` set, that chat-bricks template does it instead, returning the
+    same two fields.
+    """
+    if chat_bricks_template is None:
+        return tokenizer.apply_chat_template(
+            conversation,
+            tokenize=True,
+            add_generation_prompt=False,
+            return_assistant_tokens_mask=True,
+            return_dict=True,
+            chat_template=text_format,
+            **kwargs,
+        )
+    from chat_bricks.utils import tokenize_conversation
+
+    # chat-bricks works on the Hugging Face tokenizer that xllm's tokenizer wraps.
+    out = tokenize_conversation(
+        conversation,
+        tokenizer._tokenizer,
+        chat_bricks_template,
+        max_length=None,
+        return_tensors=None,
+        **kwargs,
+    )
+    return {"input_ids": out["input_ids"], "assistant_masks": out["action_mask"]}
+
+
 def apply_chat_template_randomized(
     conversation: List[Dict[str, Any]],
     tokenizer: Tokenizer,
     text_format: str,
     rng: Optional[Any] = None,
+    chat_bricks_template: Optional[str] = None,
 ) -> Any:
     """
     dl1-compatible HF chat-template path for BBQ mid data.
@@ -183,29 +231,13 @@ def apply_chat_template_randomized(
         kwargs = {}
 
     try:
-        return tokenizer.apply_chat_template(
-            conversation,
-            tokenize=True,
-            add_generation_prompt=False,
-            return_assistant_tokens_mask=True,
-            return_dict=True,
-            chat_template=text_format,
-            **kwargs,
-        )
+        return _tokenize(conversation, tokenizer, text_format, kwargs, chat_bricks_template)
     except _EXPECTED_TEMPLATE_ERRORS as initial_error:
         if not has_tools:
             raise ChatTemplateError(f"chat template rendering failed: {initial_error}") from initial_error
         _repair_tool_schema(conversation)
         try:
-            return tokenizer.apply_chat_template(
-                conversation,
-                tokenize=True,
-                add_generation_prompt=False,
-                return_assistant_tokens_mask=True,
-                return_dict=True,
-                chat_template=text_format,
-                **kwargs,
-            )
+            return _tokenize(conversation, tokenizer, text_format, kwargs, chat_bricks_template)
         except _EXPECTED_TEMPLATE_ERRORS as retry_error:
             raise ChatTemplateError(
                 f"chat template rendering failed after tool-schema repair: {initial_error}"
@@ -218,6 +250,7 @@ def tokenize_multiturn_template(
     text_format: str,
     conversation_key: str = "conversation",
     rng: Optional[Any] = None,
+    chat_bricks_template: Optional[str] = None,
 ) -> Dict[str, Any]:
     if not isinstance(sample, dict):
         raise ChatTemplateError(f"Expected a JSON object, got {type(sample).__name__}")
@@ -225,7 +258,9 @@ def tokenize_multiturn_template(
         raise ChatTemplateError(f"Missing required conversation key {conversation_key!r}")
 
     conversations = sample[conversation_key]
-    tokenized_output = apply_chat_template_randomized(conversations, tokenizer, text_format, rng=rng)
+    tokenized_output = apply_chat_template_randomized(
+        conversations, tokenizer, text_format, rng=rng, chat_bricks_template=chat_bricks_template
+    )
     input_ids = _field(tokenized_output, "input_ids")
     assistant_masks = _field(tokenized_output, "assistant_masks")
 

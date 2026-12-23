@@ -20,6 +20,7 @@ def build_data_loader(tokenizer: Tokenizer, cfg: TrainerConf) -> MultiSourceData
     cfg.dataloader.max_consecutive_skips : invalid records allowed before a source fails
     cfg.dataloader.skip_long_docs : skip overlong non-text records with bestfit
     cfg.dataloader.drop_datasets : comma-separated checkpoint datasets to discard on resume
+    cfg.chat_template        : tokenize chat sources with chat-bricks (default: apply_chat_template)
 
     Defaults come from DataLoaderConfig; this builder does not override them.
     """
@@ -43,4 +44,5 @@ def build_data_loader(tokenizer: Tokenizer, cfg: TrainerConf) -> MultiSourceData
         max_consecutive_skips=max_consecutive_skips,
         skip_long_docs=skip_long_docs,
         drop_datasets=dataloader_cfg.drop_datasets,
+        chat_bricks_template=cfg.chat_template.chat_bricks_template,
     )

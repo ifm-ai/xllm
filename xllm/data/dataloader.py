@@ -5,7 +5,7 @@ PPLDataLoader provides a separate finite JSONL path for perplexity evaluation.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 import numpy as np
 
 from xllm.data.dataset_streamer.dataset_streamer import DatasetStreamer
@@ -57,6 +57,8 @@ class MultiSourceDataLoader:
     - drop_datasets: Comma-separated dataset paths to discard when resuming from a
       checkpoint that has them. Any other checkpoint dataset missing from
       data_mix_str is an error.
+    - chat_bricks_template: chat-bricks template name used to tokenize every chat
+      source. None (default) uses the tokenizer's apply_chat_template.
     """
     def __init__(
         self,
@@ -73,8 +75,10 @@ class MultiSourceDataLoader:
         max_consecutive_skips: int = 10000,
         skip_long_docs: bool = False,
         drop_datasets: str = "",
+        chat_bricks_template: Optional[str] = None,
     ):
         dataset_weights, dataset_json_keys, dataset_source_formats = self._parse_data_mix_str(data_mix_str)
+        self.chat_bricks_template = chat_bricks_template
 
         self.seq_len = seq_len
         self.num_buffered_seq = num_buffered_seq
@@ -242,7 +246,11 @@ class MultiSourceDataLoader:
 
     def _build_feature_builder(self, json_key: str, source_format: str) -> FeatureBuilder:
         if source_format in CHAT_SOURCE_FORMATS:
-            return ChatTemplateFeatureBuilder(source_format, conversation_key=json_key)
+            return ChatTemplateFeatureBuilder(
+                source_format,
+                conversation_key=json_key,
+                chat_bricks_template=self.chat_bricks_template,
+            )
         return DefaultFeatureBuilder(SimpleJsonlTemplator(json_key))
 
     def _seq_src_names(self, infos) -> List[str]:
