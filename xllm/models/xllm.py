@@ -5,13 +5,14 @@ import warnings
 import math
 
 import torch
-from torch import nn
+from torch import Tensor, nn
 from torch.nn.utils import get_total_norm, clip_grads_with_norm_
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
 from xllm.config import ModelConf
 from xllm.data.dataset_streamer.tokenizer import Tokenizer
+from xllm.models.fused_blocks.residual import build_residual_state
 from xllm.distributed import (
     get_context_parallel_world_size,
     get_data_parallel_world_size,
@@ -47,9 +48,11 @@ class XLLModel(nn.Module):
         self.apply_attn_gate = cfg.apply_attn_gate
         self.causal_attn_backend = cfg.causal_attn_backend
 
+        self.fused_block = cfg.fused_block
         self.residual_func = cfg.residual_func
         self.residual_heads = cfg.residual_heads
         self.residual_stream_width = cfg.residual_stream_width
+        self.recompute_stream = cfg.recompute_stream
 
         # hidden dim
         self.ffn_hidden_dim = cfg.ffn_hidden_dim
@@ -74,6 +77,13 @@ class XLLModel(nn.Module):
         self.dropout = cfg.dropout
         self.layerwise_ckpt = cfg.layerwise_ckpt
         self.tokenizer = tokenizer
+
+    def build_residual_kwargs(self, streams: Tensor) -> dict:
+        """Keyword arguments for every layer of one forward: what fused blocks share, if anything."""
+        if not (self.fused_block and self.training):
+            return {}
+        state = build_residual_state(self.residual_func, self.num_layers, self.recompute_stream, streams)
+        return {} if state is None else {'residual_state': state}
 
     @property
     def bos_id(self) -> int:

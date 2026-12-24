@@ -326,7 +326,7 @@ def test_hc_backend():
 @pytest.mark.parametrize('kwargs', [
     dict(residual_stream_width=1), dict(residual_stream_width=2),
     dict(residual_heads=None), dict(residual_heads=0), dict(residual_heads=-1), dict(residual_heads=3),
-    dict(residual_func='base'), dict(ddp_backend='fsdp1')])
+    dict(residual_func='base'), dict(ddp_backend='fsdp1'), dict(recompute_stream=0), dict(recompute_stream=-2)])
 def test_config_refuses(kwargs):
     conf()
     with pytest.raises(AssertionError):
@@ -347,7 +347,7 @@ def test_config_refuses_model_parallel():
         TrainerConf(**args, model_parallel_size=2)
 
 
-def loss_and_grads(cfg, noise=0.0, shape=(2, 64)):
+def loss_and_grads(cfg, noise=0.0, shape=(2, 64), noise_seed=0):
     torch.manual_seed(0)
     with create_on_gpu():
         model = get_model_cls(cfg.arch)(cfg, TOK)
@@ -356,6 +356,7 @@ def loss_and_grads(cfg, noise=0.0, shape=(2, 64)):
         if isinstance(m, IdentityHyperConnectionRead):
             assert m.backend == cfg.hc_backend
     if noise:
+        torch.manual_seed(noise_seed)
         model.embed.register_forward_hook(
             lambda module, args, out: (out.float() * (1 + noise * torch.randn_like(out.float()).sign())).to(out.dtype))
     tokens = torch.randint(3, 256, shape, device='cuda', generator=torch.Generator('cuda').manual_seed(1))

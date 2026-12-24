@@ -126,6 +126,7 @@ class TransformerMoVABlock(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
+        residual_state=None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             fn = TransformerMoVABlockFunction
@@ -202,7 +203,7 @@ class TransformerMoVABlock(nn.Module):
                 self.moe.res_read.weight,
                 self.moe.res_read.bias,
                 self.moe.res_read.scale,
-                None,  # residual_state
+                residual_state,
             )
 
         streams, aux_loss_mova, cache = self.mova(

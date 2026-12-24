@@ -65,6 +65,7 @@ STEP=(
     "pytest|CUDA_VISIBLE_DEVICES=0 python -m pytest tests $(printf '%q ' "${PYTEST_ARGS[@]}")-q -rfEs -p no:cacheprovider"
     "stream_eps_tp2|$TR --nproc_per_node=2 -m pytest -q -p no:cacheprovider tests/test_stream_norm_eps.py $DESELECT_STR"
     "stream_eps_cp2|STREAM_EPS_PARALLEL=cp $TR --nproc_per_node=2 -m pytest -q -p no:cacheprovider tests/test_stream_norm_eps.py $DESELECT_STR"
+    "ihc_parallel|$TR --nproc_per_node=4 -m pytest -q -p no:cacheprovider tests/test_ihc_parallel.py"
     "all2all|$TR --nproc_per_node=8 tests/test_all2all.py"
     "dcp|$TR --nproc_per_node=8 tests/test_dcp.py"
     "muon|$TR --nproc_per_node=8 tests/test_muon.py"

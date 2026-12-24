@@ -266,6 +266,7 @@ class ModelConf(Config):
     recompute_awk: bool = False  # Whether to recompute AWM outputs in fused block in Gekko.
     recompute_fc1_out: bool = False  # Whether to recompute fc1 outputs in dense FFNs or shared experts in fused block.
     recompute_fc3_out: bool = False  # Whether to recompute fc3 outputs in dense SwiGLU FFNs or shared experts in fused block.
+    recompute_stream: int = 1  # How to get the IHC streams back in fused block. k >= 1 saves them every k layers and replays the writes in between. -1 saves none and inverts the writes: least memory, but slower and only exact up to rounding.
     recompute_router: bool = False  # Whether to recompute router scores for MoE/MoVA in fused block.
 
     recompute_logits: bool = False  # Whether to recompute logits in output layer. Independent of fused_block. True = recompute logits and compute grad_X/grad_W during backward, False = precompute grad_X/grad_W during forward.
@@ -281,6 +282,20 @@ class ModelConf(Config):
     @property
     def stream_eps_scale(self) -> float:
         return self.embed_multiplier * self.embed_multiplier
+
+    def _validate_fused_ihc(self):
+        assert self.hc_backend == 'triton', "Fused iHC requires hc_backend='triton'"
+        assert self.attn_act_func == 'softmax', 'Fused iHC requires softmax attention'
+        if self.arch == 'transformer' or self.full_attention_layers:
+            assert not self.apply_conv_in_causal_attn, 'Fused iHC does not support QKV convolution in full attention'
+        if self.arch == 'hybrid':
+            # A hybrid model can interleave full attention with dense Gekko blocks.
+            efficient = set(range(self.num_layers)).difference(self.full_attention_layers)
+            if efficient:
+                dense = self.num_layers if not self.num_experts else (self.num_dense_layers or 0)
+                assert self.efficient_attention_layer == 'gekko' and max(efficient) < dense, \
+                    "Fused iHC supports only dense Gekko blocks outside full attention layers"
+                assert not self.apply_awm_gate, "Fused Gekko does not support AWM gating"
 
     def __post_init__(self):
         assert self.arch in ['transformer', 'hybrid']
@@ -312,7 +327,9 @@ class ModelConf(Config):
             assert self.residual_heads is not None and self.residual_heads > 0, 'ihc requires positive residual_heads'
             assert self.model_dim % self.residual_heads == 0, 'ihc requires residual_heads to divide model_dim'
             assert self.ddp_backend == 'fsdp2', "ihc requires ddp_backend='fsdp2'"
-            assert not self.fused_block, 'Fused iHC is not available'
+            assert self.recompute_stream == -1 or self.recompute_stream >= 1, f'recompute_stream must be -1 or at least 1, got {self.recompute_stream}'
+            if self.fused_block:
+                self._validate_fused_ihc()
         else:
             assert self.residual_stream_width == 1, f'{self.residual_func} residual has a single stream'
 

@@ -105,6 +105,7 @@ class GekkoBlock(nn.Module):
                               Tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
                               Tuple[Tensor, Tensor, Tensor],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
+        residual_state=None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
 
         if self.fused_block and self.training:
@@ -179,7 +180,7 @@ class GekkoBlock(nn.Module):
                 self.nffn.res_read.weight,
                 self.nffn.res_read.bias,
                 self.nffn.res_read.scale,
-                None,  # residual_state
+                residual_state,
             )
 
         streams, cache = self.gca(
