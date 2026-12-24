@@ -23,7 +23,8 @@ def _collector(num_layers=1, **flags):
 
 def _flush(collector):
     for layer_idx in range(collector.num_layers):
-        collector.record_activation(layer_idx, torch.ones(1))
+        for point in ("post_attention", "post_ffn"):
+            collector.record_activation(layer_idx, torch.ones(1), point)
     collector.end_forward()
     logged = []
     collector.flush(SimpleNamespace(log=lambda metrics, step: logged.append(metrics)), 1)

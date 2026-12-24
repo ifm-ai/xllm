@@ -44,5 +44,6 @@ def build_data_loader(tokenizer: Tokenizer, cfg: TrainerConf) -> MultiSourceData
         max_consecutive_skips=max_consecutive_skips,
         skip_long_docs=skip_long_docs,
         drop_datasets=dataloader_cfg.drop_datasets,
+        context_parallel_size=cfg.context_parallel_size,
         save_active_seqs=dataloader_cfg.save_active_seqs,
     )

@@ -104,6 +104,8 @@ def logged_metrics(model, tokens=TOKENS, targets=None, token_mask=None, train=Fa
         (output.float().square().mean() * loss_scale).backward()
     if flags.get("enable_weight_norms") or flags.get("enable_gradient_norms"):
         collector.record_matrix_norms(model, gradient_scale=gradient_scale)
+    if flags.get("norm_gains"):
+        collector.record_norm_gains()
     logged = {}
     collector.flush(SimpleNamespace(log=lambda metrics, step, **_: logged.update(metrics)), 1)
     return logged
@@ -111,6 +113,12 @@ def logged_metrics(model, tokens=TOKENS, targets=None, token_mask=None, train=Fa
 
 def stats(metrics, prefix, names=("mean", "min", "max")):
     return [metrics[f"{prefix}/{name}"] for name in names]
+
+
+def record_layer(collector, layer_idx, x):
+    """Record x at both activation points of one layer, as its block and the layer loop do."""
+    for point in ("post_attention", "post_ffn"):
+        collector.record_activation(layer_idx, x, point)
 
 
 def make_layers_identity(model):

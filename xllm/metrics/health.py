@@ -60,6 +60,14 @@ _GEKKO_OPTIONAL_MATRIX_PARAMETER_PATHS = (
     ("nffn.norm.bias", "mlp/norm/bias"),
 )
 
+# Residual-stream points each decoder layer records, in packing order, and the metric name each
+# gets. A point is the stream after that sublayer has been added back into it, x + attn(x), not
+# the sublayer's own output. On MoE and MoVA layers "post_ffn" is after the MoE.
+#
+# Every point is required: every decoder block records each one, in its unfused forward and in
+# its fused autograd.Function alike. A layer that misses one skips all health metrics on every
+# sampled step, with a warning.
+_ACTIVATION_POINTS = ("post_attention", "post_ffn")
 _MatrixParameterPaths = Tuple[Tuple[str, str], ...]
 _MatrixNormBlock = Tuple[Tuple[str, ...], torch.Tensor, Optional[str]]
 
@@ -183,9 +191,9 @@ def _layer_matrix_counts(layer: Any, paths: _MatrixParameterPaths) -> Tuple[int,
     return matrix_counts(layer, len(_MATRIX_PARAMETER_PATHS))
 
 
-def record_activation(layer_idx: int, x: torch.Tensor) -> None:
+def record_activation(layer_idx: int, x: torch.Tensor, point: str = "post_ffn") -> None:
     if _ACTIVE_COLLECTOR is not None:
-        _ACTIVE_COLLECTOR.record_activation(layer_idx, x)
+        _ACTIVE_COLLECTOR.record_activation(layer_idx, x, point)
 
 
 def record_query_key_stats(
@@ -251,6 +259,37 @@ def record_logits_stats(stats: LogitsStats) -> None:
         _ACTIVE_COLLECTOR.record_logits_stats(stats.sum, stats.count, stats.minimum, stats.maximum)
 
 
+def _norm_gain_path(module_name: str) -> str:
+    """The metric path of one norm module: layers.7.attention.norm -> layer_007/attention/norm."""
+    parts = module_name.split(".")
+    if parts[0] == "layers":
+        return "/".join((f"layer_{int(parts[1]):03d}", *parts[2:]))
+    return "/".join(parts[1:] if parts[0] == "output" else parts)
+
+
+def norm_gain_modules(model: Any) -> Dict[str, Any]:
+    """Metric path -> module for every norm in the model that has a gain.
+
+    Resolved once, when the collector is built, so a model with nothing to log fails at launch.
+    """
+    # Imported here: xllm.modules imports this module, so a module-level import would be circular.
+    from xllm.modules.layer_norm import GroupLayerNorm
+    from xllm.modules.rms_norm import GroupRMSNorm
+    from xllm.modules.timestep_decay_norm import TimestepDecayNorm
+
+    norms: Dict[str, Any] = {}
+    for name, module in model.named_modules():
+        # Every norm class stores its gain as an offset from 1 and applies weight + 1.0.
+        if isinstance(module, (GroupRMSNorm, GroupLayerNorm, TimestepDecayNorm)) and module.weight is not None:
+            path = _norm_gain_path(name)
+            if path in norms:
+                raise ValueError(f"Two norms would log their gain as {path}")
+            norms[path] = module
+    if not norms:
+        raise ValueError("health.norm_gains is on but the model has no norm with a gain")
+    return norms
+
+
 def _pack_extrema(values: list[torch.Tensor]) -> torch.Tensor:
     by_dtype = {}
     for index, value in enumerate(values):
@@ -280,6 +319,7 @@ class HealthMetricCollector:
         enable_gradient_norms: bool = False,
         enable_logits_stats: bool = False,
         enable_gekko_stats: bool = False,
+        norm_gains: Optional[Dict[str, Any]] = None,
         router_stats_layers: Optional[Dict[str, list[int]]] = None,
     ):
         self.enabled = enabled
@@ -290,6 +330,7 @@ class HealthMetricCollector:
         self.enable_gradient_norms = enable_gradient_norms
         self.enable_logits_stats = enable_logits_stats
         self.enable_gekko_stats = enable_gekko_stats
+        self.norm_gains = norm_gains or {}  # from norm_gain_modules(model); empty when the family is off
         self.router_stats_layers = {
             family: sorted(layers) for family, layers in (router_stats_layers or {}).items()
         }
@@ -298,7 +339,7 @@ class HealthMetricCollector:
             raise ValueError(f"Unknown router statistics families: {sorted(unknown)}")
         self.step: Optional[int] = None
         self.recording = False
-        self.decoder_layer_activation_records: Dict[int, _LocalStats] = {}
+        self.decoder_layer_activation_records: Dict[str, Dict[int, _LocalStats]] = {}
         self.query_key_stats_records: Dict[int, Dict[str, _LocalStats]] = {}
         self.gekko_stats_records: Dict[int, Dict[str, _LocalStats]] = {}
         # One block per parameter: (metric names, squared l2 of each logical matrix in it, dashboard prefix).
@@ -310,6 +351,7 @@ class HealthMetricCollector:
             torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
         ]] = None
         self.router_stats_records: Dict[str, Dict[int, _RouterRecord]] = {}
+        self.norm_gain_records: Dict[str, _LocalStats] = {}
 
     def begin_step(self, step: int) -> None:
         global _ACTIVE_COLLECTOR
@@ -321,6 +363,7 @@ class HealthMetricCollector:
         self.expected_matrix_norm_records = None
         self.logits_stats_record = None
         self.router_stats_records = {}
+        self.norm_gain_records = {}
         self.recording = self.enabled and step % self.freq == 0
         _ACTIVE_COLLECTOR = self if self.recording else None
 
@@ -335,15 +378,19 @@ class HealthMetricCollector:
         return x.sum(dtype=torch.float32), min_, max_, x.numel()
 
     @torch.no_grad()
-    def record_activation(self, layer_idx: int, x: torch.Tensor) -> None:
+    def record_activation(self, layer_idx: int, x: torch.Tensor, point: str = "post_ffn") -> None:
+        """Record the residual stream after one sublayer: "post_attention", or "post_ffn" for the layer."""
         if not self.recording:
             return
-        if layer_idx in self.decoder_layer_activation_records:
-            raise RuntimeError(f"Duplicate activation statistics for layer {layer_idx}")
+        if point not in _ACTIVATION_POINTS:
+            raise RuntimeError(f"Unknown activation point {point!r} for layer {layer_idx}")
+        records = self.decoder_layer_activation_records.setdefault(point, {})
+        if layer_idx in records:
+            raise RuntimeError(f"Duplicate activation statistics for layer {layer_idx} ({point})")
         if x.numel() == 0:
-            raise RuntimeError(f"Empty activation tensor for layer {layer_idx}")
+            raise RuntimeError(f"Empty activation tensor for layer {layer_idx} ({point})")
 
-        self.decoder_layer_activation_records[layer_idx] = self._local_stats(x)
+        records[layer_idx] = self._local_stats(x)
 
     @torch.no_grad()
     def record_query_key_stats(
@@ -759,6 +806,25 @@ class HealthMetricCollector:
             )
         self._check_matrix_norm_records(num_matrices)
 
+    @torch.no_grad()
+    def record_norm_gains(self) -> None:
+        """Record every norm gain: one value per channel, so summarise each as RMS and extrema."""
+        if not self.recording or not self.norm_gains:
+            return
+        if self.norm_gain_records:
+            raise RuntimeError("Duplicate norm gain records")
+        for path, module in self.norm_gains.items():
+            weight = module.weight
+            # Each rank holds a shard; its sum of squares and count inflate together under
+            # replication, so their ratio, and the extrema, survive the packed reductions exactly.
+            gains = (weight.to_local() if isinstance(weight, DTensor) else weight).detach().float() + 1.0
+            if gains.numel():
+                minimum, maximum = torch.aminmax(gains)
+            else:  # a rank with no elements of this gain
+                minimum = gains.new_tensor(float("inf"))
+                maximum = -minimum
+            self.norm_gain_records[path] = (gains.square().sum(), minimum, maximum, gains.numel())
+
     def _clear_records(self) -> None:
         self.decoder_layer_activation_records = {}
         self.query_key_stats_records = {}
@@ -767,6 +833,7 @@ class HealthMetricCollector:
         self.expected_matrix_norm_records = None
         self.logits_stats_record = None
         self.router_stats_records = {}
+        self.norm_gain_records = {}
 
     @staticmethod
     def _packed_norm_summaries(
@@ -796,11 +863,15 @@ class HealthMetricCollector:
         self.recording = False
         layers = list(range(self.num_layers))
         problems = []
-        if step != self.step or sorted(self.decoder_layer_activation_records) != layers:
-            problems.append(
-                f"Expected {self.num_layers} activation records at step {self.step}, "
-                f"got layers {sorted(self.decoder_layer_activation_records)} at step {step}"
-            )
+        if step != self.step:
+            problems.append(f"Recorded step {self.step} but flushed at step {step}")
+        for point in _ACTIVATION_POINTS:
+            recorded = sorted(self.decoder_layer_activation_records.get(point, {}))
+            if recorded != layers:
+                problems.append(
+                    f"Expected {self.num_layers} activation records ({point}) at step {self.step}, "
+                    f"got layers {recorded} at step {step}"
+                )
         if self.enable_query_key_stats and sorted(self.query_key_stats_records) != layers:
             problems.append(
                 f"Expected {self.num_layers} query/key records at step {self.step}, "
@@ -815,6 +886,8 @@ class HealthMetricCollector:
                 )
         if self.enable_logits_stats and self.logits_stats_record is None:
             problems.append(f"Missing logit statistics at step {step}")
+        if self.norm_gains and not self.norm_gain_records:
+            problems.append(f"Missing norm gain records at step {step}")
         if (self.enable_weight_norms or self.enable_gradient_norms) and (
             self.expected_matrix_norm_records is None
             or self._num_matrix_norm_records() != self.expected_matrix_norm_records
@@ -868,11 +941,12 @@ class HealthMetricCollector:
         entries = []
         for layer_idx in layers:
             layer = f"layer_{layer_idx:03d}"
-            entries.append((
-                f"activation_stats/{layer}",
-                ("mean", "min", "max"),
-                self.decoder_layer_activation_records[layer_idx],
-            ))
+            for point in _ACTIVATION_POINTS:
+                entries.append((
+                    f"activation_stats/{layer}/{point}",
+                    ("mean", "min", "max"),
+                    self.decoder_layer_activation_records[point][layer_idx],
+                ))
             if self.enable_query_key_stats:
                 qk_stats = self.query_key_stats_records[layer_idx]
                 for name in ("q", "k", *(("kq",) if "kq" in qk_stats else ())):
@@ -893,6 +967,8 @@ class HealthMetricCollector:
                         ("mean", "min", "max"), stats,
                     ))
 
+        norm_gains = [(f"norm_gains/{path}", stats) for path, stats in self.norm_gain_records.items()]
+        entries.extend((prefix, ("rms", "min", "max"), stats) for prefix, stats in norm_gains)
         sums = torch.stack([stats[0] for _, _, stats in entries]).double()
         counts = torch.tensor(
             [stats[3] for _, _, stats in entries],
@@ -979,6 +1055,9 @@ class HealthMetricCollector:
                 if ratio_count == 0:
                     for stat in ("mean", "min", "max"):
                         metrics[f"{prefix}/awk_update_ratio/{stat}"] = float("nan")
+
+        for prefix, _ in norm_gains:  # the entry packed squares, so its mean is still to be rooted
+            metrics[f"{prefix}/rms"] = math.sqrt(max(metrics[f"{prefix}/rms"], 0.0))
 
         if logits_index is not None:
             logit_sum, logit_count, logit_minimum, logit_maximum = torch.stack((

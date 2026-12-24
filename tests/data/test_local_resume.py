@@ -60,6 +60,7 @@ def test_build_data_loader_selects_packing_type(tmp_path, packing_type, packer_c
         batch_size=1,
         data_parallel_rank=0,
         data_parallel_size=1,
+        context_parallel_size=1,
         dataloader=DataLoaderConfig(buffer_size=2, packing_type=packing_type),
     )
     loader = build_data_loader(_Tokenizer(), cfg)
@@ -88,7 +89,7 @@ def test_build_data_loader_preserves_config_values(monkeypatch, overrides):
     data_cfg = DataLoaderConfig(**overrides)
     cfg = SimpleNamespace(
         data="/data/text:1:text:text", seq_len=8, batch_size=2,
-        data_parallel_rank=1, data_parallel_size=4, dataloader=data_cfg,
+        data_parallel_rank=1, data_parallel_size=4, context_parallel_size=2, dataloader=data_cfg,
     )
     monkeypatch.setattr(build_module, "MultiSourceDataLoader", lambda **kwargs: kwargs)
     tokenizer = _Tokenizer()
@@ -99,7 +100,7 @@ def test_build_data_loader_preserves_config_values(monkeypatch, overrides):
         packing_type=data_cfg.packing_type, num_workers=data_cfg.num_workers,
         max_consecutive_skips=data_cfg.max_consecutive_skips,
         skip_long_docs=data_cfg.skip_long_docs, drop_datasets=data_cfg.drop_datasets,
-        save_active_seqs=data_cfg.save_active_seqs,
+        context_parallel_size=2, save_active_seqs=data_cfg.save_active_seqs,
     )
 
 
@@ -127,6 +128,8 @@ def test_pretraining_batch_materializes_all_true_token_mask():
     loader = MultiSourceDataLoader.__new__(MultiSourceDataLoader)
     loader.seq_len = 4
     loader.batch_size = 1
+    loader.context_parallel_size = 1
+    loader.tokenizer = None
     loader._steps = 0
     packed = PackedSeq(
         x=np.array([1, 2, 3, 4], dtype=np.int64),

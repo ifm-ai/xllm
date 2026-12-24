@@ -37,7 +37,7 @@ from xllm.distributed import (
     get_data_parallel_group,
     get_hybrid_shard_data_parallel_group,
 )
-from xllm.distributed.utils import reduce_scalar
+from xllm.distributed.utils import reduce_scalar, reduce_scalars
 from xllm.distributed.slurm import get_global_rank
 from xllm.logger import initialize_logger, add_logger_file_handler
 from xllm.cluster_check import check_cluster
@@ -61,7 +61,8 @@ from xllm.models import build_model
 from xllm.optim import build_optimizer, rescale_grads, restore_optimizer_config
 from xllm.metrics.monitor import GPUMonitor, Timings
 from xllm.metrics.metric_logger import MetricLogger, build_mlogger
-from xllm.metrics.health import HealthMetricCollector
+from xllm.metrics.health import HealthMetricCollector, norm_gain_modules
+from xllm.metrics.data import data_metrics
 from xllm.modules.moe import moe_layer_ids
 from xllm.modules.moe import mova_layer_ids
 from xllm.configuration import cfg_from_cli
@@ -286,7 +287,7 @@ def main(cfg: TrainerConf):
     enable_loggers = cfg.slurm.is_master and not cfg.disable_logging
     enable_wandb = cfg.slurm.is_master and cfg.log_wandb and has_wandb
     enable_health = cfg.health.enabled and not cfg.disable_logging
-    to_log = ["train", "optim", "timings", "cluster_checks"]
+    to_log = ["train", "optim", "timings", "cluster_checks", "data"]
     if cfg.async_eval_ngpus < 1:
         to_log.append("eval")
     if enable_health:
@@ -311,6 +312,7 @@ def main(cfg: TrainerConf):
         enable_gradient_norms=cfg.health.gradient_norms,
         enable_logits_stats=cfg.health.logits_stats,
         enable_gekko_stats=cfg.health.gekko_stats,
+        norm_gains=norm_gain_modules(model) if cfg.health.norm_gains else None,
         router_stats_layers=router_stats_layers,
     )
 
@@ -414,7 +416,7 @@ def main(cfg: TrainerConf):
     losses: List[float] = []
     aux_losses: List[float] = [] if cfg.moe_router_load_balancing_type is not None else None
     grad_norms: List[float] = []
-    padding_truncation_ratios: List[torch.Tensor] = []
+    batch_metrics: List[torch.Tensor] = []  # (padding_ratio, truncation_ratio, attn_work, cp_imbalance, segments) on GPU
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -422,10 +424,9 @@ def main(cfg: TrainerConf):
         torch.cuda.reset_peak_memory_stats()
         # data loading
         t1 = timer()
-        x, y, mask, batch_ratios = next(batch_iterator)
-        if cfg.dataloader.packing_type == "bestfit":
-            # (padding ratio, truncation ratio) on the GPU, read at logging
-            padding_truncation_ratios.append(batch_ratios)
+        x, y, mask, step_metrics = next(batch_iterator)
+        # kept on the GPU and read once at logging
+        batch_metrics.append(step_metrics)
 
         if cfg.sync_check_freq > 0 and state.step % cfg.sync_check_freq == 0:
             logger.info("Checking batch randomness at step: {}, ...".format(state.step))
@@ -470,6 +471,7 @@ def main(cfg: TrainerConf):
         train_loss.backward()
         if enable_health:
             health_collector.record_matrix_norms(model, gradient_scale=state.scale)
+            health_collector.record_norm_gains()
 
         # grad clip
         s_clip = timer()
@@ -614,10 +616,13 @@ def main(cfg: TrainerConf):
                 f"{global_aux_info}"
                 f"mem_retries: {int(agg_gpu_info['gpus/num_alloc_retries_MAX'])}"
             )
+            step_stats = torch.stack(batch_metrics).tolist()
+            attn_works = [s[2] for s in step_stats]
+            cp_imbalances = [s[3] for s in step_stats]
+            segments = [int(s[4]) for s in step_stats]
             if cfg.dataloader.packing_type == "bestfit":
-                padding_ratio, truncation_ratio = torch.stack(padding_truncation_ratios).mean(dim=0).tolist()
-                padding_ratio = reduce_scalar(padding_ratio, op='mean')
-                truncation_ratio = reduce_scalar(truncation_ratio, op='mean')
+                padding_ratio = reduce_scalar(np.mean([s[0] for s in step_stats]).item(), op='mean')
+                truncation_ratio = reduce_scalar(np.mean([s[1] for s in step_stats]).item(), op='mean')
                 logging_info += (
                     f", padding ratio: {padding_ratio * 100:.3f}% ({cfg.seq_len}), "
                     f"truncation ratio: {truncation_ratio * 100:.3f}% ({cfg.global_batch_size})"
@@ -636,17 +641,16 @@ def main(cfg: TrainerConf):
                 "gnorm": avg_gnorm,
                 "gnorm (max)": max_gnorm,
             }
-            if cfg.dataloader.packing_type == "bestfit":
-                metrics.update({
-                    "padding ratio": padding_ratio,
-                    "truncation ratio": truncation_ratio,
-                })
             if global_avg_aux_loss is not None:
                 metrics.update({
                     "aux loss": global_avg_aux_loss,
                     "aux loss (max)": global_max_aux_loss,
                 })
             mloggers["train"].log(metrics, state.step)
+            data_log = data_metrics(data_iterator.buffer_stats(), attn_works, cp_imbalances, segments, reduce_scalars)
+            if cfg.dataloader.packing_type == "bestfit":
+                data_log.update({"padding ratio": padding_ratio, "truncation ratio": truncation_ratio})
+            mloggers["data"].log(data_log, state.step)
             mloggers["cluster_checks"].log(agg_gpu_info, state.step)
             timings.logging += timer() - s_logging
             s_logging = timer()  # update logging time
@@ -659,7 +663,7 @@ def main(cfg: TrainerConf):
             if aux_losses is not None:
                 aux_losses.clear()
             grad_norms.clear()
-            padding_truncation_ratios.clear()
+            batch_metrics.clear()
             t0 = timer()
 
         # checkpoint

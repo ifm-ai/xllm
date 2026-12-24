@@ -60,13 +60,14 @@ def _without_active_seqs(state: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
 class ReplicaBatchIterator:
     """The batches of a MultiSourceDataLoader built on the replica's first rank only (loader None elsewhere).
 
-    next() returns (x, y, mask, ratios) on every rank of the replica, on the current GPU: x and y int64 and mask
-    bool, batch_size x seq_len (MultiSourceDataLoader always gives a mask), and ratios the batch's float64
-    (padding_ratio, truncation_ratio). Nothing is read back to the host, so the next step's kernels can be launched
-    ahead as before. One broadcast per group and batch, of 3 x batch_size x seq_len + 2 int64. get_state is the
-    reader's on every rank (one object broadcast), so the saved data state does not depend on which rank reads,
-    except for the active sequences of the fast restore (BufferAssembler), which only the reader keeps and loads;
-    set_state restores it on the reader only.
+    next() returns (x, y, mask, stats) on every rank of the replica, on the current GPU: x and y int64 and mask
+    bool, batch_size x seq_len (MultiSourceDataLoader always gives a mask), and stats the batch's float64
+    (padding_ratio, truncation_ratio, attn_work, cp_imbalance, segments). Nothing is read back to the host, so the
+    next step's kernels can be launched ahead as before. One broadcast per group and batch, of
+    3 x batch_size x seq_len + 5 int64. get_state and buffer_stats are the reader's on every rank (one object
+    broadcast), so the saved data state and logged buffer metrics do not depend on which rank reads, except for the
+    active sequences of the fast restore (BufferAssembler), which only the reader keeps and loads; set_state
+    restores it on the reader only.
     """
 
     def __init__(self, loader: Optional[MultiSourceDataLoader], batch_size: int, seq_len: int):
@@ -83,8 +84,8 @@ class ReplicaBatchIterator:
 
     def __next__(self) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
         n = self.batch_size * self.seq_len
-        # x, y, mask, then padding_ratio and truncation_ratio as float64 bits
-        buf = torch.empty(3 * n + 2, dtype=torch.int64, device=torch.cuda.current_device())
+        # x, y, mask, then (padding_ratio, truncation_ratio, attn_work, cp_imbalance, segments) as float64 bits
+        buf = torch.empty(3 * n + 5, dtype=torch.int64, device=torch.cuda.current_device())
         if self.loader is not None:
             batch = next(self._batches)
             shape = (self.batch_size, self.seq_len)
@@ -94,13 +95,18 @@ class ReplicaBatchIterator:
             buf[n:2 * n] = torch.from_numpy(batch.y).flatten().cuda()
             buf[2 * n:3 * n] = torch.from_numpy(batch.mask).flatten().cuda()
             buf[3 * n:] = torch.tensor(
-                [batch.padding_ratio, batch.truncation_ratio], dtype=torch.float64
+                [batch.padding_ratio, batch.truncation_ratio, batch.attn_work, batch.cp_imbalance, float(batch.segments)],
+                dtype=torch.float64,
             ).view(torch.int64).cuda()
         buf = _to_replica(buf, is_tensor=True)
         x = buf[:n].view(self.batch_size, self.seq_len)
         y = buf[n:2 * n].view(self.batch_size, self.seq_len)
         mask = buf[2 * n:3 * n].view(self.batch_size, self.seq_len).bool()
         return x, y, mask, buf[3 * n:].view(torch.float64)
+
+    def buffer_stats(self) -> Dict[str, float]:
+        stats = self.loader.buffer_stats() if self.loader is not None else None
+        return _to_replica(stats, is_tensor=False)
 
     def get_state(self) -> Dict[str, Any]:
         state = self.loader.get_state() if self.loader is not None else None

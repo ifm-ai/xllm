@@ -28,6 +28,9 @@ def fake_batch(dp_rank: int, step: int) -> Batch:
         mask=rng.random((BATCH, SEQ)) < 0.7,
         padding_ratio=float(rng.random()),
         truncation_ratio=float(rng.random()) / 3,
+        attn_work=float(rng.random()),
+        cp_imbalance=1.0 + float(rng.random()),
+        segments=int(rng.integers(1, 200)),
     )
 
 
@@ -39,6 +42,9 @@ class FakeLoader:
         while True:
             self.steps += 1
             yield fake_batch(self.dp_rank, self.steps)
+
+    def buffer_stats(self):
+        return {"buffer fill": 0.5 + 0.01 * self.dp_rank, "docs read": float(10 + self.steps)}
 
     def get_state(self):
         return {"steps": self.steps, "dp": self.dp_rank, "rng": np.arange(5) * self.dp_rank}
@@ -58,14 +64,19 @@ def check(tp: int, cp: int, errors: list):
     batches = iter(ReplicaBatchIterator(loader, BATCH, SEQ))
     tag = f"tp{tp} cp{cp} rank {dist.get_rank()}"
     for step in range(1, STEPS + 1):
-        x, y, mask, ratios = next(batches)
+        x, y, mask, stats = next(batches)
         want = fake_batch(dp, step)
-        got = (x.cpu().numpy(), y.cpu().numpy(), mask.cpu().numpy(), ratios.cpu().tolist())
+        want_stats = [want.padding_ratio, want.truncation_ratio, want.attn_work, want.cp_imbalance, float(want.segments)]
+        got = (x.cpu().numpy(), y.cpu().numpy(), mask.cpu().numpy(), stats.cpu().tolist())
         if not (np.array_equal(got[0], want.x) and np.array_equal(got[1], want.y)
-                and np.array_equal(got[2], want.mask) and got[3] == [want.padding_ratio, want.truncation_ratio]):
+                and np.array_equal(got[2], want.mask) and got[3] == want_stats):
             errors.append(f"{tag} step {step}: batch differs from its reader's")
-        if x.dtype != torch.int64 or mask.dtype != torch.bool or ratios.dtype != torch.float64 or not x.is_cuda:
-            errors.append(f"{tag}: dtypes/device {x.dtype} {mask.dtype} {ratios.dtype} {x.device}")
+        if x.dtype != torch.int64 or mask.dtype != torch.bool or stats.dtype != torch.float64 or not x.is_cuda:
+            errors.append(f"{tag}: dtypes/device {x.dtype} {mask.dtype} {stats.dtype} {x.device}")
+    buf_stats = batches.buffer_stats()
+    want_buf_stats = {"buffer fill": 0.5 + 0.01 * dp, "docs read": float(10 + STEPS)}
+    if buf_stats != want_buf_stats:
+        errors.append(f"{tag}: buffer_stats {buf_stats} != {want_buf_stats}")
     state = batches.get_state()
     if state["steps"] != STEPS or state["dp"] != dp or not np.array_equal(state["rng"], np.arange(5) * dp):
         errors.append(f"{tag}: data state {state} is not its reader's")

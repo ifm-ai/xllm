@@ -38,6 +38,7 @@ def _without_fast_restore(state):
     state["assembler"].pop("active_seqs")
     state["assembler"].pop("next_refill_state")
     state["assembler"].pop("fast_restore_key", None)
+    state["assembler"].pop("active_stats", None)
     return state
 
 
@@ -53,13 +54,17 @@ def test_fast_restore_matches_uninterrupted_run(tmp_path, n_before, packing_type
         for _ in range(n_before):
             next(reference)
         state = copy.deepcopy(reference.get_state())
+        ref_stats = reference.buffer_stats()
         expected = [next(reference) for _ in range(10)]
         if n_before > 0:
             assert "active_seqs" in state["assembler"] and "next_refill_state" in state["assembler"]
+            assert state["assembler"].get("active_stats") == ref_stats
         for restore_state in ([state, _without_fast_restore(state)] if n_before > 0 else [state]):
             restored = _build_loader(str(tmp_path), packing_type, sync_refill)
             loaders.append(restored)
             restored.set_state(copy.deepcopy(restore_state))
+            if n_before > 0 and "active_stats" in restore_state["assembler"]:
+                assert restored.buffer_stats() == ref_stats
             for expected_batch, actual_batch in zip(expected, [next(restored) for _ in range(10)]):
                 _assert_batch_equal(expected_batch, actual_batch)
             # the state after the restore is again the uninterrupted run's
@@ -141,6 +146,7 @@ def test_save_active_seqs_flag_defaults_off_and_falls_back_to_rebuild(tmp_path):
             next(default_loader)
         default_state = default_loader.get_state()
         assert "active_seqs" not in default_state["assembler"]
+        assert "active_stats" not in default_state["assembler"]
         assert "next_refill_state" not in default_state["assembler"]
         assert "fast_restore_key" not in default_state["assembler"]
 
@@ -151,6 +157,18 @@ def test_save_active_seqs_flag_defaults_off_and_falls_back_to_rebuild(tmp_path):
         fast_state = copy.deepcopy(fast_loader.get_state())
         expected = [next(fast_loader) for _ in range(6)]
         assert "active_seqs" in fast_state["assembler"]
+        assert fast_state["assembler"]["active_stats"]
+
+        # Missing active_stats (pre-#197 checkpoint) falls back to rebuild so buffer_stats() is non-empty.
+        no_stats_state = copy.deepcopy(fast_state)
+        no_stats_state["assembler"].pop("active_stats")
+        legacy_restored = _build_loader(str(tmp_path), "bestfit", True, save_active_seqs=True)
+        loaders.append(legacy_restored)
+        legacy_restored.set_state(no_stats_state)
+        assert legacy_restored.buffer_stats()
+        assert all(s is not None for s in legacy_restored.assembler._buffers[legacy_restored.assembler._active])
+        for exp, got in zip(expected, [next(legacy_restored) for _ in range(6)]):
+            _assert_batch_equal(exp, got)
 
         # With save_active_seqs=False, resuming from a checkpoint that has active_seqs falls back to rebuild.
         rebuilt = _build_loader(str(tmp_path), "bestfit", True, save_active_seqs=False)

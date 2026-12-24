@@ -6,6 +6,7 @@ from xllm.modules import (
     GatedChunkAttention,
 )
 from xllm.config import ModelConf
+from xllm.metrics import health
 from xllm.models.blocks.gca_ffn import (
     gca_num_params,
     gca_non_matmul_flops_per_token
@@ -95,6 +96,7 @@ class GekkoMoEBlock(nn.Module):
         streams, cache = self.gca(
             streams, freqs_cis, bos_mask, segment_idx, prev_segment_count, attn_stability_control, deterministic, cache
         )
+        health.record_activation(self.layer_id, streams, "post_attention")
         # MoE
         streams, aux_loss = self.moe(streams, moe_router_load_balancing_type)
         return streams, aux_loss, cache

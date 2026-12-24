@@ -139,7 +139,7 @@ class Transformer(XLLModel):
                     attn_stability_control, deterministic, layer_cache
                 )
 
-            health.record_activation(i, streams)
+            health.record_activation(i, streams, "post_ffn")
 
             if aux_loss is not None:
                 aux_loss_sum = aux_loss if aux_loss_sum is None else aux_loss_sum + aux_loss
