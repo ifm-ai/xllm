@@ -224,6 +224,7 @@ class GekkoOutputLayer(nn.Module):
             x = x + finite_zero_anchor(prev_tensor, x)
 
         logits = self.output(x).float()
+        health.record_logits(logits, y, mask)
         if y is None:
             return logits, cache
         else:
