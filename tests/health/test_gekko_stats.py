@@ -153,6 +153,8 @@ def test_gekko_records_must_follow_the_hook_order():
         collector.record_gekko_query_key_stats(0, Q, K, SQ, sca_key_l2=SK_L2)
     with pytest.raises(RuntimeError, match="Duplicate Gekko branches"):
         collector.record_gekko_branches(0, SCA, AWK, GATE)
+    with pytest.raises(RuntimeError, match="update ratio after the branches"):  # which reduced the ratios
+        collector.record_gekko_update_ratio(0, RATIOS[0])
 
 
 @pytest.mark.parametrize("partial, message", [

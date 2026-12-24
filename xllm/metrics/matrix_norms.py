@@ -93,6 +93,11 @@ def squared_l2(x):
     return torch.linalg.vector_norm(x.detach().reshape(-1), dtype=torch.float32).square()
 
 
+def each_squared_l2(tensors):
+    """squared_l2 of every tensor as one vector: one batched reduction, not one launched per tensor."""
+    return torch.stack(torch._foreach_norm(tensors, 2, dtype=torch.float32)).square()
+
+
 def flat_slice_squared_l2(local_values, param_offset, shape, selection):
     """Intersect a contiguous FSDP1 parameter fragment with a logical matrix."""
     if selection.dim is None:
@@ -141,32 +146,25 @@ def _partition_offsets(local, selections, offsets):
             covered = stop
     if covered != local.shape[dim]:
         raise RuntimeError("Packed matrix slices do not cover the local shard")
-    return torch.tensor(boundaries, device=local.device, dtype=torch.int64)
+    return boundaries
 
 
-def partitioned_squared_l2(local, selections, offsets, partitions=None):
-    """Reduce a packed local matrix once, including partial and unowned slices."""
-    dim = selections[0].dim
-    key = (local.device, tuple(local.shape), offsets[dim],
-           tuple((s.dim, s.start, s.stop) for s in selections))
-    boundaries = None if partitions is None else partitions.get(key)
-    if boundaries is None:
-        boundaries = _partition_offsets(local, selections, offsets)
-        if partitions is not None:
-            partitions[key] = boundaries
-    if local.numel() == 0:
-        return local.new_zeros(len(selections), dtype=torch.float32)
+def packed_squared_l2(locals_, dims, boundaries):
+    """Squared l2 of every slice of several packed local matrices, reduced together.
 
-    axis_squares = torch.linalg.vector_norm(local.detach(), dim=1 - dim, dtype=torch.float32).square()
+    boundaries chains the matrices' partition offsets: where each slice starts along its matrix's dim, then the end.
+    """
+    axis_norms = torch.cat([
+        torch.linalg.vector_norm(local.detach(), dim=1 - dim, dtype=torch.float32) for local, dim in zip(locals_, dims)
+    ])
     # The host-side partition check makes GPU validation/synchronization unnecessary.
-    return torch.segment_reduce(axis_squares, "sum", offsets=boundaries, unsafe=True)
+    return torch.segment_reduce(axis_norms.square(), "sum", offsets=boundaries, unsafe=True)
 
 
-def dtensor_squared_l2(x, selections, partitions):
+def dtensor_partition_offsets(x, selections):
+    """Where each slice of a packed DTensor starts in this rank's shard, then the shard's length; fixed for a run."""
     local = x.to_local()
-    if len(selections) == 1 and selections[0].dim is None:
-        return squared_l2(local).reshape(1)
     local_shape, offsets = compute_local_shape_and_global_offset(x.shape, x.device_mesh, x.placements)
     if tuple(local.shape) != local_shape:
         raise RuntimeError("DTensor local shape does not match its shard metadata")
-    return partitioned_squared_l2(local, selections, offsets, partitions)
+    return _partition_offsets(local, selections, offsets)
