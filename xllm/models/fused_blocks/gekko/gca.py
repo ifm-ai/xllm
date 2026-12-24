@@ -18,6 +18,7 @@ from xllm.modules.fused_ops import (
     adaptive_working_memory_accum_fwd,
     adaptive_working_memory_bwd,
 )
+from xllm.models.fused_blocks.residual import FusedResidual
 from xllm.models.fused_blocks.utils import (
     layer_or_rmsnorm_fwd,
     rmsnorm_fwd,
@@ -76,7 +77,7 @@ class GCABlockFunction(torch.autograd.Function):
     def forward(
         ctx: Any,
         layer_id: int,
-        x: torch.Tensor,  # (bsz, slen, d/MP)
+        streams: torch.Tensor,
         freqs_cis: Optional[torch.Tensor],  # (slen, d)
         bos_mask: Optional[torch.Tensor],  # (bsz, slen)
         segment_idx: Optional[torch.Tensor],  # (bsz, slen)
@@ -128,8 +129,6 @@ class GCABlockFunction(torch.autograd.Function):
         ffn_norm_eps: float,
         rmsnorm_eps: float,
         apply_rmsnorm: bool,
-        residual_func: str,
-        residual_heads: Optional[int],
         attn_stability_control: int,
         deterministic: bool,
         recompute_q: bool,
@@ -138,15 +137,24 @@ class GCABlockFunction(torch.autograd.Function):
         recompute_awk: bool,
         recompute_fc1_out: bool,
         recompute_fc3_out: bool,
+        attn_res: FusedResidual,
+        attn_res_w: Optional[torch.Tensor],
+        attn_res_bias: Optional[torch.Tensor],
+        attn_res_scale: Optional[torch.Tensor],
+        ffn_res: FusedResidual,
+        ffn_res_w: Optional[torch.Tensor],
+        ffn_res_bias: Optional[torch.Tensor],
+        ffn_res_scale: Optional[torch.Tensor],
+        residual_state: Any,
     ) -> Tuple[torch.Tensor, None, None]:
 
         assert timenorm_local_groups is not None
         attn_gate_fn = {"silu": F.silu, "softplus": partial(F.softplus, beta=math.log(2))}[attn_gate_func]
         assert attn_gate_fn is not None
 
+        x, attn_res_ctx = attn_res.read_fwd(streams, attn_res_w, attn_res_bias, attn_res_scale, residual_state)
         bsz, seq_len, _ = x.size()
         width = q_conv_w.shape[1]
-        residual = x
         recv_from_prev = should_recv_from_prev()
         send_to_next = should_send_to_next()
         sca_scale = 1.0 / math.sqrt(head_dim)
@@ -380,8 +388,8 @@ class GCABlockFunction(torch.autograd.Function):
         xh, xh_rng_state = memory_efficient_dropout_fwd(xh, dropout, True)
 
         # residual
-        xo = torch.add(xh, residual, out=xh)
-        residual = xo
+        streams, attn_res_saved = attn_res.write_fwd(xh, attn_res_ctx)
+        xo, ffn_res_ctx = ffn_res.read_fwd(streams, ffn_res_w, ffn_res_bias, ffn_res_scale, residual_state)
 
         if send_to_next:
             handle1.wait()
@@ -408,10 +416,9 @@ class GCABlockFunction(torch.autograd.Function):
         out, _ = reduce_scatter(out, parallel_region='model', async_op=False)
         out, out_rng_state = memory_efficient_dropout_fwd(out, dropout, True)
         # residual
-        out = torch.add(out, residual)
+        out, ffn_res_saved = ffn_res.write_fwd(out, ffn_res_ctx)
 
         ctx.save_for_backward(
-            x,  # (bsz, slen, d/MP)
             freqs_cis,  # (slen, s)
             bos_mask,  # (bsz, slen)
             segment_idx,  # (bsz, slen)
@@ -451,9 +458,10 @@ class GCABlockFunction(torch.autograd.Function):
             awk_out if not recompute_awk else None,  # (bsz, slen, v/MP)
             memory,  # (bsz, h/MP, s/(h*MP), v/(h*MP))
             log_norm_term,  # (bsz, h/MP, s/MP)
-            xo,  # (bsz, slen, d/MP)
             h1 if not recompute_fc1_out else None,  # (bsz*slen, v/MP)
             h3 if not recompute_fc3_out else None,  # (bsz*slen, v/MP)
+            *attn_res_saved,
+            *ffn_res_saved,
         )
         ctx.local_heads = local_heads
         ctx.local_kv_heads = local_kv_heads
@@ -474,8 +482,10 @@ class GCABlockFunction(torch.autograd.Function):
         ctx.ffn_norm_eps = ffn_norm_eps
         ctx.rmsnorm_eps = rmsnorm_eps
         ctx.apply_rmsnorm = apply_rmsnorm
-        ctx.residual_func = residual_func
-        ctx.residual_heads = residual_heads
+        ctx.attn_res = attn_res
+        ctx.ffn_res = ffn_res
+        ctx.residual_state = residual_state
+        ctx.num_attn_res_saved = len(attn_res_saved)
         ctx.sca_backend = sca_backend
         ctx.deterministic = deterministic
         ctx.attn_stability_control = attn_stability_control
@@ -500,7 +510,6 @@ class GCABlockFunction(torch.autograd.Function):
         assert cache is None and aux_loss_grad is None
 
         (
-            x,  # (bsz, slen, d/MP)
             freqs_cis,  # (slen, s)
             bos_mask,  # (bsz, slen)
             segment_idx,  # (bsz, slen)
@@ -540,14 +549,20 @@ class GCABlockFunction(torch.autograd.Function):
             awk_out,  # (bsz, slen, v/MP)
             memory,  # (bsz, h/MP, s/(h*MP), v/(h*MP))
             log_norm_term,  # (bsz, h/MP, s/MP)
-            xo,  # (bsz, slen, d/MP)
             h1,  # (bsz*slen, v/MP)
             h3,  # (bsz*slen, v/MP)
+            *res_saved,
         ) = ctx.saved_tensors
 
-        bsz, seq_len, _ = x.size()
+        attn_res = ctx.attn_res
+        ffn_res = ctx.ffn_res
+        residual_state = ctx.residual_state
+        attn_res_saved, ffn_res_saved = res_saved[:ctx.num_attn_res_saved], res_saved[ctx.num_attn_res_saved:]
+        xo, ffn_res_ctx = ffn_res.recover(ffn_res_saved, residual_state)
+        x, attn_res_ctx = attn_res.recover(attn_res_saved, residual_state)
+        out_grad, ffn_res_ctx = ffn_res.write_bwd(out_grad, ffn_res_ctx)
+        bsz, seq_len, _ = xo.size()
         width = q_conv_w.shape[1]
-        residual_grad = out_grad
 
         recv_from_prev = ctx.recv_from_prev
         send_to_next = ctx.send_to_next
@@ -582,8 +597,6 @@ class GCABlockFunction(torch.autograd.Function):
         ffn_norm_eps = ctx.ffn_norm_eps
         rmsnorm_eps = ctx.rmsnorm_eps
         apply_rmsnorm = ctx.apply_rmsnorm
-        residual_func = ctx.residual_func
-        residual_heads = ctx.residual_heads
         attn_stability_control = ctx.attn_stability_control
         deterministic = ctx.deterministic
         sca_backend = ctx.sca_backend
@@ -643,8 +656,12 @@ class GCABlockFunction(torch.autograd.Function):
             xo, xo_mean, xo_invvar, ffn_norm_w, ffn_norm_b, ffn_norm_local_groups, apply_rmsnorm, False,
         )
 
-        residual_grad = torch.add(xo_grad, residual_grad, out=xo_grad)
-        xh_grad = residual_grad
+        del xo, xf, out_grad
+        # residual
+        streams_grad, ffn_res_w_grad, ffn_res_bias_grad, ffn_res_scale_grad = ffn_res.read_bwd(xo_grad, ffn_res_ctx)
+        del xo_grad, ffn_res_ctx
+        xh_grad, attn_res_ctx = attn_res.write_bwd(streams_grad, attn_res_ctx)
+        del streams_grad
         xh_grad = memory_efficient_dropout_bwd(xh_grad, dropout, xh_rng_state)
         xh_grad, handle_xh = all_gather(xh_grad, parallel_region='model', async_op=True)
 
@@ -992,7 +1009,7 @@ class GCABlockFunction(torch.autograd.Function):
             handle1 = None
 
         # residual connection
-        x_grad = torch.add(x_grad, residual_grad, out=x_grad)
+        x_grad, attn_res_w_grad, attn_res_bias_grad, attn_res_scale_grad = attn_res.read_bwd(x_grad, attn_res_ctx)
         wr_grad = torch.mm(rmx_grad.t(), mx_flat)
         br_grad = None if br is None else rmx_grad.sum(dim=0)
         wq_grad = torch.mm(xq_grad.t(), mx_flat)
@@ -1061,8 +1078,6 @@ class GCABlockFunction(torch.autograd.Function):
             None,  # ffn_norm_eps
             None,  # rmsnorm_eps
             None,  # apply_rmsnorm
-            None,  # residual_func
-            None,  # residual_heads
             None,  # attn_stability_control
             None,  # deterministic
             None,  # recompute_q
@@ -1071,6 +1086,15 @@ class GCABlockFunction(torch.autograd.Function):
             None,  # recompute_awk
             None,  # recompute_fc1_out
             None,  # recompute_fc3_out
+            None,  # attn_res
+            attn_res_w_grad,
+            attn_res_bias_grad,
+            attn_res_scale_grad,
+            None,  # ffn_res
+            ffn_res_w_grad,
+            ffn_res_bias_grad,
+            ffn_res_scale_grad,
+            None,  # residual_state
         )
 
 

@@ -50,6 +50,8 @@ class BaseResidualRead(ResidualRead):
     def __init__(self, model_dim: int):
         super().__init__()
         self.model_dim = model_dim
+        for name in ("weight", "bias", "scale"):  # what a fused block takes from any read
+            self.register_parameter(name, None)
 
     def forward(self, streams) -> Tuple[Tensor, Tensor]:
         return streams, streams

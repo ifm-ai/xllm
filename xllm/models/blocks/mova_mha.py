@@ -11,6 +11,7 @@ from xllm.config import ModelConf
 from xllm.models.fused_blocks import (
     TransformerMoVABlockFunction,
 )
+from xllm.models.fused_blocks.residual import build_fused_residual
 from xllm.models.blocks.mha_ffn import mha_non_matmul_flops_per_token
 from xllm.models.blocks.mha_moe import moe_num_params
 
@@ -111,6 +112,8 @@ class TransformerMoVABlock(nn.Module):
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
         )
+        if self.fused_block:
+            self.attn_res, self.ffn_res = build_fused_residual(cfg, layer_id)
 
     def forward(
         self,
@@ -183,8 +186,6 @@ class TransformerMoVABlock(nn.Module):
                 self.moe.norm.eps,
                 self.rmsnorm_eps,
                 self.apply_rmsnorm,
-                self.residual_func,
-                self.residual_heads,
                 attn_stability_control,
                 deterministic,
                 self.recompute_q,
@@ -193,6 +194,15 @@ class TransformerMoVABlock(nn.Module):
                 self.recompute_fc1_out,
                 self.recompute_fc3_out,
                 self.recompute_router,
+                self.attn_res,
+                self.mova.res_read.weight,
+                self.mova.res_read.bias,
+                self.mova.res_read.scale,
+                self.ffn_res,
+                self.moe.res_read.weight,
+                self.moe.res_read.bias,
+                self.moe.res_read.scale,
+                None,  # residual_state
             )
 
         streams, aux_loss_mova, cache = self.mova(

@@ -95,5 +95,5 @@ kernel as the gate contribution. PyTorch keeps the original streams.
 ## Local verification
 
 ```bash
-PYTHONPATH=. python -m pytest -q tests/test_ihc_ops.py tests/test_ihc.py
+PYTHONPATH=. python -m pytest -q tests/test_ihc_ops.py tests/test_ihc.py tests/test_fused_residual.py
 ```
