@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from tests.health.helpers import logged_metrics, shard, stats, tiny_transformer
+from tests.health.helpers import logged_metrics, record_layer, shard, stats, tiny_transformer
 from xllm.config import ModelConf
 from xllm.metrics.health import HealthMetricCollector, _norm_gain_path, norm_gain_modules
 from xllm.models.hybrid import HybridModel
@@ -53,7 +53,7 @@ def logged_gains(norm_gains):
     """The gains one sampled step logs for these norms. No forward: a gain is a parameter."""
     collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1, norm_gains=norm_gains)
     collector.begin_step(1)
-    collector.record_activation(0, torch.ones(2))
+    record_layer(collector, 0, torch.ones(2))
     collector.record_norm_gains()
     collector.end_forward()
     logged = {}
@@ -285,7 +285,7 @@ def test_a_step_retried_after_an_overflow_records_its_gains_again():
     collector.begin_step(1)
     collector.record_norm_gains()  # the loss scale overflows here: train.py restarts the step without a flush
     collector.begin_step(1)
-    collector.record_activation(0, torch.ones(2))
+    record_layer(collector, 0, torch.ones(2))
     collector.record_norm_gains()
     collector.end_forward()
     logged = {}
@@ -299,7 +299,7 @@ def test_a_step_that_never_records_gains_is_skipped(caplog):
     norms = norm_gain_modules(tiny_transformer(1))
     collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1, norm_gains=norms)
     collector.begin_step(1)
-    collector.record_activation(0, torch.ones(2))
+    record_layer(collector, 0, torch.ones(2))
     collector.end_forward()
     logged = []
 
