@@ -3,6 +3,7 @@ import math
 import torch
 from torch import Tensor, nn
 
+from xllm.distributed import get_model_parallel_rank
 from xllm.modules.fused_ops import IHCWriteContext, ihc_read, ihc_write
 from xllm.optim.muon_spec import register_muon
 from xllm.utils import get_init_fn
@@ -24,8 +25,12 @@ class IdentityHyperConnectionRead(HyperConnectionRead):
         self.backend = backend
         # Stack one projection per head so Muon can update the matrices independently.
         fan_in = stream_width * self.head_dim
-        self.weight = nn.Parameter(torch.empty(self.n_local_heads * fan_in, 2 * stream_width))
-        get_init_fn('gaussian', dim=fan_in)(self.weight, generator=_separate_generator(self.weight.device))
+        # Initialize in global head order so a fixed seed gives the same model at any TP size.
+        weight = torch.empty(num_heads * fan_in, 2 * stream_width)
+        get_init_fn('gaussian', dim=fan_in)(weight, generator=_separate_generator(weight.device))
+        if self.n_local_heads < num_heads:
+            weight = weight.split(self.n_local_heads * fan_in)[get_model_parallel_rank()].clone()
+        self.weight = nn.Parameter(weight)
 
         # Keep the single-head checkpoint shapes. At zero logits read the mean and write the full update.
         head_shape = () if num_heads == 1 else (self.n_local_heads,)
@@ -33,7 +38,7 @@ class IdentityHyperConnectionRead(HyperConnectionRead):
         bias[..., :stream_width] = -math.log(stream_width - 1)
         self.bias = nn.Parameter(bias)
         self.scale = nn.Parameter(torch.full((*head_shape, 2), 0.01))
-        register_muon(self, "weight", layout="(h i) o", i=fan_in)
+        register_muon(self, "weight", layout="(h i) o", i=fan_in, tp_dim=0)
 
     def forward(self, streams: Tensor) -> tuple[Tensor, IHCWriteContext]:
         return ihc_read(streams, self.weight, self.bias, self.scale, self.eps, backend=self.backend)

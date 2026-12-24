@@ -2,12 +2,12 @@
 
 ## Configuration
 
-Set the following fields on a model with FSDP2 and `model_parallel_size=1`.
+Set the following fields on a model with FSDP2.
 
 ```python
 residual_func = "ihc"
 residual_stream_width = 4
-residual_heads = 1
+residual_heads = 4
 hc_backend = "triton"
 fused_block = True
 recompute_stream = 1
@@ -104,6 +104,19 @@ except for `go` with `inplace=True`, which must be contiguous and writable.
 `ctx` holds the streams, the write gates `b` and the backend. With Triton its
 streams are a view, so the direct gradient reaches the read backward in the same
 kernel as the gate contribution. PyTorch keeps the original streams.
+
+## Tensor parallelism
+
+Like Ortho, iHC partitions the hidden width at head boundaries. Set
+`residual_heads` to a multiple of `model_parallel_size`. For example, with
+`model_dim=4096`, eight residual heads and TP=4, each rank owns two heads
+of width 512 across all four streams. A single residual head requires TP=1.
+
+Each rank owns the matching projection rows, biases and scales. The read,
+write and their backward passes run locally. Attention and FFN keep their
+existing collectives. For per-rank storage estimates below, use the local
+width and local head count. The fused Gekko block requires TP=1 for all
+residual types. Use ordinary Gekko with TP.
 
 ## Residuals of the fused blocks
 

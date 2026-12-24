@@ -610,7 +610,12 @@ class TrainerConf(Config):
         assert self.seq_len % self.model.chunk_size == 0, f"{self.seq_len}/{self.model.chunk_size}"
         assert self.valid.seq_len % self.model.chunk_size == 0, f"{self.valid.seq_len}/{self.model.chunk_size}"
 
-        assert self.model.residual_func != 'ihc' or self.model_parallel_size == 1, "ihc does not support model parallel."
+        if self.model.residual_func == 'ihc':
+            assert self.model.residual_heads % self.model_parallel_size == 0, \
+                'ihc requires residual_heads divisible by model_parallel_size'
+            if self.model.fused_block and self.model.arch == 'hybrid' and self.model_parallel_size > 1:
+                assert len(set(self.model.full_attention_layers)) == self.model.num_layers, \
+                    'Fused iHC does not support model parallelism in Gekko blocks'
         assert self.model.num_heads % self.model_parallel_size == 0, f"{self.model.num_heads}/{self.model_parallel_size}"
         assert self.model.layernorm_num_groups == 1 or self.model.layernorm_num_groups % self.model_parallel_size == 0, \
             f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"
