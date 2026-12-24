@@ -6,7 +6,16 @@ from typing import Any
 
 from xllm.config import HealthConf
 from xllm.metrics.health import HealthMetricCollector, norm_gain_modules
+from xllm.modules.adaptive_working_memory import AdaptiveWorkingMemory
 from xllm.modules.moe import moe_layer_ids, mova_layer_ids
+
+
+def gekko_stats_layer_ids(model: Any) -> list[int]:
+    """Decoder layers that record Gekko statistics: Gekko and Hare layers, whose mixer has a working memory."""
+    layers = sorted(module.layer_id for module in model.modules() if isinstance(module, AdaptiveWorkingMemory))
+    if not layers:
+        raise ValueError("health.gekko_stats is on but the model has no Gekko or Hare layer")
+    return layers
 
 
 def build_health_collector(cfg: HealthConf, model: Any, num_layers: int, enabled: bool) -> HealthMetricCollector:
@@ -29,7 +38,7 @@ def build_health_collector(cfg: HealthConf, model: Any, num_layers: int, enabled
         enable_weight_norms=cfg.weight_norms,
         enable_gradient_norms=cfg.gradient_norms,
         enable_logits_stats=cfg.logits_stats,
-        enable_gekko_stats=cfg.gekko_stats,
+        gekko_stats_layers=gekko_stats_layer_ids(model) if cfg.gekko_stats else None,
         norm_gains=norm_gain_modules(model) if cfg.norm_gains else None,
         router_stats_layers=router_stats_layers,
     )

@@ -332,18 +332,19 @@ class HealthMetricCollector:
         enable_weight_norms: bool = False,
         enable_gradient_norms: bool = False,
         enable_logits_stats: bool = False,
-        enable_gekko_stats: bool = False,
+        gekko_stats_layers: Optional[list[int]] = None,
         norm_gains: Optional[Dict[str, Any]] = None,
         router_stats_layers: Optional[Dict[str, list[int]]] = None,
     ):
         self.enabled = enabled
         self.freq = freq
         self.num_layers = num_layers
-        self.enable_query_key_stats = enable_query_key_stats or enable_gekko_stats
+        self.gekko_stats_layers = sorted(gekko_stats_layers or [])  # from gekko_stats_layer_ids(model)
+        self.enable_gekko_stats = bool(self.gekko_stats_layers)
+        self.enable_query_key_stats = enable_query_key_stats or self.enable_gekko_stats
         self.enable_weight_norms = enable_weight_norms
         self.enable_gradient_norms = enable_gradient_norms
         self.enable_logits_stats = enable_logits_stats
-        self.enable_gekko_stats = enable_gekko_stats
         self.norm_gains = norm_gains or {}  # from norm_gain_modules(model); empty when the family is off
         self.router_stats_layers = {
             family: sorted(layers) for family, layers in (router_stats_layers or {}).items()
@@ -912,12 +913,12 @@ class HealthMetricCollector:
                 f"got {self._num_matrix_norm_records()} records at step {step}"
             )
         if self.enable_gekko_stats:
-            if sorted(self.gekko_stats_records) != layers:
+            if sorted(self.gekko_stats_records) != self.gekko_stats_layers:
                 problems.append(f"Missing Gekko statistics at step {step}")
             else:
                 problems.extend(
                     f"Missing Gekko branch statistics for layer {layer_idx}"
-                    for layer_idx in layers
+                    for layer_idx in self.gekko_stats_layers
                     if "output_gate" not in self.gekko_stats_records[layer_idx]
                 )
 
@@ -973,7 +974,7 @@ class HealthMetricCollector:
                     ))
 
         if self.enable_gekko_stats:
-            for layer_idx in layers:
+            for layer_idx in self.gekko_stats_layers:
                 layer_stats = self.gekko_stats_records[layer_idx]
                 for name, stats in layer_stats.items():
                     entries.append((
@@ -1049,7 +1050,7 @@ class HealthMetricCollector:
                 (prefix for prefix, _, _ in entries),
                 reduced_counts[:num_stat_entries].cpu().tolist(),
             ))
-            for layer_idx in layers:
+            for layer_idx in self.gekko_stats_layers:
                 prefix = f"gekko_stats/layer_{layer_idx:03d}"
                 sca_squared = metrics[f"{prefix}/sca_squared/mean"]
                 awk_squared = metrics[f"{prefix}/awk_squared/mean"]

@@ -453,7 +453,7 @@ class HealthConf(Config):
         if model.arch == "hybrid":
             assert model.attn_act_func == "softmax", "Hybrid health metrics currently require softmax attention"
             assert model.num_experts == 0 and model.num_values == 0, "Gekko health metrics currently require dense layers"
-        assert not self.gekko_stats or model.arch == "gekko", "Gekko statistics require model.arch=gekko"
+        assert not self.gekko_stats or model.arch == "hybrid", "Gekko statistics require model.arch=hybrid"
         assert not self.moe_stats or model.num_experts > 0, "MoE statistics require model.num_experts > 0"
         assert not self.mova_stats or model.num_values > 0, "MoVA statistics require model.num_values > 0"
         assert not (self.weight_norms or self.gradient_norms) or model.arch in ("transformer", "gekko"), (
