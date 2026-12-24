@@ -15,6 +15,7 @@ from xllm.metrics import health
 from xllm.distributed import (
     get_context_parallel_world_size,
     get_context_parallel_rank,
+    get_expert_outer_world_size,
 )
 from xllm.modules.utils import (
     get_bos_mask,
@@ -34,6 +35,7 @@ from xllm.models.blocks import (
     GekkoOutputLayer
 )
 from xllm.models.transformer import Transformer
+from xllm.models.fused_blocks.moe import DispatchPrefetch
 from xllm.utils import get_init_fn
 from xllm.optim.roles import register_role
 
@@ -49,12 +51,16 @@ class HybridModel(XLLModel):
         self.chunk_size = cfg.chunk_size
         self.context_parallel_size = get_context_parallel_world_size()
         self.context_parallel_rank = get_context_parallel_rank()
+        # With EP > TP, the routed experts are their own FSDP2 unit, on the expert mesh, and fused MoE layers
+        # run as their forward (run_layer). With EP = TP, the experts stay in their layer's unit, as before.
+        self.experts_own_unit = cfg.ddp_backend == 'fsdp2' and get_expert_outer_world_size() > 1
+        self.moe_prefetch_dispatch = cfg.moe_prefetch_dispatch and cfg.fused_block and self.experts_own_unit
 
         if cfg.ddp_backend == 'fsdp1':
             from torch.distributed.fsdp.wrap import wrap
         else:
             assert cfg.ddp_backend == 'fsdp2'
-            from xllm.distributed.wrap import wrap
+            from xllm.distributed.wrap import wrap, wrap_experts, prefetch_experts_in_backward
 
         init_fn = get_init_fn('gaussian', dim=self.model_dim, std=cfg.init_embed_std)
         embed = ParallelEmbedding(
@@ -75,12 +81,28 @@ class HybridModel(XLLModel):
         for layer_id in range(self.num_layers):
             block_cls = self._get_block_cls(layer_id)
             layer = block_cls(cfg, layer_id)
+            if self.experts_own_unit and hasattr(layer, 'moe'):
+                wrap_experts(layer.moe.experts)
             self.layers.append(wrap(layer))
 
         self.out_stream_read = build_residual_read(
             'pool', self.model_dim, self.residual_stream_width, self.residual_heads, eps=None
         )
         self.output = wrap(GekkoOutputLayer(cfg))
+        if self.experts_own_unit:
+            prefetch_experts_in_backward(list(self.layers) + [self.output])
+
+    def run_layer(
+        self, layer: nn.Module, x: Tensor, *args: Any, prefetch: Optional[DispatchPrefetch] = None
+    ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
+        """Return layer(x, *args); with EP > TP, a fused full-attention MoE layer in training runs as the
+        forward of its experts, with its slot of prefetch (moe_prefetch_dispatch)."""
+        if (self.experts_own_unit and isinstance(layer, (TransformerMoEBlock, TransformerMoVABlock))
+                and layer.fused_block and self.training):
+            return layer.moe.experts.run_fused(
+                lambda x, *_: layer(x, *args, experts_gathered=True, prefetch=prefetch), x
+            )
+        return layer(x, *args)
 
     def _get_block_cls(self, layer_id):
         if layer_id in self.full_attention_layers:
@@ -177,6 +199,9 @@ class HybridModel(XLLModel):
         freq_cis = None if self.rope is None else self.rope.get_freqs_cis(start, end, streams.device)
 
         aux_loss_sum = None
+        prefetch = None
+        if self.moe_prefetch_dispatch and self.training and torch.is_grad_enabled() and not self.layerwise_ckpt:
+            prefetch = DispatchPrefetch()
         for i, layer in enumerate(self.layers):
             layer_cache = cache_layers[i] if cache is not None else None
             inputs = \
@@ -192,10 +217,10 @@ class HybridModel(XLLModel):
 
             if self.layerwise_ckpt:
                 streams, aux_loss, layer_cache = checkpoint(
-                    layer, *inputs, use_reentrant=False, preserve_rng_state=True
+                    self.run_layer, layer, *inputs, use_reentrant=False, preserve_rng_state=True
                 )
             else:
-                streams, aux_loss, layer_cache = layer(*inputs)
+                streams, aux_loss, layer_cache = self.run_layer(layer, *inputs, prefetch=prefetch)
 
             health.record_activation(i, streams, "post_ffn")
 

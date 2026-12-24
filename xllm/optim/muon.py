@@ -129,32 +129,52 @@ def adamw_group(cfg: OptimConf, params: list, lr: float | None = None, eps: floa
     return group
 
 
-class Muon(Optimizer):
-    """Muon for FSDP2 parameters sharded on dim 0, with AdamW for the rest. Each step: momentum on every shard into
-    bf16 update directions u; an all-to-all sends the remote blocks' slices to their owners while the local blocks
-    are orthogonalized (one buffer per shape at a time); the owners orthogonalize the remote blocks and an
-    all-to-all sends the slices back into u; each rank applies its update."""
+class _MuonPlane:
+    """Communication and Newton-Schulz plan for Muon weights sharing one (dp shard mesh, tp_group) plane."""
 
-    def __init__(self, muon_params: list[nn.Parameter], specs: list[MuonSpec], adamw_params: list[nn.Parameter],
-                 mesh: DeviceMesh, cfg: OptimConf, tp_group: dist.ProcessGroup | None = None,
-                 param_groups: list[dict] | None = None):
-        """specs[i]: muon_params[i]'s Blocks (register_muon); tp_group: the TP group, if any (params are then TP-local).
-        param_groups: the optimizer's groups, the Muon group (of muon_params) first; roles build one per role
-        (xllm/optim/roles.py). Default: the Muon group and one AdamW group, at the configured values."""
-        if param_groups is None:
-            param_groups = [muon_group(cfg, muon_params), adamw_group(cfg, adamw_params)]
-        assert param_groups[0]["algorithm"] == "muon" and len(param_groups[0]["params"]) == len(muon_params)
-        super().__init__(param_groups, {"eps": cfg.adamw.epsilon})
+    def __init__(self, param_indices: list[int], u: list[Tensor], local_shapes: list[tuple[int, int]],
+                 specs: list[MuonSpec], mesh: DeviceMesh, tp_group: dist.ProcessGroup | None = None,
+                 whole_tp: int | None = None):
         self._ranks(mesh, tp_group)
-        self.w = [_local(p) for p in muon_params]  # shards: weights, momenta (state, from the first gradient), directions
-        self.m: list[Tensor | None] = [None] * len(muon_params)
-        self.u = [torch.empty_like(w, dtype=torch.bfloat16) for w in self.w]
-        self._plan([spec.global_shape(tuple(p.shape), self.tp) for spec, p in zip(specs, muon_params)], specs)
-
-    def load_state_dict(self, state_dict: dict):
-        super().load_state_dict(state_dict)
-        self.m = [_local(self.state[p]["momentum"]) if "momentum" in self.state[p] else None
-                  for p in self.param_groups[0]["params"]]
+        plane_shapes = [spec.global_shape(shape, self.tp) for spec, shape in zip(specs, local_shapes)]
+        whole_scale = self.tp if whole_tp is None else whole_tp
+        whole_shapes = [spec.global_shape(shape, whole_scale) for spec, shape in zip(specs, local_shapes)]
+        self.fans_block = [spec.fans(shape, per_block=True) for spec, shape in zip(specs, whole_shapes)]
+        self.fans_whole = [spec.fans(shape, per_block=False) for spec, shape in zip(specs, whole_shapes)]
+        self.blocks: list[Block] = [
+            b for idx, spec, shape in zip(param_indices, specs, plane_shapes) for b in spec.blocks(shape, idx)
+        ]
+        regions = {
+            idx: spec.regions(shape, self.coords, self.dp, self.tp)
+            for idx, spec, shape in zip(param_indices, specs, plane_shapes)
+        }
+        slices = [[(r, box) for r, region in enumerate(regions[b.param]) if (box := b.overlap(region))]
+                  for b in self.blocks]  # [k]: (rank, box) for the ranks that store part of block k
+        load = [0] * self.world
+        for b, held in sorted(zip(self.blocks, slices), key=lambda bh: -bh[0].cost):  # the costly blocks first
+            stored = {r: (r1 - r0) * (c1 - c0) for r, (r0, r1, c0, c1) in held}
+            b.owner = min(stored, key=lambda r: (-stored[r], load[r]))
+            load[b.owner] += b.cost
+            b.local = len(held) == 1
+        self.has_remote = not all(b.local for b in self.blocks)  # then every rank joins the all-to-alls
+        local = [b for b in self.blocks if b.owner == self.rank and b.local]  # each one slice: the whole block, in my region
+        self.local_packed, self.local = _pack([b.shape for b in local])
+        self.local_views = [u[b.param][box_index(b.box, regions[b.param][self.rank])] for b in local]
+        remote = [b for b in self.blocks if b.owner == self.rank and not b.local]
+        views, self.remote = _pack([b.shape for b in remote])
+        slot = {id(b): view for b, view in zip(remote, views)}
+        mine = [[] for _ in range(self.world)]
+        theirs = [[] for _ in range(self.world)]
+        for b, held in zip(self.blocks, slices):
+            if b.local:
+                continue
+            for r, box in held:
+                if r == self.rank:
+                    mine[b.owner].append(u[b.param][box_index(box, regions[b.param][r])])
+                if b.owner == self.rank:
+                    theirs[r].append(slot[id(b)][box_index(box, b.box)])
+        self.mine, self.mine_buf, self.mine_packed, self.mine_sizes = _buffer(mine)
+        self.theirs, self.theirs_buf, self.theirs_packed, self.theirs_sizes = _buffer(theirs)
 
     def _ranks(self, mesh: DeviceMesh, tp_group: dist.ProcessGroup | None):
         """The process group over the dp x TP plane that shards a weight, my rank in it, each rank's (dp index, tp index)."""
@@ -182,44 +202,80 @@ class Muon(Optimizer):
             self.coords = [(dp_ranks[g].index(g), tp_ranks[g].index(g)) for g in mine]
         self.world = len(self.coords)
 
-    def _plan(self, shapes: list[tuple[int, int]], specs: list[MuonSpec]):
-        """From the whole weights' shapes, identical on every rank: blocks, with param and owner; fans[mode][i],
-        (fan_out, fan_in) of weight i's blocks or of the weight. Then this rank's buffers, one per shape, and the views
-        copied in and out of them: local, the local blocks I own, from local_views (of u) via local_packed; remote,
-        the blocks I own with other ranks' slices; mine, my slices of the remote blocks, rank by rank, packed into
-        mine_buf for the all-to-all; theirs, the ranks' slices of the blocks I own, unpacked from theirs_buf the
-        same way."""
-        self.fans = {"block": [spec.fans(shape, per_block=True) for spec, shape in zip(specs, shapes)],
-                     "whole": [spec.fans(shape, per_block=False) for spec, shape in zip(specs, shapes)]}
-        self.blocks: list[Block] = [b for i, (spec, shape) in enumerate(zip(specs, shapes)) for b in spec.blocks(shape, i)]
-        regions = [spec.regions(shape, self.coords, self.dp, self.tp) for spec, shape in zip(specs, shapes)]
-        slices = [[(r, box) for r, region in enumerate(regions[b.param]) if (box := b.overlap(region))]
-                  for b in self.blocks]  # [k]: (rank, box) for the ranks that store part of block k
-        load = [0] * self.world
-        for b, held in sorted(zip(self.blocks, slices), key=lambda bh: -bh[0].cost):  # the costly blocks first
-            stored = {r: (r1 - r0) * (c1 - c0) for r, (r0, r1, c0, c1) in held}
-            b.owner = min(stored, key=lambda r: (-stored[r], load[r]))
-            load[b.owner] += b.cost
-            b.local = len(held) == 1
-        self.has_remote = not all(b.local for b in self.blocks)  # then every rank joins the all-to-alls
-        local = [b for b in self.blocks if b.owner == self.rank and b.local]  # each one slice: the whole block, in my region
-        self.local_packed, self.local = _pack([b.shape for b in local])
-        self.local_views = [self.u[b.param][box_index(b.box, regions[b.param][self.rank])] for b in local]
-        remote = [b for b in self.blocks if b.owner == self.rank and not b.local]
-        views, self.remote = _pack([b.shape for b in remote])
-        slot = {id(b): view for b, view in zip(remote, views)}
-        mine = [[] for _ in range(self.world)]
-        theirs = [[] for _ in range(self.world)]
-        for b, held in zip(self.blocks, slices):
-            if b.local:
+    def orthogonalize(self, eps: float):
+        gather = None
+        if self.has_remote:  # my slices of the remote blocks go to their owners while the local blocks are done
+            xllm_ops.batched_copy_(self.mine_packed, self.mine)
+            gather = dist.all_to_all_single(self.theirs_buf, self.mine_buf, self.theirs_sizes, self.mine_sizes,
+                                            group=self.group, async_op=True)
+        xllm_ops.batched_copy_(self.local_packed, self.local_views)
+        for X in self.local:
+            X.copy_(newton_schulz(X, eps))
+        xllm_ops.batched_copy_(self.local_views, self.local_packed)
+        if gather is not None:
+            gather.wait()  # the stream waits for the collective; the CPU goes on
+            xllm_ops.batched_copy_(self.theirs, self.theirs_packed)  # the remote blocks I own, assembled
+            for X in self.remote:
+                X.copy_(newton_schulz(X, eps))
+            xllm_ops.batched_copy_(self.theirs_packed, self.theirs)  # and back the way they came
+            dist.all_to_all_single(self.mine_buf, self.theirs_buf, self.mine_sizes, self.theirs_sizes, group=self.group)
+            xllm_ops.batched_copy_(self.mine, self.mine_packed)
+
+
+class Muon(Optimizer):
+    """Muon for FSDP2 parameters sharded on dim 0, with AdamW for the rest. Each step: momentum on every shard into
+    bf16 update directions u; an all-to-all sends the remote blocks' slices to their owners while the local blocks
+    are orthogonalized (one buffer per shape at a time); the owners orthogonalize the remote blocks and an
+    all-to-all sends the slices back into u; each rank applies its update."""
+
+    def __init__(self, muon_params: list[nn.Parameter], specs: list[MuonSpec], adamw_params: list[nn.Parameter],
+                 mesh: DeviceMesh, cfg: OptimConf, tp_group: dist.ProcessGroup | None = None,
+                 param_groups: list[dict] | None = None,
+                 planes: list[tuple[list[int], DeviceMesh, dist.ProcessGroup | None, int | None]] | None = None):
+        """specs[i]: muon_params[i]'s Blocks (register_muon); tp_group: the TP group, if any (params are then TP-local).
+        param_groups: the optimizer's groups, the Muon group (of muon_params) first; roles build one per role
+        (xllm/optim/roles.py). Default: the Muon group and one AdamW group, at the configured values.
+        planes: optional partition of muon_params across distinct (dp shard mesh, tp_group, whole_tp) planes
+        (e.g. model mesh + expert mesh at EP > TP)."""
+        if param_groups is None:
+            param_groups = [muon_group(cfg, muon_params), adamw_group(cfg, adamw_params)]
+        assert param_groups[0]["algorithm"] == "muon" and len(param_groups[0]["params"]) == len(muon_params)
+        super().__init__(param_groups, {"eps": cfg.adamw.epsilon})
+        self.w = [_local(p) for p in muon_params]  # shards: weights, momenta (state, from the first gradient), directions
+        self.m: list[Tensor | None] = [None] * len(muon_params)
+        self.u = [torch.empty_like(w, dtype=torch.bfloat16) for w in self.w]
+        if planes is None:
+            planes = [(list(range(len(muon_params))), mesh, tp_group, None)]
+        self._planes: list[_MuonPlane] = []
+        fans_block: list[tuple[int, int] | None] = [None] * len(muon_params)
+        fans_whole: list[tuple[int, int] | None] = [None] * len(muon_params)
+        for indices, plane_mesh, plane_tp_group, whole_tp in planes:
+            if not indices:
                 continue
-            for r, box in held:
-                if r == self.rank:
-                    mine[b.owner].append(self.u[b.param][box_index(box, regions[b.param][r])])
-                if b.owner == self.rank:
-                    theirs[r].append(slot[id(b)][box_index(box, b.box)])
-        self.mine, self.mine_buf, self.mine_packed, self.mine_sizes = _buffer(mine)
-        self.theirs, self.theirs_buf, self.theirs_packed, self.theirs_sizes = _buffer(theirs)
+            plane = _MuonPlane(
+                indices, self.u, [tuple(muon_params[i].shape) for i in indices],
+                [specs[i] for i in indices], plane_mesh, plane_tp_group, whole_tp=whole_tp,
+            )
+            self._planes.append(plane)
+            for idx, fb, fw in zip(indices, plane.fans_block, plane.fans_whole):
+                fans_block[idx] = fb
+                fans_whole[idx] = fw
+        assert all(f is not None for f in fans_block), "every Muon param must belong to a plane"
+        self.fans = {"block": fans_block, "whole": fans_whole}
+        self.blocks: list[Block] = [b for plane in self._planes for b in plane.blocks]
+        self.has_remote = any(plane.has_remote for plane in self._planes)
+        self.local: list[Tensor] = [X for plane in self._planes for X in plane.local]
+        self.remote: list[Tensor] = [X for plane in self._planes for X in plane.remote]
+        if self._planes:
+            p0 = self._planes[0]
+            self.group, self.rank, self.coords, self.world, self.dp, self.tp = (
+                p0.group, p0.rank, p0.coords, p0.world, p0.dp, p0.tp
+            )
+
+    def load_state_dict(self, state_dict: dict):
+        super().load_state_dict(state_dict)
+        self.m = [_local(self.state[p]["momentum"]) if "momentum" in self.state[p] else None
+                  for p in self.param_groups[0]["params"]]
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -238,23 +294,8 @@ class Muon(Optimizer):
         eps = NS_EPS
         live = [i for i, p in enumerate(group["params"]) if p.grad is not None]
         self._momentum(group, live)
-        gather = None
-        if self.has_remote:  # my slices of the remote blocks go to their owners while the local blocks are done
-            xllm_ops.batched_copy_(self.mine_packed, self.mine)
-            gather = dist.all_to_all_single(self.theirs_buf, self.mine_buf, self.theirs_sizes, self.mine_sizes,
-                                            group=self.group, async_op=True)
-        xllm_ops.batched_copy_(self.local_packed, self.local_views)
-        for X in self.local:
-            X.copy_(newton_schulz(X, eps))
-        xllm_ops.batched_copy_(self.local_views, self.local_packed)
-        if gather is not None:
-            gather.wait()  # the stream waits for the collective; the CPU goes on
-            xllm_ops.batched_copy_(self.theirs, self.theirs_packed)  # the remote blocks I own, assembled
-            for X in self.remote:
-                X.copy_(newton_schulz(X, eps))
-            xllm_ops.batched_copy_(self.theirs_packed, self.theirs)  # and back the way they came
-            dist.all_to_all_single(self.mine_buf, self.theirs_buf, self.mine_sizes, self.theirs_sizes, group=self.group)
-            xllm_ops.batched_copy_(self.mine, self.mine_packed)
+        for plane in self._planes:
+            plane.orthogonalize(eps)
         self._update(group, live)
 
     def _momentum(self, group: dict, live: list[int]):
@@ -325,23 +366,35 @@ def _buffer(views: list[list[Tensor]]) -> tuple[list[Tensor], Tensor, list[Tenso
 
 def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
     """The model must be wrapped with FSDP2; Muon works over the shard dimension of the mesh its parameters live on.
+    With EP > TP, routed experts live on their own FSDP2 expert mesh and run in their own Muon plane (one block per
+    expert, no cross-TP/outer communication), keeping a single Muon param group.
     With --optim.adamw.<role>.* set, AdamW steps one group per role (xllm/optim/roles.py) and Muon its matrices at
     optim.muon's values; unset: the two plain groups."""
-    from xllm.distributed import get_model_parallel_group, get_model_parallel_world_size
+    from xllm.distributed import (
+        get_expert_outer_world_size,
+        get_model_parallel_group,
+        get_model_parallel_world_size,
+    )
     from xllm.modules.model_parallel import ColumnParallelLinear, RowParallelLinear
+    from xllm.modules.moe.expert import routed_expert_parameters
     tp = get_model_parallel_world_size()
+    expert_outer = get_expert_outer_world_size()
+    ep = tp * expert_outer
     muon_params, specs, names, adamw_params = split_muon_params(model)
-    if not muon_params or not hasattr(muon_params[0], "device_mesh"):
+    if not muon_params or not all(hasattr(p, "device_mesh") for p in muon_params):
         raise ValueError("Muon requires a model wrapped with FSDP2 and at least one registered weight.")
     if not cfg.muon.per_head:
         specs = [spec.override() if spec.fan_out_override is not None else spec for spec in specs]
+    expert_ids = {id(p) for p in routed_expert_parameters(model)} if expert_outer > 1 else set()
     seen = set()
     for name, spec, p in zip(names, specs, muon_params):  # one line per kind of weight
         if name in seen:
             continue
         seen.add(name)
-        fan_out, fan_in = spec.fans(spec.global_shape(tuple(p.shape), tp), per_block=True)
-        logger.info(f"Muon {name} {list(p.shape)} {str(spec)!r}: {len(spec.blocks(spec.global_shape(tuple(p.shape), tp)))} blocks of "
+        scale = ep if id(p) in expert_ids else tp
+        whole_shape = spec.global_shape(tuple(p.shape), scale)
+        fan_out, fan_in = spec.fans(whole_shape, per_block=True)
+        logger.info(f"Muon {name} {list(p.shape)} {str(spec)!r}: {len(spec.blocks(whole_shape))} blocks of "
                     f"fan_out {fan_out} x fan_in {fan_in}, tp_dim {spec.tp_dim}")
     muon_ids = {id(p) for p in muon_params}
     missed = Counter()  # 2-D weights of parallel layers in the blocks left to AdamW, by kind: say which
@@ -350,13 +403,29 @@ def build_muon(model: nn.Module, cfg: OptimConf) -> Optimizer:
             missed[name_pattern(f"{fqn}.weight")] += 1
     if missed:
         logger.warning(f"Muon: unregistered weights use AdamW: {dict(missed)}")
-    mesh = muon_params[0].device_mesh
     groups = None  # the two plain groups
     if cfg.adamw.roles_set():
         from .roles import param_groups
         groups = param_groups(model, cfg, muon_params, adamw_params)
-    optimizer = Muon(muon_params, specs, adamw_params, mesh if mesh.ndim == 1 else mesh["dp"], cfg,
-                     tp_group=get_model_parallel_group() if tp > 1 else None, param_groups=groups)
+
+    def _dp_mesh(m: DeviceMesh) -> DeviceMesh:
+        return m if m.ndim == 1 else m["dp"]
+
+    tp_group = get_model_parallel_group() if tp > 1 else None
+    plane_buckets: dict[tuple[tuple[int, ...], bool], tuple[list[int], DeviceMesh, dist.ProcessGroup | None, int]] = {}
+    for i, p in enumerate(muon_params):
+        is_expert = id(p) in expert_ids
+        p_dp_mesh = _dp_mesh(p.device_mesh)
+        key = (tuple(p_dp_mesh.mesh.tolist()), is_expert)
+        if key not in plane_buckets:
+            plane_buckets[key] = (
+                [], p_dp_mesh, None if is_expert else tp_group, ep if is_expert else tp
+            )
+        plane_buckets[key][0].append(i)
+    planes = list(plane_buckets.values())
+    mesh = planes[0][1]
+    optimizer = Muon(muon_params, specs, adamw_params, mesh, cfg, tp_group=tp_group,
+                     param_groups=groups, planes=planes)
     logger.info(f"Muon: {len(muon_params)} matrices / {len(optimizer.blocks)} blocks / "
                 f"{sum(p.numel() for p in muon_params)} params; AdamW: {len(adamw_params)} tensors / "
                 f"{sum(p.numel() for p in adamw_params)} params")

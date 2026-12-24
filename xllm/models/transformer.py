@@ -20,6 +20,7 @@ from xllm.metrics import health
 from xllm.distributed import (
     get_context_parallel_world_size,
     get_context_parallel_rank,
+    get_expert_outer_world_size,
 )
 from xllm.models.xllm import XLLModel
 from xllm.models.blocks import (
@@ -28,6 +29,7 @@ from xllm.models.blocks import (
     TransformerMoVABlock,
     TransformerOutputLayer
 )
+from xllm.models.fused_blocks.moe import DispatchPrefetch
 from xllm.utils import get_init_fn
 from xllm.optim.roles import register_role
 
@@ -38,12 +40,16 @@ class Transformer(XLLModel):
         self.chunk_size = cfg.chunk_size
         self.context_parallel_size = get_context_parallel_world_size()
         self.context_parallel_rank = get_context_parallel_rank()
+        # With EP > TP, the routed experts are their own FSDP2 unit, on the expert mesh, and the fused MoE layers
+        # run as their forward (run_layer). With EP = TP, the experts stay in their layer's unit, as before.
+        self.experts_own_unit = cfg.ddp_backend == 'fsdp2' and get_expert_outer_world_size() > 1
+        self.moe_prefetch_dispatch = cfg.moe_prefetch_dispatch and cfg.fused_block and self.experts_own_unit
 
         if cfg.ddp_backend == 'fsdp1':
             from torch.distributed.fsdp.wrap import wrap
         else:
             assert cfg.ddp_backend == 'fsdp2'
-            from xllm.distributed.wrap import wrap
+            from xllm.distributed.wrap import wrap, wrap_experts, prefetch_experts_in_backward
 
         init_fn = get_init_fn('gaussian', dim=self.model_dim, std=cfg.init_embed_std)
         embed = ParallelEmbedding(
@@ -66,12 +72,34 @@ class Transformer(XLLModel):
             block_cls = TransformerBlock if layer_id < self.num_dense_layers else \
                 (TransformerMoVABlock if self.num_values > 0 else TransformerMoEBlock)
             layer = block_cls(cfg, layer_id)
+            if self.experts_own_unit and hasattr(layer, 'moe'):
+                # the routed experts are their own FSDP unit, inside the layer's
+                wrap_experts(layer.moe.experts)
             self.layers.append(wrap(layer))
 
         self.out_stream_read = build_residual_read(
             'pool', self.model_dim, self.residual_stream_width, self.residual_heads, eps=None
         )
         self.output = wrap(TransformerOutputLayer(cfg))
+        if self.experts_own_unit:
+            prefetch_experts_in_backward(list(self.layers) + [self.output])
+
+    def run_layer(
+        self, layer: nn.Module, x: Tensor, *args: Any, prefetch: Optional[DispatchPrefetch] = None
+    ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
+        """Return layer(x, *args); with EP > TP, a fused MoE layer in training runs as the forward of its experts,
+        with its slot of prefetch (moe_prefetch_dispatch)."""
+        if (self.experts_own_unit and isinstance(layer, (TransformerMoEBlock, TransformerMoVABlock))
+                and layer.fused_block and self.training):
+            # The fused block computes the experts. With the layer inside the experts' call rather than the
+            # experts inside the layer's, FSDP reduce-scatters the layer's other gradients before the experts'
+            # (it waits for one reduce-scatter to end before the next), so the experts' one overlaps the
+            # backward of the layer below instead of holding up the start of it.
+            # The layer reads the gathered weights from the experts module.
+            return layer.moe.experts.run_fused(
+                lambda x, *_: layer(x, *args, experts_gathered=True, prefetch=prefetch), x
+            )
+        return layer(x, *args)
 
     def forward(
         self,
@@ -125,18 +153,22 @@ class Transformer(XLLModel):
         freq_cis = None if self.rope is None else self.rope.get_freqs_cis(cache_len, cache_len + seq_len, streams.device)
 
         aux_loss_sum = None
+        # the fused MoE layers' backward prefetch links the layers of this pass; only when a backward follows
+        prefetch = None
+        if self.moe_prefetch_dispatch and self.training and torch.is_grad_enabled() and not self.layerwise_ckpt:
+            prefetch = DispatchPrefetch()
         for i, layer in enumerate(self.layers):
             layer_cache = cache[i] if cache is not None else None
             if self.layerwise_ckpt:
                 streams, aux_loss, layer_cache = checkpoint(
-                    layer, streams, freq_cis, bos_mask, segments, moe_router_load_balancing_type,
+                    self.run_layer, layer, streams, freq_cis, bos_mask, segments, moe_router_load_balancing_type,
                     attn_stability_control, deterministic, layer_cache,
                     use_reentrant=False, preserve_rng_state=True
                 )
             else:
-                streams, aux_loss, layer_cache = layer(
-                    streams, freq_cis, bos_mask, segments, moe_router_load_balancing_type,
-                    attn_stability_control, deterministic, layer_cache
+                streams, aux_loss, layer_cache = self.run_layer(
+                    layer, streams, freq_cis, bos_mask, segments, moe_router_load_balancing_type,
+                    attn_stability_control, deterministic, layer_cache, prefetch=prefetch,
                 )
 
             health.record_activation(i, streams, "post_ffn")
