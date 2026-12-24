@@ -222,6 +222,20 @@ def record_gekko_query_key_stats(
         _ACTIVE_COLLECTOR.record_gekko_query_key_stats(layer_idx, query, key, sca_query, sca_key_l2)
 
 
+def record_gekko_mixer_query_key_stats(
+    layer_idx: int, query: torch.Tensor, key: torch.Tensor, sca_query: torch.Tensor, sca_key: torch.Tensor, head_dim: int,
+) -> None:
+    """record_gekko_query_key_stats for an unfused mixer's flat (batch, seq, heads * head_dim) tensors.
+
+    Call it before SCA, which rotates sca_key in place.
+    """
+    if _ACTIVE_COLLECTOR is None:
+        return
+    query, key, sca_query, sca_key = (x.unflatten(-1, (-1, head_dim)) for x in (query, key, sca_query, sca_key))
+    sca_key_l2 = torch.linalg.vector_norm(sca_key.detach(), dim=-1, dtype=torch.float32) if gekko_stats_enabled() else None
+    _ACTIVE_COLLECTOR.record_gekko_query_key_stats(layer_idx, query, key, sca_query, sca_key_l2)
+
+
 def record_gekko_update_ratio(layer_idx: Optional[int], ratio: torch.Tensor) -> None:
     if _ACTIVE_COLLECTOR is not None and layer_idx is not None:
         _ACTIVE_COLLECTOR.record_gekko_update_ratio(layer_idx, ratio)

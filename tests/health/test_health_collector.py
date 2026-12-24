@@ -138,6 +138,11 @@ def test_module_hooks_reach_only_the_active_collector(monkeypatch, name, args, f
     assert calls == [forwarded]
 
 
+def test_the_mixer_hook_touches_nothing_without_an_active_collector(monkeypatch):
+    monkeypatch.setattr(health, "_ACTIVE_COLLECTOR", None)
+    health.record_gekko_mixer_query_key_stats(0, A, B, C, D, 4)  # opaque objects: any use of them raises
+
+
 @pytest.mark.parametrize("query, flag", [
     ("logits_stats_enabled", "enable_logits_stats"), ("gekko_stats_enabled", "enable_gekko_stats"),
 ])
