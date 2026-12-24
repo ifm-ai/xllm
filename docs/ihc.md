@@ -1,5 +1,44 @@
 # Identity hyper-connections (iHC)
 
+## Configuration
+
+Set the following fields on a model with FSDP2 and `model_parallel_size=1`.
+
+```python
+residual_func = "ihc"
+residual_stream_width = 4
+residual_heads = 1
+hc_backend = "triton"
+fused_block = False
+```
+
+The nine ordinary block types support both `hc_backend="torch"` and
+`hc_backend="triton"`. The Triton operators require CUDA. Layerwise
+checkpointing is optional.
+
+`residual_heads` sets the number of independent iHC heads. It must be a
+positive divisor of `model_dim` and is independent of attention heads.
+Muon updates one projection per head. Each read has `32D + 10H` parameters.
+
+The embedding repeats each vector into four streams. The output layer sums
+them. In between, every attention and every FFN or MoE reads its input from the
+streams and writes its output to them. Evaluation always uses the ordinary
+modules.
+
+```python
+h, ctx = self.res_read(streams)
+y = f(h)
+streams = self.res_write(y, ctx)
+```
+
+Base and Ortho use the original streams as `ctx`. For iHC it is the context of
+the operators below. It belongs to this call, so an interrupted forward leaves
+no pending write on the module.
+
+All three support `self.res_write(y, context=ctx)`. The embedding uses
+`self.embed_stream_write(emb)` without a preceding read. Base, Ortho and Repeat
+also accept the old `streams=` keyword in place of `context=`.
+
 ## Operator contract
 
 For one token, split the last dimension of `X[4, D]` into `H` contiguous
@@ -56,5 +95,5 @@ kernel as the gate contribution. PyTorch keeps the original streams.
 ## Local verification
 
 ```bash
-PYTHONPATH=. python -m pytest -q tests/test_ihc_ops.py
+PYTHONPATH=. python -m pytest -q tests/test_ihc_ops.py tests/test_ihc.py
 ```

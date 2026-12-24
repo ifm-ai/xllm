@@ -1,5 +1,7 @@
 import abc
 from abc import ABC
+from functools import wraps
+from typing import Any, Tuple
 
 import torch
 from torch import Tensor
@@ -12,7 +14,8 @@ class ResidualRead(nn.Module, ABC):
         super().__init__()
 
     @abc.abstractmethod
-    def forward(self, streams) -> Tensor:
+    def forward(self, streams) -> Tuple[Tensor, Any]:
+        """Return the input of the attention or the FFN, and the context for the write of its output."""
         raise NotImplemented
 
 
@@ -22,8 +25,21 @@ class ResidualWrite(nn.Module, ABC):
         super().__init__()
 
     @abc.abstractmethod
-    def forward(self, y, streams=None) -> Tensor:
+    def forward(self, y: Tensor, context: Any) -> Tensor:
+        """Write the sublayer output using the context returned by its read."""
         raise NotImplemented
+
+
+def _accept_streams(forward):
+    """Keep streams= as an alias for context= on writes that previously accepted it."""
+    @wraps(forward)
+    def wrapped(*args, **kwargs):
+        if 'streams' in kwargs:
+            streams = kwargs.pop('streams')
+            return forward(*args, context=streams, **kwargs)
+        return forward(*args, **kwargs)
+
+    return wrapped
 
 
 class BaseResidualRead(ResidualRead):
@@ -35,8 +51,8 @@ class BaseResidualRead(ResidualRead):
         super().__init__()
         self.model_dim = model_dim
 
-    def forward(self, streams) -> Tensor:
-        return streams
+    def forward(self, streams) -> Tuple[Tensor, Tensor]:
+        return streams, streams
 
     def extra_repr(self) -> str:
         return 'dim={}'.format(self.model_dim)
@@ -52,13 +68,14 @@ class PoolResidualRead(ResidualRead):
         assert ops in ['sum', 'avg']
         self.ops = ops
 
-    def forward(self, streams) -> Tensor:
+    def forward(self, streams) -> Tuple[Tensor, None]:
+        # No write follows the last read.
         if streams.dim() == 3:
-            return streams
+            return streams, None
         elif streams.dim() == 4:
             # B x L x N x D
             ops = torch.sum if self.ops == 'sum' else torch.mean
-            return ops(streams, dim=2)
+            return ops(streams, dim=2), None
         else:
             raise ValueError(f"Unsupported stream dim: {streams.shape}")
 
@@ -76,10 +93,9 @@ class BaseResidualWrite(ResidualWrite):
         super().__init__()
         self.model_dim = model_dim
 
-    def forward(
-        self, y, streams=None
-    ) -> Tensor:
-        return y + streams
+    @_accept_streams
+    def forward(self, y: Tensor, context: Tensor) -> Tensor:
+        return y + context
 
     def extra_repr(self) -> str:
         return 'dim={}'.format(self.model_dim)
@@ -94,10 +110,9 @@ class RepeatResidualWrite(ResidualWrite):
         self.model_dim = model_dim
         self.width = stream_width
 
-    def forward(
-        self, y, streams=None
-    ) -> Tensor:
-        assert streams is None
+    @_accept_streams
+    def forward(self, y: Tensor, context=None) -> Tensor:
+        assert context is None
         if self.width == 1:
             return y
         else:

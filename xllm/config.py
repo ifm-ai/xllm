@@ -238,9 +238,10 @@ class ModelConf(Config):
     layernorm_eps: float = 1e-5
     rmsnorm_eps: float = 1e-6
     apply_rmsnorm: bool = False  # True = RMSNorm, False = LayerNorm
-    residual_func: str = "base"  # Residual connection type: base/add means standard addition, ortho for orthogonal residuals.
-    residual_heads: Optional[int] = None  # Num of feature groups for orthogonal residuals. Required when using residual_func='ortho'.
-    residual_stream_width: int = 1  # stream width of residual connection
+    residual_func: str = "base"  # 'base' for addition, 'ortho' for orthogonal residuals, 'ihc' for identity hyper-connections.
+    residual_heads: Optional[int] = None  # Independent feature groups for 'ortho' and 'ihc'.
+    residual_stream_width: int = 1  # Four streams for 'ihc', one for 'base' and 'ortho'.
+    hc_backend: str = 'triton'  # Hyper-connection read and write backend: torch or triton.
     # Rope base
     rope_base: float = 100000  # RoPE frequency base
     rope_head_dim: Optional[int] = None  # RoPE dimensions per Q/K head. None means full head_dim, 0 disables RoPE.
@@ -292,6 +293,7 @@ class ModelConf(Config):
         assert self.mova_backend in ['sequential', 'nested', 'torch', 'te']
         assert self.moe_expert_backend in ['sequential', 'nested', 'torch', 'te']
         assert self.moe_permutation_backend in ['torch', 'triton']
+        assert self.hc_backend in ['torch', 'triton'], f'Unknown hc_backend: {self.hc_backend}'
         assert self.timenorm_backend in ['cub', 'lookback']
         assert self.causal_conv_backend in ['fla', 'triton']
         assert self.cema_backend in ['cub', 'seq']
@@ -305,6 +307,14 @@ class ModelConf(Config):
         assert self.attn_act_func in ['softmax', 'softdelta']
         assert self.attn_gate_func in ['silu', 'softplus']
         assert self.residual_func in ['base', 'ortho', 'ihc']
+        if self.residual_func == 'ihc':
+            assert self.residual_stream_width == 4, 'ihc kernels are written for 4 streams: requires residual_stream_width=4'
+            assert self.residual_heads is not None and self.residual_heads > 0, 'ihc requires positive residual_heads'
+            assert self.model_dim % self.residual_heads == 0, 'ihc requires residual_heads to divide model_dim'
+            assert self.ddp_backend == 'fsdp2', "ihc requires ddp_backend='fsdp2'"
+            assert not self.fused_block, 'Fused iHC is not available'
+        else:
+            assert self.residual_stream_width == 1, f'{self.residual_func} residual has a single stream'
 
         if self.num_values > 0:
             assert 0 < self.num_activated_values <= self.num_values
@@ -583,6 +593,7 @@ class TrainerConf(Config):
         assert self.seq_len % self.model.chunk_size == 0, f"{self.seq_len}/{self.model.chunk_size}"
         assert self.valid.seq_len % self.model.chunk_size == 0, f"{self.valid.seq_len}/{self.model.chunk_size}"
 
+        assert self.model.residual_func != 'ihc' or self.model_parallel_size == 1, "ihc does not support model parallel."
         assert self.model.num_heads % self.model_parallel_size == 0, f"{self.model.num_heads}/{self.model_parallel_size}"
         assert self.model.layernorm_num_groups == 1 or self.model.layernorm_num_groups % self.model_parallel_size == 0, \
             f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"

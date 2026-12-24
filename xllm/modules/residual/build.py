@@ -21,9 +21,11 @@ def build_residual(
     stream_width: int,
     num_heads: Optional[int],
     eps: Optional[float] = None,
+    *,
+    backend: str = 'triton',
     **kwargs
 ) -> Tuple[ResidualRead, ResidualWrite]:
-    read = build_residual_read(residual_func, model_dim, stream_width, num_heads, eps, **kwargs)
+    read = build_residual_read(residual_func, model_dim, stream_width, num_heads, eps, backend=backend, **kwargs)
     write = build_residual_write(residual_func, model_dim, stream_width, num_heads, eps, **kwargs)
     return read, write
 
@@ -34,6 +36,8 @@ def build_residual_read(
     stream_width: int,
     num_heads: Optional[int],
     eps: Optional[float],
+    *,
+    backend: str = 'triton',
     **kwargs
 ) -> ResidualRead:
     if read_func in ['base', 'ortho']:
@@ -42,7 +46,7 @@ def build_residual_read(
         return PoolResidualRead(model_dim, ops='sum')
     elif read_func == 'ihc':
         return IdentityHyperConnectionRead(
-            model_dim, stream_width, num_heads, eps
+            model_dim, stream_width, num_heads, eps, backend=backend, **kwargs
         )
     else:
         raise ValueError(f"Unknown residual read function: {read_func}")
@@ -76,5 +80,6 @@ def num_params_in_residual(
     stream_width: int,
     num_heads: Optional[int],
 ) -> int:
-    # TODO
+    if residual_func == 'ihc':
+        return 2 * stream_width ** 2 * model_dim + num_heads * (2 * stream_width + 2)
     return 0

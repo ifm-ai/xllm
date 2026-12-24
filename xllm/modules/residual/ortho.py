@@ -7,7 +7,7 @@ from xllm.distributed import (
 from xllm.distributed.utils import divide_and_check_no_remainder
 from xllm.modules.rms_norm import GroupRMSNorm
 from xllm.modules.fused_ops import rejection
-from .base import ResidualWrite
+from .base import ResidualWrite, _accept_streams
 
 
 class OrthoResidualWrite(ResidualWrite):
@@ -36,17 +36,16 @@ class OrthoResidualWrite(ResidualWrite):
             memory_efficient=True,
         )
 
-    def forward(
-        self, y, streams=None
-    ) -> Tensor:
+    @_accept_streams
+    def forward(self, y: Tensor, context: Tensor) -> Tensor:
         bsz, slen, _ = y.shape
         # B*L x N x S
-        k = rearrange(self.norm(streams), 'b l (n s) -> (b l) n s', n=self.n_local_heads)
+        k = rearrange(self.norm(context), 'b l (n s) -> (b l) n s', n=self.n_local_heads)
         y = rearrange(y, 'b l (n s) -> (b l) n s', n=self.n_local_heads)
         # B*L x N x S
         rej = rejection(y, k)
         # B x L x D
-        out = rearrange(rej, '(b l) n s -> b l (n s)', b=bsz) + streams
+        out = rearrange(rej, '(b l) n s -> b l (n s)', b=bsz) + context
         return out
 
     def extra_repr(self) -> str:

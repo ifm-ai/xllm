@@ -172,7 +172,7 @@ class HybridModel(XLLModel):
 
         # embeddings
         emb = self.embed(tokens)
-        streams = self.embed_stream_write(emb, streams=None)
+        streams = self.embed_stream_write(emb)
         # rope frequencies
         freq_cis = None if self.rope is None else self.rope.get_freqs_cis(start, end, streams.device)
 
@@ -205,7 +205,7 @@ class HybridModel(XLLModel):
             if cache is not None:
                 cache_layers[i] = layer_cache
 
-        x = self.out_stream_read(streams)
+        x, _ = self.out_stream_read(streams)
         logits_or_loss, cache_output = self.output(x, targets, token_mask, bos_mask, cache_output)
         if targets is not None and self.context_parallel_size > 1:
             logits_or_loss = gather_from_context_parallel_region(logits_or_loss)

@@ -90,6 +90,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
+        hc_backend: str = 'triton',
     ):
         super(MovingAverageGatedAttention, self).__init__()
         self.layer_id = layer_id
@@ -272,7 +273,8 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         )
 
         self.res_read, self.res_write = build_residual(
-            residual_func, mdim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
+            residual_func, mdim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale,
+            backend=hc_backend,
         )
 
         # register muon params
@@ -316,7 +318,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         load_balancing_type: Optional[str] = None
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         # read from residual streams
-        x = self.res_read(streams)
+        x, residual_ctx = self.res_read(streams)
         bsz, seq_len, _ = x.size()
 
         if cache is not None:
@@ -451,7 +453,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         h = memory_efficient_dropout(h, self.dropout, self.training)
 
         # write to residual streams
-        streams = self.res_write(h, streams)
+        streams = self.res_write(h, residual_ctx)
 
         if cache is not None:
             cache = (cache_sca, cache_awk, cache_norm, hx)
