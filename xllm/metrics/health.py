@@ -1102,7 +1102,7 @@ class HealthMetricCollector:
         metrics = {}
         for (prefix, names, _), stats in zip(entries, values):
             if names == ("rms",):
-                stats = [math.sqrt(stats[0])]
+                stats = [math.sqrt(max(stats[0], 0.0))]  # max keeps a NaN
             metrics.update({
                 f"{prefix}/{name}": value for name, value in zip(names, stats)
             })

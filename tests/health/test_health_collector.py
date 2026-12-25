@@ -56,18 +56,27 @@ def test_flush_logs_once_per_sampled_step():
     assert logged == []
 
 
-@pytest.mark.parametrize("dtype, values", [(torch.float16, [300.0, 401.0]), (torch.bfloat16, [3200.0, 2432.0])])
-def test_the_rms_of_half_precision_activations_is_accumulated_in_float32(dtype, values):
-    # In their own dtype the float16 squares overflow to inf, and the bfloat16 squares and both norms round by 1e-4 or more.
+def _rms(x):
+    """The RMS that one step logs for x, at each activation point of its one layer."""
     collector = HealthMetricCollector(enabled=True, freq=1, num_layers=1)
     logged = []
     collector.begin_step(1)
-    helpers.record_layer(collector, 0, torch.tensor(values, dtype=dtype))
+    helpers.record_layer(collector, 0, x)
     collector.end_forward()
     collector.flush(SimpleNamespace(log=lambda metrics, step: logged.append(metrics)), 1)
+    return [logged[0][f"activation_stats/layer_000/{point}/rms"] for point in POINTS]
 
+
+@pytest.mark.parametrize("dtype, values", [(torch.float16, [300.0, 401.0]), (torch.bfloat16, [3200.0, 2432.0])])
+def test_the_rms_of_half_precision_activations_is_accumulated_in_float32(dtype, values):
+    # In their own dtype the float16 squares overflow to inf, and the bfloat16 squares and both norms round by 1e-4 or more.
     expected = pytest.approx(sum(v * v / 2 for v in values) ** 0.5)
-    assert [logged[0][f"activation_stats/layer_000/{point}/rms"] for point in POINTS] == [expected, expected]
+    assert _rms(torch.tensor(values, dtype=dtype)) == [expected, expected]
+
+
+def test_an_activation_with_a_nan_logs_a_nan_rms():
+    # The root is guarded against a negative mean of squares; the guard must not turn a NaN into 0.
+    assert all(math.isnan(rms) for rms in _rms(torch.tensor([1.0, float("nan")])))
 
 
 def test_begin_step_discards_an_abandoned_step():
