@@ -37,7 +37,7 @@ def test_memory_restart_only_with_ft_and_memory_mode(monkeypatch):
     assert not memory_restart(cfg)
 
 
-def test_ft_trainer_ignores_sigusr1(monkeypatch):
+def test_ft_trainer_ignores_sigusr1(monkeypatch, tmp_path):
     import signal
     import types
 
@@ -49,7 +49,7 @@ def test_ft_trainer_ignores_sigusr1(monkeypatch):
     saved = signal.getsignal(signal.SIGUSR1)
     try:
         signal.signal(signal.SIGUSR1, lambda *a: None)  # as xLLM's init_signal_handler() leaves it
-        cfg = types.SimpleNamespace(ft=types.SimpleNamespace(enabled=True, slot_dir="/x", k=0, mtbf_sys=1.0,
+        cfg = types.SimpleNamespace(ft=types.SimpleNamespace(enabled=True, slot_dir=str(tmp_path), k=0, mtbf_sys=1.0,
                                                          ucx_net_devices="",
                                                          copy_send_fraction=0.5, send_window=False), dcp_for_optimizer=False)
         trainer.FtTrainer(cfg, None, None)
@@ -58,7 +58,7 @@ def test_ft_trainer_ignores_sigusr1(monkeypatch):
         signal.signal(signal.SIGUSR1, saved)
 
 
-def test_a_memory_restart_copies_without_waiting_for_the_gpu_check(monkeypatch):
+def test_a_memory_restart_copies_without_waiting_for_the_gpu_check(monkeypatch, tmp_path):
     import types
 
     import xllm.ft.trainer as trainer
@@ -67,7 +67,7 @@ def test_a_memory_restart_copies_without_waiting_for_the_gpu_check(monkeypatch):
     monkeypatch.setattr(trainer, "startup_gate", lambda *a: GpuPeakRecorder())
     monkeypatch.setattr(trainer, "Replica", lambda *a: None)
     monkeypatch.setattr(trainer, "gpus_per_node", lambda: 8)
-    cfg = types.SimpleNamespace(ft=types.SimpleNamespace(enabled=True, slot_dir="/x", k=0, mtbf_sys=1.0,
+    cfg = types.SimpleNamespace(ft=types.SimpleNamespace(enabled=True, slot_dir=str(tmp_path), k=0, mtbf_sys=1.0,
                                                          ucx_net_devices="",
                                                          copy_send_fraction=0.5, send_window=False), dcp_for_optimizer=False)
     monkeypatch.setenv("FT_RESTORE", "disk")
