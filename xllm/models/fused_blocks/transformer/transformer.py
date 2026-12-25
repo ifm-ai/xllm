@@ -5,7 +5,7 @@ from torch.nn import functional as F
 from einops import rearrange
 
 from xllm.distributed.utils import reshape_gathered_tensor_along_specific_dim
-from xllm.health_metrics import get_active_health_collector
+from xllm.metrics import health
 from xllm.modules.fused_ops import (
     memory_efficient_dropout_fwd,
     memory_efficient_dropout_bwd,
@@ -47,28 +47,29 @@ class TransformerBlockFunction(torch.autograd.Function):
         wk: torch.Tensor,  # (d/MP, d)
         wv: torch.Tensor,  # (d/MP, d)
         wr: Optional[torch.Tensor],  # (d/MP, d)
-        wg: Optional[torch.Tensor],  # (d/MP, d)
         wo: torch.Tensor,  # (d, v/MP)
         q_norm_w: Optional[torch.Tensor],  # (d/MP)
+        k_norm_w: Optional[torch.Tensor],  # (d/MP)
         local_heads: int,
         local_kv_heads: int,
         head_dim: int,
         rope_head_dim: int,
+        apply_nope: bool,
+        attn_act_func: str,
+        apply_attn_gate: bool,
         attn_gate_func: str,
         causal_attn_backend: str,
-        attn_res_w: Optional[torch.Tensor],  # (d/MP, c)
         ffn_norm_w: torch.Tensor,  # (d)
         ffn_norm_b: Optional[torch.Tensor],  # (d)
         norm_local_groups: int,
         fc1_w: torch.Tensor,
         fc2_w: torch.Tensor,
         fc3_w: Optional[torch.Tensor],
-        ffn_res_w: Optional[torch.Tensor],  # (d/MP, c)
         dropout: float,
         attention_dropout: float,
         hidden_dropout: float,
         swiglu: bool,
-        layernorm_eps: float,
+        stream_norm_eps: float,
         rmsnorm_eps: float,
         apply_rmsnorm: bool,
         gather_before_norm: bool,
@@ -100,19 +101,23 @@ class TransformerBlockFunction(torch.autograd.Function):
             if ffn_norm_b is not None:
                 ffn_norm_b, handle_ffn_norm_b = all_gather(ffn_norm_b, parallel_region='model', async_op=True)
 
-        mx, _, _ = layer_or_rmsnorm_fwd(x_, attn_norm_w, attn_norm_b, norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm)
+        mx, _, _ = layer_or_rmsnorm_fwd(
+            x_, attn_norm_w, attn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
+        )
         if not gather_before_norm:
             mx, _ = all_gather(mx, parallel_region='model', async_op=False)
 
         # MHA forward
         xqkv, attn_out, xh, rng_states, end_seq = multihead_attention_fwd(
-            mx, freqs_cis, bos_mask, segments, wq, wk, wv, wr, wo, q_norm_w,
-            head_dim, rope_head_dim, local_heads, local_kv_heads, rmsnorm_eps,
-            attn_gate_func, dropout, attention_dropout, hidden_dropout,
-            causal_attn_backend, attn_stability_control, recompute_attention, layer_id,
+            layer_id, mx, freqs_cis, bos_mask, segments,
+            wq, wk, wv, wr, wo, q_norm_w, k_norm_w,
+            head_dim, rope_head_dim, apply_nope, local_heads, local_kv_heads,
+            attn_act_func, apply_attn_gate, attn_gate_func, rmsnorm_eps,
+            dropout, attention_dropout, hidden_dropout,
+            causal_attn_backend, attn_stability_control, recompute_attention,
         )
-        xq, xk, xv, xk_rstd = xqkv
-        attn_for_save, attn_lse = attn_out
+        xq, xk, xv = xqkv
+        attn_out, attn_readers, attn_lse = attn_out
         flash_rng_state, attn_rng_state, attn_out_rng_state, xh_rng_state = rng_states
 
         if segments is not None:
@@ -128,6 +133,7 @@ class TransformerBlockFunction(torch.autograd.Function):
 
         # residual
         xo = torch.add(xh, residual, out=xh)
+        health.record_activation(layer_id, xo, "post_attention")
         residual = xo
 
         xo_ = xo
@@ -140,7 +146,9 @@ class TransformerBlockFunction(torch.autograd.Function):
                 handle_ffn_norm_b.wait()
                 ffn_norm_b = reshape_gathered_tensor_along_specific_dim(ffn_norm_b, gather_dim=0)
 
-        xf, _, _ = layer_or_rmsnorm_fwd(xo_, ffn_norm_w, ffn_norm_b, norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm)
+        xf, _, _ = layer_or_rmsnorm_fwd(
+            xo_, ffn_norm_w, ffn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
+        )
         if not gather_before_norm:
             xf, _ = all_gather(xf, parallel_region='model', async_op=False)
 
@@ -165,22 +173,20 @@ class TransformerBlockFunction(torch.autograd.Function):
             wk,  # (d/MP, d)
             wv,  # (d/MP, d)
             wr,  # (d/MP, d)
-            wg,  # (h/MP, d)
             wo,  # (d, v/MP)
             q_norm_w,  # (d/MP)
-            attn_res_w, # (d/MP, c)
+            k_norm_w,  # (d/MP)
             ffn_norm_w,  # (d)
             ffn_norm_b,  # (d)
             fc1_w,
             fc2_w,
             fc3_w,
-            ffn_res_w,  # (d/MP, c)
             xq if not recompute_q else None,  # (bsz, slen, n_heads, head_dim)
             xk if not recompute_kv else None,  # (bsz, slen, n_kv_heads, head_dim)
-            xk_rstd if not recompute_kv else None,  # (bsz, slen, kv_heads)
             xv if not recompute_kv else None,  # (bsz, slen, n_kv_heads, head_dim)
-            attn_for_save,  # (bsz, slen, n_heads, head_dim)
-            attn_lse,  # (bsz, h/MP, slen, slen)
+            attn_out if not recompute_attention else None,  # (bsz, slen, n_heads, head_dim)
+            attn_readers if not recompute_attention else None,  # (bsz, slen, n_kv_heads, head_dim)
+            attn_lse if not recompute_attention else None,  # (bsz, h/MP, slen, slen)
             flash_rng_state,
             xo,  # (bsz, slen, d/MP)
             h1 if not recompute_fc1_out else None,  # (bsz*slen, v/MP)
@@ -190,9 +196,12 @@ class TransformerBlockFunction(torch.autograd.Function):
         ctx.local_kv_heads = local_kv_heads
         ctx.head_dim = head_dim
         ctx.rope_head_dim = rope_head_dim
+        ctx.apply_nope = apply_nope
         ctx.norm_local_groups = norm_local_groups
-        ctx.layernorm_eps = layernorm_eps
+        ctx.stream_norm_eps = stream_norm_eps
         ctx.rmsnorm_eps = rmsnorm_eps
+        ctx.attn_act_func = attn_act_func
+        ctx.apply_attn_gate = apply_attn_gate
         ctx.attn_gate_func = attn_gate_func
         ctx.dropout = dropout
         ctx.attention_dropout = attention_dropout
@@ -234,21 +243,19 @@ class TransformerBlockFunction(torch.autograd.Function):
             wk,  # (d/MP, d)
             wv,  # (d/MP, d)
             wr,  # (d/MP, d)
-            wg,  # (h/MP, d)
             wo,  # (d, v/MP)
             q_norm_w,  # (d/MP)
-            attn_res_w,  # (d/MP, c)
+            k_norm_w,  # (d/MP)
             ffn_norm_w,  # (d)
             ffn_norm_b,  # (d)
             fc1_w,
             fc2_w,
             fc3_w,
-            ffn_res_w,  # (d/MP, c)
             xq,  # (bsz, slen, n_heads, head_dim)
             xk,  # (bsz, slen, n_kv_heads, head_dim)
-            xk_rstd,  # (bsz, slen, kv_heads)
             xv,  # (bsz, slen, n_kv_heads, head_dim)
-            attn_for_save,  # (bsz, slen, n_heads, head_dim)
+            attn_out,  # (bsz, slen, n_heads, head_dim)
+            attn_readers,  # (bsz, slen, n_kv_heads, head_dim)
             attn_lse,  # (bsz, h/MP, slen, slen)
             flash_rng_state,
             xo,  # (bsz, slen, d/MP)
@@ -260,8 +267,9 @@ class TransformerBlockFunction(torch.autograd.Function):
         local_kv_heads = ctx.local_kv_heads
         head_dim = ctx.head_dim
         rope_head_dim = ctx.rope_head_dim
+        apply_nope = ctx.apply_nope
         norm_local_groups = ctx.norm_local_groups
-        layernorm_eps = ctx.layernorm_eps
+        stream_norm_eps = ctx.stream_norm_eps
         rmsnorm_eps = ctx.rmsnorm_eps
         dropout = ctx.dropout
         attention_dropout = ctx.attention_dropout
@@ -270,6 +278,8 @@ class TransformerBlockFunction(torch.autograd.Function):
         apply_rmsnorm = ctx.apply_rmsnorm
         gather_before_norm = ctx.gather_before_norm
         causal_attn_backend = ctx.causal_attn_backend
+        attn_act_func = ctx.attn_act_func
+        apply_attn_gate = ctx.apply_attn_gate
         attn_gate_func = ctx.attn_gate_func
         residual_func = ctx.residual_func
         residual_heads = ctx.residual_heads
@@ -297,7 +307,7 @@ class TransformerBlockFunction(torch.autograd.Function):
             out_grad, handle_out = all_gather(out_grad, parallel_region='model', async_op=True)
             # recompute xf
             xf, xo_mean, xo_invvar = layer_or_rmsnorm_fwd(
-                xo_, ffn_norm_w, ffn_norm_b, norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm
+                xo_, ffn_norm_w, ffn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
             )
             handle_xf = None
         else:
@@ -306,7 +316,7 @@ class TransformerBlockFunction(torch.autograd.Function):
             handle_x = None
             # recompute xf
             xf, xo_mean, xo_invvar = layer_or_rmsnorm_fwd(
-                xo_, ffn_norm_w, ffn_norm_b, norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm
+                xo_, ffn_norm_w, ffn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
             )
             xf, handle_xf = all_gather(xf, parallel_region='model', async_op=True)
 
@@ -319,7 +329,7 @@ class TransformerBlockFunction(torch.autograd.Function):
 
         # recompute mx
         mx, x_mean, x_invvar = layer_or_rmsnorm_fwd(
-            x_, attn_norm_w, attn_norm_b, norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm
+            x_, attn_norm_w, attn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
         )
 
         if handle_xf is not None:
@@ -369,21 +379,22 @@ class TransformerBlockFunction(torch.autograd.Function):
             mx = reshape_gathered_tensor_along_specific_dim(mx, gather_dim=2)
 
         attn_outs, q_outs, k_outs, v_outs, handle_kv, attn_gate_outs = multihead_attention_recompute(
-            attn_for_save, attn_lse, xq, xk, xv, xk_rstd, end_seq,
-            mx, freqs_cis, bos_mask, segments, wq, wk, wv, wr, q_norm_w,
-            head_dim, rope_head_dim, local_heads, local_kv_heads, rmsnorm_eps,
-            attn_scale, attn_gate_func, attention_dropout, attn_rng_state,
-            causal_attn_backend, attn_stability_control
+            attn_out, attn_readers, attn_lse, xq, xk, xv, end_seq, mx, freqs_cis, bos_mask, segments,
+            wq, wk, wv, wr, q_norm_w, k_norm_w, head_dim, rope_head_dim, apply_nope, local_heads, local_kv_heads,
+            attn_scale, attn_act_func, apply_attn_gate, attn_gate_func, rmsnorm_eps,
+            attention_dropout, attn_rng_state, causal_attn_backend, attn_stability_control
         )
-        attn_out, attn_for_save, attn_lse = attn_outs
+        attn_out, attn_readers, attn_lse = attn_outs
         xq, xq_, xq_rstd = q_outs
-        xk, xk_, xk_rstd = k_outs
+        xk, kq_, xk_, xk_rstd = k_outs
         xv, xv_ = v_outs
         handle_xk, handle_xv = handle_kv
-        rmx, r = attn_gate_outs
+        rmx, r, g = attn_gate_outs
 
-        attn = attn_out * r if r is not None else attn_out
-        attn, attn_noise = memory_efficient_dropout_fwd(attn, hidden_dropout, True, attn_out_rng_state)
+        # B x L x H x V -> B x L x H*V
+        attn = rearrange(attn_out, 'b l h v -> b l (h v)')
+        gattn = attn * r if r is not None else attn
+        gattn, attn_noise = memory_efficient_dropout_fwd(gattn, hidden_dropout, True, attn_out_rng_state)
 
         if handle_xh is not None:
             handle_xh.wait()
@@ -392,10 +403,10 @@ class TransformerBlockFunction(torch.autograd.Function):
         attn_grad = xh_grad.matmul(wo)
         attn_grad = memory_efficient_dropout_bwd(attn_grad, hidden_dropout, attn_out_rng_state, attn_noise)
         attn_r_grad = torch.mul(attn_grad, r, out=r) if r is not None else attn_grad
-        r_grad = torch.mul(attn_grad, attn_out, out=attn_grad) if r is not None else None
+        r_grad = torch.mul(attn_grad, attn, out=attn_grad) if r is not None else None
 
         # grads for wh2
-        attn_flat = attn.flatten(end_dim=-2)
+        attn_flat = gattn.flatten(end_dim=-2)
         wo_grad = xh_grad.flatten(end_dim=-2).t().matmul(attn_flat)
 
         if handle_xv is not None:
@@ -408,11 +419,12 @@ class TransformerBlockFunction(torch.autograd.Function):
         # MHA backward
         # B x L x D -> B x L x H x D/H
         attn_r_grad = attn_r_grad.view(bsz, seq_len, local_heads, head_dim)
-        x_grad, wq_grad, wk_grad, wv_grad, wr_grad, q_norm_w_grad, attn_norm_w_grad, attn_norm_b_grad = multihead_attention_bwd(
-            attn_r_grad, r_grad, attn_for_save, attn_lse, xq_, xk_, xv_, total_seqlen_k, end_seq,
-            freqs_cis, bos_mask, segments, local_kv_heads, rope_head_dim,
-            xq, xk, xq_rstd, xk_rstd, rmx, mx, q_norm_w, wq, wk, wv, wr,
-            attn_scale, attn_gate_func, attention_dropout, flash_rng_state,
+        x_grad, wq_grad, wk_grad, wv_grad, wr_grad, \
+        q_norm_w_grad, k_norm_w_grad, attn_norm_w_grad, attn_norm_b_grad = multihead_attention_bwd(
+            attn_r_grad, r_grad, attn_out, attn_readers, attn_lse, xq_, kq_, xk_, xv_, total_seqlen_k, end_seq,
+            freqs_cis, bos_mask, segments, local_kv_heads, rope_head_dim, apply_nope,
+            xq, xk, xq_rstd, xk_rstd, rmx, g, mx, q_norm_w, k_norm_w, wq, wk, wv, wr,
+            attn_scale, attn_act_func, apply_attn_gate, attn_gate_func, attention_dropout, flash_rng_state,
             causal_attn_backend, attn_stability_control, deterministic,
             x_, x_mean, x_invvar, attn_norm_w, attn_norm_b, norm_local_groups,
             apply_rmsnorm, gather_before_norm
@@ -433,28 +445,29 @@ class TransformerBlockFunction(torch.autograd.Function):
             wk_grad,
             wv_grad,
             wr_grad,
-            None,
             wo_grad,
             q_norm_w_grad,
+            k_norm_w_grad,
             None,  # local_heads
             None,  # local_kv_heads
             None,  # head_dim
             None,  # rope_head_dim
+            None,  # apply_nope
+            None,  # attn_act_func
+            None,  # apply_attn_gate
             None,  # attn_gate_func
             None,  # causal_attn_backend
-            None,  # attn_res_w
             ffn_norm_w_grad,
             ffn_norm_b_grad,
             None,  # norm_local_groups
             fc1_w_grad,
             fc2_w_grad,
             fc3_w_grad,
-            None,  # ffn_res_w
             None,  # dropout
             None,  # attention_dropout
             None,  # hidden_dropout
             None,  # swiglu
-            None,  # layernorm_eps
+            None,  # stream_norm_eps
             None,  # rmsnorm_eps
             None,  # apply_rmsnorm
             None,  # gather_before_norm
@@ -485,8 +498,7 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
         final_norm_b: torch.Tensor,  # (d/MP)
         norm_local_groups: int,
         wo: torch.Tensor,  # (voc/MP, d)
-        layernorm_eps: float,
-        rmsnorm_eps: float,
+        stream_norm_eps: float,
         apply_rmsnorm: bool,
         gather_before_norm: bool,
         recompute_logits: bool,
@@ -500,23 +512,16 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
             if final_norm_b is not None:
                 final_norm_b, _ = all_gather(final_norm_b, parallel_region='model', async_op=False)
 
-        mx, _, _ = layer_or_rmsnorm_fwd(x, final_norm_w, final_norm_b, norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm)
-        collector = get_active_health_collector()
+        mx, _, _ = layer_or_rmsnorm_fwd(
+            x, final_norm_w, final_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
+        )
         output = fused_linear_cross_entropy_fwd(
             mx, wo, y, mask, compute_grad=(not recompute_logits),
             gather_input=(not gather_before_norm),
-            collect_logits_stats=(
-                collector is not None and collector.enable_logits_stats
-            ),
+            collect_logits_stats=health.logits_stats_enabled(),
         )
         if output.logits_stats is not None:
-            assert collector is not None
-            collector.record_logits_stats(
-                output.logits_stats.sum,
-                output.logits_stats.count,
-                output.logits_stats.minimum,
-                output.logits_stats.maximum,
-            )
+            health.record_logits_stats(output.logits_stats)
         loss, grad_mx, grad_wo = output.loss, output.grad_input, output.grad_weight
 
         ctx.save_for_backward(
@@ -531,8 +536,7 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
         )
 
         ctx.norm_local_groups = norm_local_groups
-        ctx.layernorm_eps = layernorm_eps
-        ctx.rmsnorm_eps = rmsnorm_eps
+        ctx.stream_norm_eps = stream_norm_eps
         ctx.apply_rmsnorm = apply_rmsnorm
         ctx.gather_before_norm = gather_before_norm
 
@@ -552,14 +556,13 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
         ) = ctx.saved_tensors
 
         norm_local_groups = ctx.norm_local_groups
-        layernorm_eps = ctx.layernorm_eps
-        rmsnorm_eps = ctx.rmsnorm_eps
+        stream_norm_eps = ctx.stream_norm_eps
         apply_rmsnorm = ctx.apply_rmsnorm
         gather_before_norm = ctx.gather_before_norm
 
         # recompute mx
         mx, x_mean, x_invvar = layer_or_rmsnorm_fwd(
-            x, final_norm_w, final_norm_b, norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm
+            x, final_norm_w, final_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
         )
 
         mx_grad, wo_grad = fused_linear_cross_entropy_bwd(
@@ -585,8 +588,7 @@ class TransformerOutputLayerFunction(torch.autograd.Function):
             final_norm_b_grad,
             None,  # norm_local_groups
             wo_grad,
-            None,  # layernorm_eps
-            None,  # rmsnorm_eps
+            None,  # stream_norm_eps
             None,  # apply rmsnorm
             None,  # gather before norm
             None,  # recompute logits

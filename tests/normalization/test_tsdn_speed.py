@@ -1,3 +1,4 @@
+import math
 from timeit import default_timer as timer
 
 import fire
@@ -6,7 +7,8 @@ import torch
 import xllm_extension.ops as xllm_ops
 
 
-def benchmark_timestep_decay_norm(
+def benchmark_timestep_decay_norm_lookback(
+    memory_efficient,
     x,
     bos_mask,
     prev_count,
@@ -25,9 +27,11 @@ def benchmark_timestep_decay_norm(
     warmup,
     epochs,
 ):
+    fwd_op = xllm_ops.group_timestep_decay_norm_lookback_fwd
+    bwd_op = xllm_ops.group_timestep_decay_norm_lookback_bwd
     with torch.no_grad():
         for _ in range(warmup):
-            y, count, mean, var, cummean, cumrstd = xllm_ops.group_timestep_decay_norm_fwd(
+            y, count, mean, var, cummean, cumrstd = fwd_op(
                 x,
                 bos_mask,
                 prev_count,
@@ -41,11 +45,11 @@ def benchmark_timestep_decay_norm(
                 beta2,
                 eps,
             )
-            xllm_ops.group_timestep_decay_norm_bwd(
+            bwd_op(
                 y_grad,
                 mean_grad,
                 var_grad,
-                x,
+                y if memory_efficient else x,
                 prev_count,
                 bos_mask,
                 cummean,
@@ -57,14 +61,14 @@ def benchmark_timestep_decay_norm(
                 beta1,
                 beta2,
                 eps,
-                False,
+                memory_efficient,
             )
 
         torch.cuda.synchronize()
 
         start = timer()
         for _ in range(epochs):
-            y, count, mean, var, cummean, cumrstd = xllm_ops.group_timestep_decay_norm_fwd(
+            y, count, mean, var, cummean, cumrstd = fwd_op(
                 x,
                 bos_mask,
                 prev_count,
@@ -83,11 +87,11 @@ def benchmark_timestep_decay_norm(
 
         start = timer()
         for _ in range(epochs):
-            xllm_ops.group_timestep_decay_norm_bwd(
+            bwd_op(
                 y_grad,
                 mean_grad,
                 var_grad,
-                x,
+                y if memory_efficient else x,
                 prev_count,
                 bos_mask,
                 cummean,
@@ -99,7 +103,7 @@ def benchmark_timestep_decay_norm(
                 beta1,
                 beta2,
                 eps,
-                False,
+                memory_efficient,
             )
         torch.cuda.synchronize()
         bwd_delta = timer() - start
@@ -202,6 +206,62 @@ def benchmark_timestep_decay_norm_cub(
     return {"fwd": fwd_delta, "bwd": bwd_delta}
 
 
+def benchmark_timestep_decay_norm_surprise(
+    memory_efficient,
+    x,
+    bos_mask,
+    prev_count,
+    prev_mean,
+    prev_log_rms,
+    weight,
+    bias,
+    y_grad,
+    mean_grad,
+    padding_mask,
+    num_groups,
+    beta1,
+    beta2,
+    control,
+    eps,
+    warmup,
+    epochs,
+):
+    fwd_op = xllm_ops.group_timestep_decay_norm_surprise_fwd
+    bwd_op = xllm_ops.group_timestep_decay_norm_surprise_bwd
+
+    def fwd():
+        return fwd_op(
+            x, bos_mask, prev_count, prev_mean, prev_log_rms, weight, bias, padding_mask, num_groups,
+            beta1, beta2, control, eps,
+        )
+
+    def bwd(y, cummean, cumscale, cumrstd):
+        bwd_op(
+            y_grad, mean_grad, y if memory_efficient else x, prev_count, bos_mask, cummean, cumscale, cumrstd,
+            weight, bias, padding_mask, num_groups, beta1, eps, memory_efficient,
+        )
+
+    with torch.no_grad():
+        for _ in range(warmup):
+            y, _, _, _, cummean, cumscale, cumrstd = fwd()
+            bwd(y, cummean, cumscale, cumrstd)
+        torch.cuda.synchronize()
+
+        start = timer()
+        for _ in range(epochs):
+            y, _, _, _, cummean, cumscale, cumrstd = fwd()
+        torch.cuda.synchronize()
+        fwd_delta = timer() - start
+
+        start = timer()
+        for _ in range(epochs):
+            bwd(y, cummean, cumscale, cumrstd)
+        torch.cuda.synchronize()
+        bwd_delta = timer() - start
+
+    return {"fwd": fwd_delta, "bwd": bwd_delta}
+
+
 def print_benchmark(name, result, epochs):
     print(f"{name} fwd: {result['fwd']:.2f}s")
     print(f"{name} bwd: {result['bwd']:.2f}s")
@@ -253,7 +313,7 @@ def test(
         f"warmup={warmup}, epochs={epochs}, bos_ratio={bos_ratio}, "
         f"padding_ratio={padding_ratio}:"
     )
-    baseline = benchmark_timestep_decay_norm(
+    baseline = benchmark_timestep_decay_norm_cub(
         x,
         bos_mask,
         prev_count,
@@ -272,28 +332,54 @@ def test(
         warmup,
         epochs,
     )
-    candidate = benchmark_timestep_decay_norm_cub(
-        x,
-        bos_mask,
-        prev_count,
-        prev_mean,
-        prev_var,
-        weight,
-        bias,
-        y_grad,
-        mean_grad,
-        var_grad,
-        padding_mask,
-        num_groups,
-        0.999,
-        0.9999,
-        1e-5,
-        warmup,
-        epochs,
-    )
-    print_benchmark("timestep_decay_norm", baseline, epochs)
-    print_benchmark("timestep_decay_norm_cub", candidate, epochs)
-    print_speedup(baseline, candidate)
+    print_benchmark("timestep_decay_norm_cub", baseline, epochs)
+    for memory_efficient in [False, True]:
+        candidate = benchmark_timestep_decay_norm_lookback(
+            memory_efficient,
+            x,
+            bos_mask,
+            prev_count,
+            prev_mean,
+            prev_var,
+            weight,
+            bias,
+            y_grad,
+            mean_grad,
+            var_grad,
+            padding_mask,
+            num_groups,
+            0.999,
+            0.9999,
+            1e-5,
+            warmup,
+            epochs,
+        )
+        name = "timestep_decay_norm_lookback" + (" (memory efficient)" if memory_efficient else "")
+        print_benchmark(name, candidate, epochs)
+        print_speedup(baseline, candidate)
+    for memory_efficient in [False, True]:
+        surprise = benchmark_timestep_decay_norm_surprise(
+            memory_efficient,
+            x,
+            bos_mask,
+            prev_count,
+            prev_mean.float(),
+            prev_var.float(),
+            weight,
+            bias,
+            y_grad,
+            mean_grad.float(),
+            padding_mask,
+            num_groups,
+            0.999,
+            0.9999,
+            math.log(2.0),
+            1e-5,
+            warmup,
+            epochs,
+        )
+        name = "timestep_decay_norm_surprise" + (" (memory efficient)" if memory_efficient else "")
+        print_benchmark(name, surprise, epochs)
     print("*" * 70)
 
 

@@ -65,7 +65,6 @@ def _receive_grad_from_next(ctx: Any, grad: torch.Tensor, async_op: bool = False
         ctx.mark_dirty(grad)
 
     # Recevie from source.
-    # TODO: add original grad to recv grad
     if async_op:
         handle = torch.distributed.irecv(grad, src, group=group)
     else:
@@ -226,3 +225,17 @@ def gather_from_context_parallel_region(input_: torch.Tensor, dim: Optional[int]
 
 def gather_copy_context_parallel_region(input_: torch.Tensor, dim: Optional[int] = None) -> torch.Tensor:
     return _GatherCopyContextParallelRegion.apply(input_, dim)
+
+
+def finite_zero_anchor(tensor: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+    """Return a zero scalar matching ``ref`` dtype/device while keeping ``tensor`` in autograd.
+
+    Masks out non-finite entries (e.g. ``-inf`` AWM ``log_norm_term`` sentinels on CP rank 0)
+    with ``torch.where`` before multiplying by zero, preventing ``(-inf) * 0 = NaN`` in forward
+    and non-finite gradients in backward.
+    """
+    if not (torch.is_grad_enabled() and tensor.requires_grad):
+        return ref.new_zeros(())
+    cast = tensor.to(dtype=ref.dtype)
+    finite = torch.where(torch.isfinite(cast), cast, cast.new_zeros(()))
+    return (finite * 0).sum().to(dtype=ref.dtype)

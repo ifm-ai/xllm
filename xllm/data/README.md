@@ -115,6 +115,18 @@ The loader supports checkpoint/resume. Keep the datasets, tokenizer, data mix,
 packing/buffer settings, batch size, and data-parallel layout unchanged to
 reproduce subsequent batches.
 
+Datasets can be added, and weights, their order or `buffer_size` changed, when resuming:
+training continues without losing or repeating tokens, in a new order.
+
+To remove a dataset from a running mix, delete it from `--data` and name it, as
+written in the old `--data`, in `--dataloader.drop_datasets /data/old1,/data/old2`.
+Its position and pending chunks are discarded. A checkpoint dataset that is missing from
+`--data` and not named fails at startup: its path may only be spelled differently.
+The option can stay in the launch script; it does nothing once the dataset is gone
+from the checkpoint. For a checkpoint saved before this option existed, first resume
+with the old `--data` and save once; dropping directly skips or repeats some lines of
+the current buffer.
+
 ## Evaluation
 
 - **PPL:** reads a single JSONL file with a `text` field, without the training

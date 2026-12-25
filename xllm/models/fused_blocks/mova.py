@@ -9,25 +9,28 @@ from xllm.distributed import (
     get_context_parallel_world_size,
 )
 from xllm.distributed.utils import reshape_gathered_tensor_along_specific_dim
-from xllm.health_metrics import get_active_health_collector
+from xllm.metrics import health
 from xllm.modules.fused_ops import (
     memory_efficient_dropout_fwd,
     multi_group_matmul_fwd,
     multi_group_matmul_bwd,
 )
-from xllm.modules.moe.router import calc_probs
+from xllm.modules.moe.router.utils import calc_probs
 from .utils import (
     layer_or_rmsnorm_bwd,
     rmsnorm_fwd,
     rmsnorm_bwd,
-    mem_effn_rmsnorm_bwd,
     fused_permute_y_fwd,
     fused_permute_y_bwd_y_grad,
     fused_permute_y_bwd_scores_grad,
     flash_attention_fwd,
     flash_attention_bwd,
-    recompute_flash_attention_lse,
+    recompute_flash_attention,
+    softdelta_attn_fwd,
+    softdelta_attn_bwd,
+    recompute_softdelta_attn,
     apply_rope,
+    apply_ropes
 )
 from .distributed import (
     reduce_scatter,
@@ -38,23 +41,21 @@ from .distributed import (
 
 
 def mova_fwd(
-    mx, freqs_cis, bos_mask, segments, wq, wk, wv, wr, wo, q_norm_w,
-    head_dim, rope_head_dim, local_heads, local_kv_heads, eps, gather_before_norm,
+    layer_id, mx, freqs_cis, bos_mask, segments, wq, wk, wv, wr, wo, q_norm_w, k_norm_w,
+    head_dim, rope_head_dim, apply_nope, local_heads, local_kv_heads, eps,
     router_w, router_bias, routing_score_func, routing_scaling_factor, router_load_balancing_type,
-    n_values, topk, value_backend, moe_permutation_backend, attn_gate_func,
+    n_values, topk, value_backend, moe_permutation_backend,
+    attn_act_func, apply_attn_gate, attn_gate_func,
     dropout, attention_dropout, hidden_dropout,
-    causal_attn_backend, stability_control, recompute_attn, layer_id=None,
+    causal_attn_backend, stability_control, recompute_attn,
 ):
     bsz, seq_len, _ = mx.shape
+    nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
     attn_gate_fn = {"silu": F.silu, "softplus": partial(F.softplus, beta=math.log(2))}[attn_gate_func]
-    assert attn_gate_fn is not None
+    assert nk is not None and attn_gate_fn is not None
 
-    if gather_before_norm:
-        sx = scatter(mx, parallel_region='model')
-        handle_mx = None
-    else:
-        sx = mx
-        mx, handle_mx = all_gather(mx, parallel_region='model', async_op=True)
+    sx = mx
+    mx, handle_mx = all_gather(mx, parallel_region='model', async_op=True)
 
     # router
     # B x L x N
@@ -122,16 +123,38 @@ def mova_fwd(
 
     # compute k
     xk = F.linear(mx, wk)
-    xk_rstd = None
-    if q_norm_w is not None:
-        xk, xk_rstd = rmsnorm_fwd(xk, None, local_kv_heads, eps)
-    xk_ = rearrange(xk, 'b l (k s) -> b l k s', k=local_kv_heads)
-    xk_ = apply_rope(xk_, freqs_cis, head_dim, rope_head_dim, False)
+    xk_ = rmsnorm_fwd(xk, k_norm_w, local_kv_heads * nk, eps)[0] if k_norm_w is not None else xk
+    xk_ = rearrange(xk_, 'b l (k s) -> b l k s', k=local_kv_heads)
+    if attn_act_func == 'softmax':
+        if apply_nope:
+            assert freqs_cis is None
+        else:
+            xk_ = apply_rope(xk_, freqs_cis, head_dim, rope_head_dim, False)
+        kq_ = None
+    else:
+        assert attn_act_func == 'softdelta'
+        kq_ = xk_[:, :, :, :head_dim]
+        xk_ = xk_[:, :, :, head_dim:]
+        if apply_nope:
+            assert freqs_cis is None
+        else:
+            kq_, xk_ = apply_ropes(kq_, xk_, freqs_cis, head_dim, rope_head_dim, False)
     local_xk = xk_  # the all-gather below replaces xk_ with every context rank's keys
     xk_, handle_xk = all_gather(xk_, parallel_region='context', async_op=True)
 
     # compute r
-    r = attn_gate_fn(F.linear(mx, wr, None)) if wr is not None else None
+    if wr is not None:
+        rg = rearrange(F.linear(mx, wr, None), 'b l (h s) -> b l h s', h=local_heads)
+        # B x L x H*S
+        if apply_attn_gate:
+            r = rearrange(rg[:, :, :, :head_dim], 'b l h s -> b l (h s)')
+            r = attn_gate_fn(r)
+        else:
+            r = None
+        # B x L x H
+        g = rg[:, :, :, -1] if attn_act_func == 'softdelta' else None
+    else:
+        r = g = None
 
     # compute v
     if handle_xv is not None:
@@ -147,16 +170,12 @@ def mova_fwd(
 
     # compute q
     xq = F.linear(mx, wq)
-    if q_norm_w is not None:
-        xq_, _ = rmsnorm_fwd(xq, q_norm_w, local_heads, eps)
-    else:
-        xq_ = xq
+    xq_ = rmsnorm_fwd(xq, q_norm_w, local_heads, eps)[0] if q_norm_w is not None else xq
     xq_ = rearrange(xq_, 'b l (h s) -> b l h s', h=local_heads)
-    xq_ = apply_rope(xq_, freqs_cis, head_dim, rope_head_dim, False)
-    health_collector = get_active_health_collector()
-    if health_collector is not None and layer_id is not None:
-        # Local post-qk-norm, post-RoPE heads, before K is gathered across context ranks.
-        health_collector.record_query_key_stats(layer_id, xq_, local_xk)
+    if not apply_nope:
+        xq_ = apply_rope(xq_, freqs_cis, head_dim, rope_head_dim, False)
+    # Local post-qk-norm, post-RoPE heads, before K is gathered across context ranks.
+    health.record_query_key_stats(layer_id, xq_, local_xk)
 
     if handle_xk is not None:
         handle_xk.wait()
@@ -165,11 +184,21 @@ def mova_fwd(
         handle_xv.wait()
         xv_ = reshape_gathered_tensor_along_specific_dim(xv_, gather_dim=1)[:, :end_seq]
 
-    attn, attn_for_save, attn_lse, flash_rng_state, attn_rng_state = flash_attention_fwd(
-        xq_, xk_, xv_, bos_mask, segments, attn_scale, attention_dropout, stability_control,
-        backend=causal_attn_backend, save_aux=not recompute_attn
-    )
-    attn = rearrange(attn, 'b l h v -> b l (h v)')
+    if attn_act_func == 'softmax':
+        attn_readers = None
+        attn_out, attn_lse, flash_rng_state, attn_rng_state = flash_attention_fwd(
+            xq_, xk_, xv_, bos_mask, segments, attn_scale, attention_dropout, stability_control,
+            backend=causal_attn_backend, save_aux=not recompute_attn
+        )
+    elif attn_act_func == 'softdelta':
+        attn_out, attn_readers, attn_lse, flash_rng_state, attn_rng_state = softdelta_attn_fwd(
+            xq_, kq_, xk_, xv_, g, bos_mask, segments, attn_scale, attention_dropout, stability_control,
+            backend=causal_attn_backend, save_aux=not recompute_attn
+        )
+    else:
+        raise NotImplementedError
+
+    attn = rearrange(attn_out, 'b l h v -> b l (h v)')
     if r is not None:
         attn = torch.mul(attn, r, out=r)
     attn, attn_out_rng_state = memory_efficient_dropout_fwd(attn, hidden_dropout, True)
@@ -178,7 +207,7 @@ def mova_fwd(
     xh, xh_rng_state = memory_efficient_dropout_fwd(xh, dropout, True)
 
     return (
-        (xq, xk, xv, xk_rstd), (attn_for_save, attn_lse), xh, aux_loss,
+        (xq, xk, xv), (attn_out, attn_readers, attn_lse), xh, aux_loss,
         (flash_rng_state, attn_rng_state, attn_out_rng_state, xh_rng_state),
         (original_scores, routing_indices, org_topk_scores, tokens_per_expert, group_sizes),
         end_seq
@@ -186,29 +215,40 @@ def mova_fwd(
 
 
 def mova_bwd(
-    attn_grad, r_grad, aux_loss_grad, attn_for_bwd, attn_lse, xq_, xk_, xv_, total_seqlen_k, end_seq,
-    freqs_cis, bos_mask, segments, local_kv_heads, rope_head_dim,
-    xq, xk, xv, xvv_, xq_rstd, xk_rstd, rmx, mx, q_norm_w, wq, wk, wv, wr,
-    attn_scale, attn_gate_func, attention_dropout, flash_rng_state,
+    attn_grad, r_grad, aux_loss_grad, attn_for_bwd, attn_readers, attn_lse, xq_, kq_, xk_, xv_,
+    total_seqlen_k, end_seq, freqs_cis, bos_mask, segments, local_kv_heads, rope_head_dim, apply_nope,
+    xq, xk, xv, xvv_, xq_rstd, xk_rstd, rmx, g, mx, q_norm_w, k_norm_w, wq, wk, wv, wr,
+    attn_scale, attn_act_func, apply_attn_gate, attn_gate_func, attention_dropout, flash_rng_state,
     causal_attn_backend, stability_control, deterministic,
     sx, permuted_sx, original_scores, routing_indices, org_topk_scores, tokens_per_expert,
     sorted_indices, inverse_indices, group_sizes, router_w, router_bias, router_bias_update_rate,
     routing_score_func, routing_scaling_factor, router_load_balancing_type, n_values, topk,
     value_backend, moe_permutation_backend, x_, x_mean, x_invvar,
-    attn_norm_w, attn_norm_b, norm_groups, apply_rmsnorm, gather_before_norm,
+    attn_norm_w, attn_norm_b, norm_groups, apply_rmsnorm,
 ):
     # B x L x D -> B x L x H x D/H
     bsz, seq_len, local_heads, head_dim = attn_grad.shape
+    nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
     attn_gate_fn_bwd = {
         "silu": torch.ops.aten.silu_backward,
         "softplus": partial(torch.ops.aten.softplus_backward, beta=math.log(2), threshold=20)
     }[attn_gate_func]
 
-    xq_grad, xk_grad_, xv_grad_ = flash_attention_bwd(
-        attn_grad, attn_for_bwd, xq_, xk_, xv_, attn_lse, bos_mask, segments,
-        attn_scale, attention_dropout, flash_rng_state,
-        stability_control, deterministic, causal_attn_backend
-    )
+    if attn_act_func == 'softmax':
+        xq_grad, xk_grad_, xv_grad_ = flash_attention_bwd(
+            attn_grad, attn_for_bwd, xq_, xk_, xv_, attn_lse, bos_mask, segments,
+            attn_scale, attention_dropout, flash_rng_state,
+            stability_control, deterministic, causal_attn_backend
+        )
+        kq_grad = g_grad = None
+    elif attn_act_func == 'softdelta':
+        xq_grad, kq_grad, xk_grad_, xv_grad_, g_grad = softdelta_attn_bwd(
+            attn_grad, attn_for_bwd, xq_, kq_, xk_, xv_, g, attn_readers, attn_lse,
+            bos_mask, segments, attn_scale, attention_dropout, flash_rng_state,
+            stability_control, deterministic, causal_attn_backend
+        )
+    else:
+        raise NotImplementedError
 
     tail_seq = get_context_parallel_world_size() * seq_len - end_seq
     pre_seq = 0 if total_seqlen_k is None else end_seq - total_seqlen_k
@@ -227,7 +267,8 @@ def mova_bwd(
     scaled_topk_scores = (topk_scores * routing_scaling_factor if routing_scaling_factor else topk_scores).to(mx)
 
     # compute xq_grad
-    xq_grad = apply_rope(xq_grad, freqs_cis, head_dim, rope_head_dim, True)
+    if not apply_nope:
+        xq_grad = apply_rope(xq_grad, freqs_cis, head_dim, rope_head_dim, True)
     if q_norm_w is not None:
         xq_grad = rearrange(xq_grad, 'b l h s -> b l (h s)')
         xq_grad, q_norm_w_grad = rmsnorm_bwd(xq_grad, xq, xq_rstd, q_norm_w, local_heads)
@@ -250,28 +291,51 @@ def mova_bwd(
     xv_grad, handle_xv = all_gather(xv_grad, parallel_region='model', async_op=True)
 
     # compute rmx_grad
-    if r_grad is not None:
-        # B*L x D
-        rmx_grad = attn_gate_fn_bwd(r_grad, rmx).view(bsz * seq_len, local_heads * head_dim)
-        mx_grad = torch.addmm(mx_grad, rmx_grad, wr, out=mx_grad)
+    # B x L x H
+    if apply_attn_gate:
+        # B x L x H x S
+        r_grad = rearrange(r_grad, 'b l (h s) -> b l h s', h=local_heads)
+        r_grad = attn_gate_fn_bwd(r_grad, rmx)
+        rmx_grad = r_grad if g_grad is None else torch.cat([r_grad, g_grad[..., None]], dim=-1)
     else:
-        rmx_grad = None
+        rmx_grad = g_grad
+
+    if rmx_grad is not None:
+        rmx_grad = rmx_grad.view(bsz * seq_len, -1)
+        mx_grad = torch.addmm(mx_grad, rmx_grad, wr, out=mx_grad)
 
     # compute xk_grad
     if handle_xk is not None:
         handle_xk.wait()
-    xk_grad = apply_rope(xk_grad, freqs_cis, head_dim, rope_head_dim, True)
-    if q_norm_w is not None:
+    if not apply_nope:
+        xk_grad = apply_rope(xk_grad, freqs_cis, head_dim, rope_head_dim, True)
+    if kq_ is not None:
+        if not apply_nope:
+            kq_grad = apply_rope(kq_grad, freqs_cis, head_dim, rope_head_dim, True)
+        xk_grad = torch.cat([kq_grad, xk_grad], dim=-1)
+
+    if k_norm_w is not None:
         xk_grad = rearrange(xk_grad, 'b l k s -> b l (k s)')
-        xk_grad = mem_effn_rmsnorm_bwd(xk_grad, xk, xk_rstd, local_kv_heads)
+        xk_grad, k_norm_w_grad = rmsnorm_bwd(xk_grad, xk, xk_rstd, k_norm_w, local_kv_heads * nk)
+    else:
+        k_norm_w_grad = None
     # B*L x H*D/H
-    xk_grad = xk_grad.view(bsz * seq_len, local_kv_heads * head_dim)
+    xk_grad = xk_grad.view(bsz * seq_len, local_kv_heads * head_dim * nk)
     mx_grad = torch.addmm(mx_grad, xk_grad, wk, out=mx_grad)
 
     # router grad
     topk_scores_grad = fused_permute_y_bwd_scores_grad(
         xv_grad_, inverse_indices, xvv_, bsz, seq_len, topk, moe_permutation_backend
     )
+    topk_scores_grad = topk_scores_grad.float()
+    if routing_scaling_factor is not None:
+        topk_scores_grad = topk_scores_grad * routing_scaling_factor
+
+    if topk > 1:
+        topk_scores_grad = (topk_scores_grad - (topk_scores_grad * topk_scores).sum(dim=-1, keepdim=True)) / topk_scores_denom
+
+    original_scores_grad = torch.zeros_like(original_scores).scatter(-1, routing_indices, topk_scores_grad)
+    original_scores_grad, handle_scores = all_reduce(original_scores_grad, parallel_region='model', async_op=True)
 
     if router_load_balancing_type is None:
         assert aux_loss_grad is None
@@ -303,14 +367,20 @@ def mova_bwd(
     else:
         handle_bias = None
 
-    topk_scores_grad = topk_scores_grad.float()
-    if routing_scaling_factor is not None:
-        topk_scores_grad = topk_scores_grad * routing_scaling_factor
+    if handle_xv is not None:
+        handle_xv.wait()
+        xv_grad = reshape_gathered_tensor_along_specific_dim(xv_grad, gather_dim=1)
+    # B*L*K x D/TP
+    wv = rearrange(wv, '(n v) d -> n v d', n=n_values)
+    psx_grad, wv_grad = multi_group_matmul_bwd(xv_grad, wv, permuted_sx, group_sizes, True, value_backend)
+    wv_grad = rearrange(wv_grad, 'n v d -> (n v) d')
+    sx_grad = torch.index_select(psx_grad, 0, inverse_indices)
+    # B x L x K x D/TP -> B x L x D/TP
+    sx_grad = sx_grad.view(bsz, seq_len, topk, -1).sum(2)
 
-    if topk > 1:
-        topk_scores_grad = (topk_scores_grad - (topk_scores_grad * topk_scores).sum(dim=-1, keepdim=True)) / topk_scores_denom
+    if handle_scores is not None:
+        handle_scores.wait()
 
-    original_scores_grad = torch.zeros_like(original_scores).scatter(-1, routing_indices, topk_scores_grad)
     if original_scores_grad_aux is not None:
         original_scores_grad = original_scores_grad + original_scores_grad_aux
 
@@ -323,18 +393,18 @@ def mova_bwd(
     else:
         raise ValueError(f"Unknown score function: {routing_score_func}.")
 
-    routing_logits_grad, handle_logits = all_reduce(routing_logits_grad, parallel_region='model', async_op=True)
+    routing_logits_grad = routing_logits_grad.to(sx)
+    # (B x L x N) x (N x D/TP) -> B x L x D/TP
+    sx_grad_router = routing_logits_grad.matmul(router_w)
+    sx_grad = torch.add(sx_grad, sx_grad_router, out=sx_grad)
 
-    if handle_xv is not None:
-        handle_xv.wait()
-        xv_grad = reshape_gathered_tensor_along_specific_dim(xv_grad, gather_dim=1)
-    # B*L*K x D/TP
-    wv = rearrange(wv, '(n v) d -> n v d', n=n_values)
-    psx_grad, wv_grad = multi_group_matmul_bwd(xv_grad, wv, permuted_sx, group_sizes, True, value_backend)
-    wv_grad = rearrange(wv_grad, 'n v d -> (n v) d')
-    sx_grad = torch.index_select(psx_grad, 0, inverse_indices)
-    # B x L x K x D/TP -> B x L x D/TP
-    sx_grad = sx_grad.view(bsz, seq_len, topk, -1).sum(2)
+    # B x L x D
+    mx_grad = mx_grad.view(bsz, seq_len, -1)
+    mx_grad, handle_smx = reduce_scatter(mx_grad, parallel_region='model', async_op=True)
+
+    mx_flat = mx.flatten(end_dim=-2)
+    wq_grad = xq_grad.t().matmul(mx_flat)
+    wr_grad = None if rmx_grad is None else rmx_grad.t().matmul(mx_flat)
 
     # update router bias
     if router_bias is not None:
@@ -344,44 +414,13 @@ def mova_bwd(
         bias_update = torch.sign(average_tokens - tokens_per_expert)
         router_bias.add_(bias_update, alpha=router_bias_update_rate)
 
-    if handle_logits is not None:
-        handle_logits.wait()
-    routing_logits_grad = routing_logits_grad.to(sx)
-    # (B x L x N) x (N x D/TP) -> B x L x D/TP
-    sx_grad_router = routing_logits_grad.matmul(router_w)
-    sx_grad = torch.add(sx_grad, sx_grad_router, out=sx_grad)
-
-    # B x L x D
-    mx_grad = mx_grad.view(bsz, seq_len, -1)
-    handle_norm_w = None
-    handle_norm_b = None
-    if gather_before_norm:
-        sx_grad, handle_smx = all_gather(sx_grad, parallel_region='model', async_op=True)
-    else:
-        mx_grad, handle_smx = reduce_scatter(mx_grad, parallel_region='model', async_op=True)
-
-    mx_flat = mx.flatten(end_dim=-2)
-    wq_grad = xq_grad.t().matmul(mx_flat)
-    wr_grad = None if rmx_grad is None else rmx_grad.t().matmul(mx_flat)
-
     if handle_smx is not None:
         handle_smx.wait()
-        if gather_before_norm:
-            sx_grad = reshape_gathered_tensor_along_specific_dim(sx_grad, gather_dim=2)
 
     mx_grad = torch.add(mx_grad, sx_grad, out=mx_grad)
     x_grad, attn_norm_w_grad, attn_norm_b_grad = layer_or_rmsnorm_bwd(
         mx_grad, x_, x_mean, x_invvar, attn_norm_w, attn_norm_b, norm_groups, apply_rmsnorm
     )
-
-    if gather_before_norm:
-        x_grad, handle_x = reduce_scatter(x_grad, parallel_region='model', async_op=True)
-        if attn_norm_w_grad is not None:
-            attn_norm_w_grad, handle_norm_w = reduce_scatter(attn_norm_w_grad, parallel_region='model', async_op=True)
-        if attn_norm_b_grad is not None:
-            attn_norm_b_grad, handle_norm_b = reduce_scatter(attn_norm_b_grad, parallel_region='model', async_op=True)
-    else:
-        handle_x, handle_norm_w, handle_norm_b = None, None, None
 
     wk_grad = xk_grad.t().matmul(mx_flat)
     # B*L x N
@@ -389,28 +428,21 @@ def mova_bwd(
     # (N x B*L) x (B*L x D/TP) -> N x D/TP
     router_w_grad = routing_logits_grad.t().matmul(sx.flatten(end_dim=-2))
 
-    if handle_x is not None:
-        handle_x.wait()
-    if handle_norm_w is not None:
-        handle_norm_w.wait()
-    if handle_norm_b is not None:
-        handle_norm_b.wait()
-
-    return x_grad, wq_grad, wk_grad, wv_grad, wr_grad, q_norm_w_grad, attn_norm_w_grad, attn_norm_b_grad, router_w_grad
+    return x_grad, wq_grad, wk_grad, wv_grad, wr_grad, q_norm_w_grad, k_norm_w_grad, attn_norm_w_grad, attn_norm_b_grad, router_w_grad
 
 
 def mova_recompute(
-    attn_for_save, attn_lse, xq, xk, xv, xk_rstd, end_seq,
-    sx, original_scores, routing_indices, org_topk_scores, group_sizes,
+    attn_out, attn_readers, attn_lse, xq, xk, xv, end_seq, sx,
+    original_scores, routing_indices, org_topk_scores, group_sizes,
     router_w, routing_score_func, routing_scaling_factor,
     n_values, topk, value_backend, moe_permutation_backend,
-    mx, freqs_cis, bos_mask, segments,
-    wq, wk, wv, wr, q_norm_w, head_dim, rope_head_dim,
-    local_heads, local_kv_heads, eps,
-    attn_scale, attn_gate_func, attention_dropout, attn_rng_state,
-    causal_attn_backend, stability_control
+    mx, freqs_cis, bos_mask, segments, wq, wk, wv, wr, q_norm_w, k_norm_w,
+    head_dim, rope_head_dim, apply_nope, local_heads, local_kv_heads, eps,
+    attn_scale, attn_act_func, apply_attn_gate, attn_gate_func,
+    attention_dropout, attn_rng_state, causal_attn_backend, stability_control
 ):
     bsz, seq_len, _ = mx.shape
+    nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
     attn_gate_fn = {"silu": F.silu, "softplus": partial(F.softplus, beta=math.log(2))}[attn_gate_func]
 
     # recompute router
@@ -433,7 +465,7 @@ def mova_recompute(
 
     # recompute v
     if xv is None:
-        assert xk is None and xk_rstd is None
+        assert xk is None
         # compute v
         wv = rearrange(wv, '(n v) d -> n v d', n=n_values)
         xv = multi_group_matmul_fwd(permuted_sx, wv, group_sizes, True, value_backend)
@@ -441,13 +473,21 @@ def mova_recompute(
         xv, handle_xv = reduce_scatter(xv, parallel_region='model', async_op=True)
         # compute k
         xk = F.linear(mx, wk)
-        if q_norm_w is not None:
-            xk, xk_rstd = rmsnorm_fwd(xk, None, local_kv_heads, eps)
     else:
         handle_xv = None
 
-    xk_ = rearrange(xk, 'b l (k s) -> b l k s', k=local_kv_heads)
-    xk_ = apply_rope(xk_, freqs_cis, head_dim, rope_head_dim, False)
+    xk_, xk_rstd = rmsnorm_fwd(xk, k_norm_w, local_kv_heads * nk, eps) if k_norm_w is not None else (xk, None)
+    xk_ = rearrange(xk_, 'b l (k s) -> b l k s', k=local_kv_heads)
+    if attn_act_func == 'softmax':
+        if not apply_nope:
+            xk_ = apply_rope(xk_, freqs_cis, head_dim, rope_head_dim, False)
+        kq_ = None
+    else:
+        assert attn_act_func == 'softdelta'
+        kq_ = xk_[:, :, :, :head_dim]
+        xk_ = xk_[:, :, :, head_dim:]
+        if not apply_nope:
+            kq_, xk_ = apply_ropes(kq_, xk_, freqs_cis, head_dim, rope_head_dim, False)
     xk_, handle_xk = all_gather(xk_, parallel_region='context', async_op=True)
 
     if original_scores is None:
@@ -482,18 +522,25 @@ def mova_recompute(
         xq = F.linear(mx, wq)
     xq_, xq_rstd = rmsnorm_fwd(xq, q_norm_w, local_heads, eps) if q_norm_w is not None else (xq, None)
     xq_ = rearrange(xq_, 'b l (h s) -> b l h s', h=local_heads)
-    xq_ = apply_rope(xq_, freqs_cis, head_dim, rope_head_dim, False)
+    if not apply_nope:
+        xq_ = apply_rope(xq_, freqs_cis, head_dim, rope_head_dim, False)
 
     if wr is not None:
-        # B x L x D
-        rmx = F.linear(mx, wr, None)
-        r = attn_gate_fn(rmx)
+        rg = rearrange(F.linear(mx, wr, None), 'b l (h s) -> b l h s', h=local_heads)
+        if apply_attn_gate:
+            # B x L x H x S
+            rmx = rg[:, :, :, :head_dim]
+            r = rearrange(attn_gate_fn(rmx), 'b l h s -> b l (h s)')
+        else:
+            r, rmx = None, None
+        # B x L x H
+        g = rg[:, :, :, -1] if attn_act_func == 'softdelta' else None
     else:
-        rmx, r = None, None
+        r = rmx = g = None
 
     # recompute attention output
-    if attn_for_save is None:
-        assert attn_lse is None
+    if attn_out is None:
+        assert attn_readers is None and attn_lse is None
 
         if handle_xk is not None:
             handle_xk.wait()
@@ -505,16 +552,21 @@ def mova_recompute(
             handle_xv = None
             xv_ = reshape_gathered_tensor_along_specific_dim(xv_, gather_dim=1)[:, :end_seq]
 
-        attn_out, attn_for_save, attn_lse, _ = recompute_flash_attention_lse(
-            xq_, xk_, xv_, bos_mask, segments, attn_scale, attention_dropout,
-            attn_rng_state, stability_control, backend=causal_attn_backend
-        )
-    else:
-        attn_out = attn_for_save.to(xq.dtype)
+        if attn_act_func == 'softmax':
+            attn_readers = None
+            attn_out, attn_lse, _ = recompute_flash_attention(
+                xq_, xk_, xv_, bos_mask, segments, attn_scale, attention_dropout,
+                attn_rng_state, stability_control, backend=causal_attn_backend
+            )
+        elif attn_act_func == 'softdelta':
+            attn_out, attn_readers, attn_lse, _ = recompute_softdelta_attn(
+                xq_, kq_, xk_, xv_, g, bos_mask, segments, attn_scale, attention_dropout,
+                attn_rng_state, stability_control, backend=causal_attn_backend
+            )
+        else:
+            raise NotImplementedError
 
-    # B x L x H x D/H -> B x L x D
-    attn_out = rearrange(attn_out, 'b l h v -> b l (h v)')
     return (
-        (attn_out, attn_for_save, attn_lse), (xq, xq_, xq_rstd), (xk, xk_, xk_rstd), (xv, xvv_, xv_),
-        (handle_xk, handle_xv), (rmx, r), (permuted_sx, original_scores, sorted_indices, inverse_indices)
+        (attn_out, attn_readers, attn_lse), (xq, xq_, xq_rstd), (xk, kq_, xk_, xk_rstd), (xv, xvv_, xv_),
+        (handle_xk, handle_xv), (rmx, r, g), (permuted_sx, original_scores, sorted_indices, inverse_indices)
     )

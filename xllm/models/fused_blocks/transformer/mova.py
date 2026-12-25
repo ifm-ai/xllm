@@ -1,9 +1,10 @@
 from typing import Optional, Tuple, Any
 import math
 import torch
+from einops import rearrange
 
 from xllm.distributed.utils import reshape_gathered_tensor_along_specific_dim
-from xllm.health_metrics import get_active_health_collector
+from xllm.metrics import health
 from xllm.modules.fused_ops import (
     memory_efficient_dropout_fwd,
     memory_efficient_dropout_bwd,
@@ -43,21 +44,23 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         wk: torch.Tensor,  # (d/MP, d)
         wv: torch.Tensor,  # (n, v, d/MP)
         wr: Optional[torch.Tensor],  # (d/MP, d)
-        wg: Optional[torch.Tensor],  # (d/MP, d)
         wo: torch.Tensor,  # (d, v/MP)
         q_norm_w: Optional[torch.Tensor],  # (d/MP)
+        k_norm_w: Optional[torch.Tensor],  # (d/MP)
         local_heads: int,
         local_kv_heads: int,
         head_dim: int,
         rope_head_dim: int,
+        apply_nope: bool,
         mova_router_w: torch.Tensor,
         n_values: int,
         mova_topk: int,
         mova_router_bias: Optional[torch.Tensor],
         value_backend: str,
+        attn_act_func: str,
+        apply_attn_gate: bool,
         attn_gate_func: str,
         causal_attn_backend: str,
-        mova_res_w: Optional[torch.Tensor],  # (d/MP, c)
         moe_norm_w: torch.Tensor,  # (d)
         moe_norm_b: Optional[torch.Tensor],  # (d)
         norm_local_groups: int,
@@ -80,14 +83,12 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         expert_w2: torch.Tensor,
         expert_w3: torch.Tensor,
         expert_backend: str,
-        moe_res_w: Optional[torch.Tensor],  # (d/MP, c)
         dropout: float,
         attention_dropout: float,
         hidden_dropout: float,
-        layernorm_eps: float,
+        stream_norm_eps: float,
         rmsnorm_eps: float,
         apply_rmsnorm: bool,
-        gather_before_norm: bool,
         residual_func: str,
         residual_heads: Optional[int],
         attn_stability_control: int,
@@ -104,40 +105,23 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         residual = x
 
         x_ = x
-        handle_moe_norm_w = None
-        handle_moe_norm_b = None
-        if gather_before_norm:
-            x_, _ = all_gather(x, parallel_region='model', async_op=False)
-            if attn_norm_w is not None:
-                attn_norm_w, _ = all_gather(attn_norm_w, parallel_region='model', async_op=False)
-            if attn_norm_b is not None:
-                attn_norm_b, _ = all_gather(attn_norm_b, parallel_region='model', async_op=False)
-            if moe_norm_w is not None:
-                moe_norm_w, handle_moe_norm_w = all_gather(moe_norm_w, parallel_region='model', async_op=True)
-            if moe_norm_b is not None:
-                moe_norm_b, handle_moe_norm_b = all_gather(moe_norm_b, parallel_region='model', async_op=True)
-
-        mx, _, _ = layer_or_rmsnorm_fwd(x_, attn_norm_w, attn_norm_b, norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm)
+        mx, _, _ = layer_or_rmsnorm_fwd(
+            x_, attn_norm_w, attn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
+        )
 
         # MoVA forward
         xqkv, attn_out, xh, aux_loss_mova, rng_states, routing_state, end_seq = mova_fwd(
-            mx, freqs_cis, bos_mask, segments, wq, wk, wv, wr, wo, q_norm_w,
-            head_dim, rope_head_dim, local_heads, local_kv_heads,
-            rmsnorm_eps, gather_before_norm, mova_router_w, mova_router_bias,
-            routing_score_func, routing_scaling_factor, router_load_balancing_type,
-            n_values, mova_topk, value_backend, moe_permutation_backend,
-            attn_gate_func, dropout, attention_dropout, hidden_dropout,
-            causal_attn_backend, attn_stability_control, recompute_attention, layer_id,
+            layer_id, mx, freqs_cis, bos_mask, segments, wq, wk, wv, wr, wo, q_norm_w, k_norm_w,
+            head_dim, rope_head_dim, apply_nope, local_heads, local_kv_heads, rmsnorm_eps,
+            mova_router_w, mova_router_bias, routing_score_func, routing_scaling_factor, router_load_balancing_type,
+            n_values, mova_topk, value_backend, moe_permutation_backend, attn_act_func, apply_attn_gate, attn_gate_func,
+            dropout, attention_dropout, hidden_dropout, causal_attn_backend, attn_stability_control, recompute_attention,
         )
-        xq, xk, xv, xk_rstd = xqkv
-        attn_for_save, attn_lse = attn_out
+        xq, xk, xv = xqkv
+        attn_out, attn_readers, attn_lse = attn_out
         flash_rng_state, attn_rng_state, attn_out_rng_state, xh_rng_state = rng_states
         v_original_scores, v_routing_indices, v_org_topk_scores, v_tokens_per_expert, v_group_sizes = routing_state
-        health_collector = get_active_health_collector()
-        if health_collector is not None:
-            health_collector.record_router_stats(
-                "mova", layer_id, v_tokens_per_expert, v_org_topk_scores, mova_router_bias, aux_loss_mova,
-            )
+        health.record_router_stats("mova", layer_id, v_tokens_per_expert, v_org_topk_scores, mova_router_bias, aux_loss_mova)
 
         if segments is not None:
             if causal_attn_backend == 'flash':
@@ -152,21 +136,13 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
 
         # residual
         xo = torch.add(xh, residual, out=xh)
+        health.record_activation(layer_id, xo, "post_attention")
         residual = xo
 
         xo_ = xo
-        if gather_before_norm:
-            xo_, _ = all_gather(xo, parallel_region='model', async_op=False)
-            if handle_moe_norm_w is not None:
-                handle_moe_norm_w.wait()
-                moe_norm_w = reshape_gathered_tensor_along_specific_dim(moe_norm_w, gather_dim=0)
-            if handle_moe_norm_b is not None:
-                handle_moe_norm_b.wait()
-                moe_norm_b = reshape_gathered_tensor_along_specific_dim(moe_norm_b, gather_dim=0)
-
-        xf, _, _ = layer_or_rmsnorm_fwd(xo_, moe_norm_w, moe_norm_b, norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm)
-        if gather_before_norm:
-            xf = scatter(xf, parallel_region='model')
+        xf, _, _ = layer_or_rmsnorm_fwd(
+            xo_, moe_norm_w, moe_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
+        )
 
         # MoE forward
         out, aux_loss_moe, routing_out, shared_hiddens, routing_state, rng_states = moe_fwd(
@@ -176,11 +152,7 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             hidden_dropout, recompute_fc1_out, recompute_fc3_out
         )
         original_scores, routing_indices, org_topk_scores, tokens_per_expert = routing_out
-        health_collector = get_active_health_collector()
-        if health_collector is not None:
-            health_collector.record_router_stats(
-                "moe", layer_id, tokens_per_expert, org_topk_scores, moe_router_bias, aux_loss_moe,
-            )
+        health.record_router_stats("moe", layer_id, tokens_per_expert, org_topk_scores, moe_router_bias, aux_loss_moe)
         h1, h3 = shared_hiddens
         group_sizes, input_splits, output_splits, curr_bsz, dest_counts = routing_state
         expert_hidden_rng_state, shared_hidden_rng_state = rng_states
@@ -202,12 +174,11 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             wk,  # (d/MP, d)
             wv,  # (n, v, d/MP)
             wr,  # (d/MP, d)
-            wg,  # (h/MP, d)
             wo,  # (d, v/MP)
             q_norm_w,  # (d/MP)
+            k_norm_w,  # (d/MP)
             mova_router_w,
             mova_router_bias,
-            mova_res_w, # (d/MP, c)
             moe_norm_w,  # (d)
             moe_norm_b,  # (d)
             fc1_w,
@@ -218,17 +189,16 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             expert_w1,
             expert_w2,
             expert_w3,
-            moe_res_w,  # (d/MP, c)
             xq if not recompute_q else None,  # (bsz, slen, n_heads, head_dim)
             xk if not recompute_kv else None,  # (bsz, slen, n_kv_heads, head_dim)
-            xk_rstd if not recompute_kv else None,  # (bsz, slen, kv_heads)
             xv if not recompute_kv else None,  # (bsz, slen, n_kv_heads, head_dim)
             v_original_scores if not recompute_router else None,  # (bsz, slen, n_values)
             v_routing_indices,  # (bsz, slen, topk)
             v_org_topk_scores,  # (bsz, slen, topk)
             v_tokens_per_expert,  # (n_experts)
-            attn_for_save,  # (bsz, slen, n_heads, head_dim)
-            attn_lse,  # (bsz, h/MP, slen, slen)
+            attn_out if not recompute_attention else None,  # (bsz, slen, n_heads, head_dim)
+            attn_readers if not recompute_attention else None,  # (bsz, slen, n_kv_heads, head_dim)
+            attn_lse if not recompute_attention else None,  # (bsz, h/MP, slen, slen)
             flash_rng_state,
             xo,  # (bsz, slen, d/MP)
             original_scores if not recompute_router else None,  # (bsz, slen, n_experts)
@@ -242,6 +212,7 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         ctx.local_kv_heads = local_kv_heads
         ctx.head_dim = head_dim
         ctx.rope_head_dim = rope_head_dim
+        ctx.apply_nope = apply_nope
         ctx.norm_local_groups = norm_local_groups
         ctx.value_backend = value_backend
         # MoVA
@@ -266,14 +237,15 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         ctx.curr_bsz = curr_bsz
         ctx.dest_counts = dest_counts
         # misc
-        ctx.layernorm_eps = layernorm_eps
+        ctx.stream_norm_eps = stream_norm_eps
         ctx.rmsnorm_eps = rmsnorm_eps
+        ctx.attn_act_func = attn_act_func
+        ctx.apply_attn_gate = apply_attn_gate
         ctx.attn_gate_func = attn_gate_func
         ctx.dropout = dropout
         ctx.attention_dropout = attention_dropout
         ctx.hidden_dropout = hidden_dropout
         ctx.apply_rmsnorm = apply_rmsnorm
-        ctx.gather_before_norm = gather_before_norm
         ctx.causal_attn_backend = causal_attn_backend
         ctx.residual_func = residual_func
         ctx.residual_heads = residual_heads
@@ -309,12 +281,11 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             wk,  # (d/MP, d)
             wv,  # (n, v, d/MP)
             wr,  # (d/MP, d)
-            wg,  # (h/MP, d)
             wo,  # (d, v/MP)
             q_norm_w,  # (d/MP)
+            k_norm_w,  # (d/MP)
             mova_router_w,
             mova_router_bias,
-            mova_res_w,  # (d/MP, c)
             moe_norm_w,  # (d)
             moe_norm_b,  # (d)
             fc1_w,
@@ -325,16 +296,15 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             expert_w1,
             expert_w2,
             expert_w3,
-            moe_res_w,  # (d/MP, c)
             xq,  # (bsz, slen, n_heads, head_dim)
             xk,  # (bsz, slen, n_kv_heads, head_dim)
-            xk_rstd,  # (bsz, slen, kv_heads)
             xv,  # (bsz, slen, n_kv_heads, head_dim)
             v_original_scores,  # (bsz, slen, n_values)
             v_routing_indices,  # (bsz, slen, topk)
             v_org_topk_scores,  # (bsz, slen, topk)
             v_tokens_per_expert,  # (n_experts)
-            attn_for_save,  # (bsz, slen, n_heads, head_dim)
+            attn_out,  # (bsz, slen, n_heads, head_dim)
+            attn_readers,  # (bsz, slen, n_kv_heads, head_dim)
             attn_lse,  # (bsz, h/MP, slen, slen)
             flash_rng_state,
             xo,  # (bsz, slen, d/MP)
@@ -350,6 +320,7 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         local_kv_heads = ctx.local_kv_heads
         head_dim = ctx.head_dim
         rope_head_dim = ctx.rope_head_dim
+        apply_nope = ctx.apply_nope
         norm_local_groups = ctx.norm_local_groups
 
         # MoVA
@@ -378,11 +349,12 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         dropout = ctx.dropout
         attention_dropout = ctx.attention_dropout
         hidden_dropout = ctx.hidden_dropout
-        layernorm_eps = ctx.layernorm_eps
+        stream_norm_eps = ctx.stream_norm_eps
         rmsnorm_eps = ctx.rmsnorm_eps
         apply_rmsnorm = ctx.apply_rmsnorm
-        gather_before_norm = ctx.gather_before_norm
         causal_attn_backend = ctx.causal_attn_backend
+        attn_act_func = ctx.attn_act_func
+        apply_attn_gate = ctx.apply_attn_gate
         attn_gate_func = ctx.attn_gate_func
         residual_func = ctx.residual_func
         residual_heads = ctx.residual_heads
@@ -405,38 +377,24 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         residual_grad = out_grad
 
         # recompute xf
-        xo_ = xo
-        x_ = x
-        handle_x = None
-        if gather_before_norm:
-            xo_, _ = all_gather(xo, parallel_region='model', async_op=False)
-            x_, handle_x = all_gather(x, parallel_region='model', async_op=True)
-
         xf, xo_mean, xo_invvar = layer_or_rmsnorm_fwd(
-            xo_, moe_norm_w, moe_norm_b, norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm
+            xo, moe_norm_w, moe_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
         )
-        if gather_before_norm:
-            xf = scatter(xf, parallel_region='model')
 
         xf_flat = xf.flatten(end_dim=-2)
         # output dropout
         out_grad = memory_efficient_dropout_bwd(out_grad, dropout, out_rng_state)
-        aux_loss_grad = torch.mul(aux_loss_grad, 0.5, out=aux_loss_grad)
-
-        if handle_x is not None:
-            handle_x.wait()
-            x_ = reshape_gathered_tensor_along_specific_dim(x_, gather_dim=2)
+        # Not in place: autograd hands the same aux-loss grad tensor to every layer whose aux losses were summed.
+        # None without a load-balancing loss (the forward returns no aux loss).
+        if aux_loss_grad is not None:
+            aux_loss_grad = aux_loss_grad * 0.5
 
         # recompute mx
         mx, x_mean, x_invvar = layer_or_rmsnorm_fwd(
-            x_, attn_norm_w, attn_norm_b, norm_local_groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm
+            x, attn_norm_w, attn_norm_b, norm_local_groups, stream_norm_eps, apply_rmsnorm
         )
-        if not gather_before_norm:
-            sx = mx
-            mx, handle_mx = all_gather(mx, parallel_region='model', async_op=True)
-        else:
-            sx = scatter(mx, parallel_region='model')
-            handle_mx = None
+        sx = mx
+        mx, handle_mx = all_gather(mx, parallel_region='model', async_op=True)
 
         # MoE backward
         xf_grad, ew1_grad, ew2_grad, ew3_grad, fc1_w_grad, fc2_w_grad, fc3_w_grad, moe_router_w_grad = moe_bwd(
@@ -444,19 +402,12 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             moe_router_w, moe_router_bias, router_bias_update_rate, routing_score_func, routing_scaling_factor, router_load_balancing_type,
             h1, h3, fc1_w, fc2_w, fc3_w, n_experts, n_local_experts, moe_topk, expert_w1, expert_w2, expert_w3,
             expert_backend, moe_permutation_backend, hidden_dropout, group_sizes, input_splits, output_splits, curr_bsz,
-            dest_counts, expert_hidden_rng_state, shared_hidden_rng_state, gather_before_norm,
+            dest_counts, expert_hidden_rng_state, shared_hidden_rng_state, False,
         )
 
         xo_grad, moe_norm_w_grad, moe_norm_b_grad = layer_or_rmsnorm_bwd(
-            xf_grad, xo_, xo_mean, xo_invvar, moe_norm_w, moe_norm_b, norm_local_groups, apply_rmsnorm
+            xf_grad, xo, xo_mean, xo_invvar, moe_norm_w, moe_norm_b, norm_local_groups, apply_rmsnorm
         )
-
-        if gather_before_norm:
-            xo_grad = scatter(xo_grad, parallel_region='model').contiguous()
-            if moe_norm_w_grad is not None:
-                moe_norm_w_grad = scatter(moe_norm_w_grad, parallel_region='model')
-            if moe_norm_b_grad is not None:
-                moe_norm_b_grad = scatter(moe_norm_b_grad, parallel_region='model')
 
         residual_grad = torch.add(xo_grad, residual_grad, out=xo_grad)
         xh_grad = residual_grad
@@ -478,25 +429,27 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             mx = reshape_gathered_tensor_along_specific_dim(mx, gather_dim=2)
 
         attn_outs, q_outs, k_outs, v_outs, handle_kv, attn_gate_outs, router_outs = mova_recompute(
-            attn_for_save, attn_lse, xq, xk, xv, xk_rstd, end_seq,
-            sx, v_original_scores, v_routing_indices, v_org_topk_scores, v_group_sizes,
+            attn_out, attn_readers, attn_lse, xq, xk, xv, end_seq, sx,
+            v_original_scores, v_routing_indices, v_org_topk_scores, v_group_sizes,
             mova_router_w, routing_score_func, routing_scaling_factor,
             n_values, mova_topk, value_backend, moe_permutation_backend,
-            mx, freqs_cis, bos_mask, segments, wq, wk, wv, wr,
-            q_norm_w, head_dim, rope_head_dim, local_heads, local_kv_heads, rmsnorm_eps,
-            attn_scale, attn_gate_func, attention_dropout, attn_rng_state,
-            causal_attn_backend, attn_stability_control
+            mx, freqs_cis, bos_mask, segments, wq, wk, wv, wr, q_norm_w, k_norm_w,
+            head_dim, rope_head_dim, apply_nope, local_heads, local_kv_heads, rmsnorm_eps,
+            attn_scale, attn_act_func, apply_attn_gate, attn_gate_func,
+            attention_dropout, attn_rng_state, causal_attn_backend, attn_stability_control
         )
-        attn_out, attn_for_save, attn_lse = attn_outs
+        attn_out, attn_readers, attn_lse = attn_outs
         xq, xq_, xq_rstd = q_outs
-        xk, xk_, xk_rstd = k_outs
+        xk, kq_, xk_, xk_rstd = k_outs
         xv, xvv_, xv_ = v_outs
         handle_xk, handle_xv = handle_kv
-        rmx, r = attn_gate_outs
+        rmx, r, g = attn_gate_outs
         permuted_sx, v_original_scores, v_sorted_indices, v_inverse_indices = router_outs
 
-        attn = attn_out * r if r is not None else attn_out
-        attn, attn_noise = memory_efficient_dropout_fwd(attn, hidden_dropout, True, attn_out_rng_state)
+        # B x L x H x V -> B x L x H*V
+        attn = rearrange(attn_out, 'b l h v -> b l (h v)')
+        gattn = attn * r if r is not None else attn
+        gattn, attn_noise = memory_efficient_dropout_fwd(gattn, hidden_dropout, True, attn_out_rng_state)
 
         if handle_xh is not None:
             handle_xh.wait()
@@ -505,10 +458,10 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         attn_grad = xh_grad.matmul(wo)
         attn_grad = memory_efficient_dropout_bwd(attn_grad, hidden_dropout, attn_out_rng_state, attn_noise)
         attn_r_grad = torch.mul(attn_grad, r, out=r) if r is not None else attn_grad
-        r_grad = torch.mul(attn_grad, attn_out, out=attn_grad) if r is not None else None
+        r_grad = torch.mul(attn_grad, attn, out=attn_grad) if r is not None else None
 
         # grads for wh2
-        attn_flat = attn.flatten(end_dim=-2)
+        attn_flat = gattn.flatten(end_dim=-2)
         wo_grad = xh_grad.flatten(end_dim=-2).t().matmul(attn_flat)
 
         if handle_xv is not None:
@@ -524,17 +477,18 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
         # MHA backward
         # B x L x D -> B x L x H x D/H
         attn_r_grad = attn_r_grad.view(bsz, seq_len, local_heads, head_dim)
-        x_grad, wq_grad, wk_grad, wv_grad, wr_grad, q_norm_w_grad, attn_norm_w_grad, attn_norm_b_grad, mova_router_w_grad = mova_bwd(
-            attn_r_grad, r_grad, aux_loss_grad, attn_for_save, attn_lse, xq_, xk_, xv_,
-            total_seqlen_k, end_seq, freqs_cis, bos_mask, segments,local_kv_heads, rope_head_dim,
-            xq, xk, xv, xvv_, xq_rstd , xk_rstd, rmx, mx, q_norm_w, wq, wk, wv, wr,
-            attn_scale, attn_gate_func, attention_dropout, flash_rng_state,
-            causal_attn_backend, attn_stability_control, deterministic,
+        x_grad, wq_grad, wk_grad, wv_grad, wr_grad, \
+        q_norm_w_grad, k_norm_w_grad, attn_norm_w_grad, attn_norm_b_grad, mova_router_w_grad = mova_bwd(
+            attn_r_grad, r_grad, aux_loss_grad, attn_out, attn_readers, attn_lse, xq_, kq_, xk_, xv_,
+            total_seqlen_k, end_seq, freqs_cis, bos_mask, segments,local_kv_heads, rope_head_dim, apply_nope,
+            xq, xk, xv, xvv_, xq_rstd , xk_rstd, rmx, g, mx, q_norm_w, k_norm_w, wq, wk, wv, wr,
+            attn_scale, attn_act_func, apply_attn_gate, attn_gate_func, attention_dropout,
+            flash_rng_state, causal_attn_backend, attn_stability_control, deterministic,
             sx, permuted_sx, v_original_scores, v_routing_indices, v_org_topk_scores, v_tokens_per_expert,
             v_sorted_indices, v_inverse_indices, v_group_sizes, mova_router_w, mova_router_bias, router_bias_update_rate,
             routing_score_func, routing_scaling_factor, router_load_balancing_type, n_values, mova_topk,
-            value_backend, moe_permutation_backend, x_, x_mean, x_invvar,
-            attn_norm_w, attn_norm_b, norm_local_groups, apply_rmsnorm, gather_before_norm,
+            value_backend, moe_permutation_backend, x, x_mean, x_invvar,
+            attn_norm_w, attn_norm_b, norm_local_groups, apply_rmsnorm,
         )
 
         # residual connection
@@ -552,21 +506,23 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             wk_grad,
             wv_grad,
             wr_grad,
-            None,
             wo_grad,
             q_norm_w_grad,
+            k_norm_w_grad,
             None,  # local_heads
             None,  # local_kv_heads
             None,  # head_dim
             None,  # rope_head_dim
+            None,  # apply_nope
             mova_router_w_grad,
             None,  # n_values
             None,  # mova_topk
             None,  # mova_router_bias
             None,  # value_backend
+            None,  # attn_act_func
+            None,  # apply_attn_gate
             None,  # attn_gate_func
             None,  # causal_attn_backend
-            None,  # attn_res_w
             moe_norm_w_grad,
             moe_norm_b_grad,
             None,  # norm_local_groups
@@ -589,14 +545,12 @@ class TransformerMoVABlockFunction(torch.autograd.Function):
             ew2_grad,
             ew3_grad,
             None,  # moe expert backend
-            None,  # moe_res_w
             None,  # dropout
             None,  # attention_dropout
             None,  # hidden_dropout
-            None,  # layernorm_eps
+            None,  # stream_norm_eps
             None,  # rmsnorm_eps
             None,  # apply_rmsnorm
-            None,  # gather_before_norm
             None,  # residual_func
             None,  # residual_heads
             None,  # attn_stability_control

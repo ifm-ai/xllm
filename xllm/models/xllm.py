@@ -25,6 +25,10 @@ class XLLModel(nn.Module):
         super().__init__()
 
         self.arch = cfg.arch
+        self.efficient_attention_layer = cfg.efficient_attention_layer
+        self.layers = None
+        self.output = None
+
         self.num_layers = cfg.num_layers
         assert cfg.vocab_size > 0
         self.vocab_size = cfg.vocab_size
@@ -45,6 +49,7 @@ class XLLModel(nn.Module):
 
         self.residual_func = cfg.residual_func
         self.residual_heads = cfg.residual_heads
+        self.residual_stream_width = cfg.residual_stream_width
 
         # hidden dim
         self.ffn_hidden_dim = cfg.ffn_hidden_dim
@@ -61,6 +66,8 @@ class XLLModel(nn.Module):
         else:
             self.num_dense_layers = 0 if cfg.num_dense_layers is None else cfg.num_dense_layers
         self.expert_inter_dim = cfg.expert_inter_dim
+
+        self.full_attention_layers = cfg.full_attention_layers
 
         self.apply_rmsnorm = cfg.apply_rmsnorm
 
@@ -142,13 +149,21 @@ class XLLModel(nn.Module):
     def support_multi_segments_with_cache(self) -> bool:
         raise NotImplemented
 
-    @abc.abstractmethod
     def num_parameters(self):
-        raise NotImplemented
+        total_params, embed_params = self.output.num_parameters()
+        activated_params = total_params
+        for i, layer in enumerate(self.layers):
+            layer_params, layer_act_params = layer.num_parameters()
+            total_params += layer_params
+            activated_params += layer_act_params
+        return total_params, activated_params, embed_params
 
-    @abc.abstractmethod
     def tflops_per_token(self, seq_len: int):
-        raise NotImplemented
+        expansion_factor = 6
+        total_tflops = self.output.tflops_per_token(seq_len)
+        for i, layer in enumerate(self.layers):
+            total_tflops += layer.tflops_per_token(seq_len)
+        return total_tflops * expansion_factor / 10**12
 
     def extra_repr(self) -> str:
         repr = (

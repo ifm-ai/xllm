@@ -17,6 +17,7 @@ class Instance:
     # Ready after Tokenizer. The packer performs the final x/y shift after packing.
     tokens: Optional[List[int]] = None
     target_mask: Optional[List[bool]] = None
+    token_start: int = 0  # offset of tokens[0] in the tokenized line; > 0 when its beginning was already trained
 
 
 @dataclass
@@ -26,6 +27,10 @@ class SourceInfo:
     filename: str       # actual JSONL file path
     line_num: int       # line number within that file
     is_truncation: bool = False  # True when a long doc was force-split across bins (BFP)
+    repetition: int = 0  # pass over the dataset this line was read in
+    # tokens [token_start, token_end) of the tokenized line
+    token_start: int = 0
+    token_end: int = 0
 
 @dataclass
 class PackedSeq:
@@ -47,6 +52,10 @@ class Batch:
     src_infos: Optional[List[List[SourceInfo]]] = None  # [batch_idx][source_idx]
     padding_ratio: float = -1.0
     truncation_ratio: float = -1.0
+    # causal attention work summed over the batch, relative to one document filling a sequence (metrics.batch_attention_work)
+    attn_work: float = -1.0
+    cp_imbalance: float = -1.0  # busiest context-parallel slice over the mean slice, summed over the batch
+    segments: int = -1  # documents the varlen attention sees in the batch (a new one starts after each EOS)
 
     def __post_init__(self):
         assert self.x.ndim == 2
