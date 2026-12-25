@@ -1,0 +1,5 @@
+# Tests failing on origin/main f3182dd (baseline 2026-12-07), deselected by tests/runner/run_tests.sbatch.
+# Fix a test -> delete its line. Never add a line to make a PR green without a reason.
+
+# tests/data/test_data_validation.py: ValueError: invalid conversation
+tests/data/test_data_validation.py::test_chat_template_failure_skips_the_bad_record

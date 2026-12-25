@@ -1,39 +1,80 @@
-from typing import Optional
+from typing import Optional, Tuple
 
-from torch import nn
-
-from .base import BaseResidual
-from .delta import DeltaResidual
-from .ortho import OrthoResidual
+from .base import (
+    ResidualRead,
+    ResidualWrite,
+    BaseResidualRead,
+    PoolResidualRead,
+    BaseResidualWrite,
+    RepeatResidualWrite
+)
+from .ortho import OrthoResidualWrite
+from .hc import (
+    IdentityHyperConnectionRead,
+    IdentityHyperConnectionWrite
+)
 
 
 def build_residual(
     residual_func: str,
-    rc_id: int,
     model_dim: int,
+    stream_width: int,
     num_heads: Optional[int],
-    num_features: Optional[int] = None,
     eps: Optional[float] = None,
-    init_std: Optional[float] = None
-) -> nn.Module:
-    if residual_func in ['base', 'add']:
-        return BaseResidual(rc_id, model_dim)
-    elif residual_func == 'ortho':
-        assert num_heads is not None
-        return OrthoResidual(rc_id, model_dim, num_heads, eps)
+    **kwargs
+) -> Tuple[ResidualRead, ResidualWrite]:
+    read = build_residual_read(residual_func, model_dim, stream_width, num_heads, eps, **kwargs)
+    write = build_residual_write(residual_func, model_dim, stream_width, num_heads, eps, **kwargs)
+    return read, write
+
+
+def build_residual_read(
+    read_func: str,
+    model_dim: int,
+    stream_width: int,
+    num_heads: Optional[int],
+    eps: Optional[float],
+    **kwargs
+) -> ResidualRead:
+    if read_func in ['base', 'ortho']:
+        return BaseResidualRead(model_dim)
+    elif read_func == 'pool':
+        return PoolResidualRead(model_dim, ops='sum')
+    elif read_func == 'ihc':
+        return IdentityHyperConnectionRead(
+            model_dim, stream_width, num_heads, eps
+        )
     else:
-        raise ValueError(f"Unknown residual function: {residual_func}")
+        raise ValueError(f"Unknown residual read function: {read_func}")
+
+
+def build_residual_write(
+    write_func: str,
+    model_dim: int,
+    stream_width: int,
+    num_heads: Optional[int],
+    eps: Optional[float],
+    **kwargs
+):
+    if write_func == 'base':
+        return BaseResidualWrite(model_dim)
+    elif write_func == 'repeat':
+        return RepeatResidualWrite(model_dim, stream_width)
+    elif write_func == 'ortho':
+        return OrthoResidualWrite(model_dim, num_heads, eps)
+    elif write_func == 'ihc':
+        return IdentityHyperConnectionWrite(
+            model_dim, stream_width, num_heads, eps
+        )
+    else:
+        raise ValueError(f"Unknown residual write function: {write_func}")
 
 
 def num_params_in_residual(
     residual_func,
     model_dim: int,
+    stream_width: int,
     num_heads: Optional[int],
-    num_features: Optional[int],
 ) -> int:
-    if residual_func == 'delta':
-        return num_features * num_heads + num_heads * 2
-    elif residual_func == 'peri':
-        return model_dim
-    else:
-        return 0
+    # TODO
+    return 0

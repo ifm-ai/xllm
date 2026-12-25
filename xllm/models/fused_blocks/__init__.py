@@ -1,5 +1,5 @@
 from .gekko import (
-    GekkoBlockFunction,
+    GCABlockFunction,
     GekkoOutputLayerFunction
 )
 from .transformer import (

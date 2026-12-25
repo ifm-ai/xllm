@@ -5,10 +5,16 @@ from torch import nn
 from xllm.modules import (
     MultiheadAttention,
     NormalizedMoE,
+    NormalizedLatentMoE
 )
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
+from xllm.metrics import health
 from xllm.models.fused_blocks import TransformerMoEBlockFunction
+from xllm.models.blocks.mha_ffn import (
+    mha_num_params,
+    mha_non_matmul_flops_per_token
+)
 
 
 class TransformerMoEBlock(nn.Module):
@@ -17,7 +23,9 @@ class TransformerMoEBlock(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
+        self.moe_latent_split = cfg.moe_latent_split
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
         self.recompute_kv = cfg.recompute_v
@@ -62,42 +70,17 @@ class TransformerMoEBlock(nn.Module):
             attention_dropout=cfg.attention_dropout,
             hidden_dropout=cfg.hidden_dropout,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
         )
 
-        self.moe = NormalizedMoE(
-            layer_id=layer_id,
-            model_dim=cfg.model_dim,
-            expert_inter_dim=cfg.expert_inter_dim,
-            num_experts=cfg.num_experts,
-            num_activated_experts=cfg.num_activated_experts,
-            num_shared_experts=cfg.num_shared_experts,
-            expert_backend=cfg.moe_expert_backend,
-            permutation_backend=cfg.moe_permutation_backend,
-            router_score_func=cfg.moe_router_score_func,
-            router_bias=cfg.moe_router_bias,
-            router_bias_update_rate=cfg.moe_router_bias_update_rate,
-            router_scaling_factor=cfg.moe_router_scaling_factor,
-            dropout=cfg.dropout,
-            hidden_dropout=cfg.hidden_dropout,
-            norm_num_groups=cfg.layernorm_num_groups,
-            norm_affine=cfg.norm_affine,
-            layernorm_eps=cfg.layernorm_eps,
-            rmsnorm_eps=cfg.rmsnorm_eps,
-            stream_eps_scale=cfg.stream_eps_scale,
-            memory_efficient_norm=cfg.memory_efficient_norm,
-            apply_rmsnorm=cfg.apply_rmsnorm,
-            residual_func=cfg.residual_func,
-            residual_heads=cfg.residual_heads,
-            init_mode=cfg.init_mode,
-            init_std=cfg.init_std,
-        )
+        self.moe = build_moe_layer(layer_id, cfg)
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segments: Optional[Any] = None,
@@ -111,7 +94,7 @@ class TransformerMoEBlock(nn.Module):
             fn = TransformerMoEBlockFunction
             return fn.apply(
                 self.layer_id,
-                x,
+                streams,
                 None if self.apply_nope else freqs_cis,
                 bos_mask,
                 segments,
@@ -174,18 +157,18 @@ class TransformerMoEBlock(nn.Module):
                 self.recompute_router,
             )
 
-        y, cache = self.attention(
-            x, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache
+        streams, cache = self.attention(
+            streams, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache
         )
+        health.record_activation(self.layer_id, streams, "post_attention")
         # MoE
-        out, aux_loss = self.moe(y, moe_router_load_balancing_type)
+        streams, aux_loss = self.moe(streams, moe_router_load_balancing_type)
 
-        return out, aux_loss, cache
+        return streams, aux_loss, cache
 
     def num_parameters(self):
         model_dim = self.attention.mdim
         attn_act_func = self.attention.attn_act_func
-        nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
         head_dim = self.attention.head_dim
         n_heads = self.attention.n_heads
         n_kv_heads = self.attention.n_kv_heads
@@ -198,29 +181,20 @@ class TransformerMoEBlock(nn.Module):
         n_activated_experts = self.moe.topk
 
         # MHA
-        attn_params = model_dim * (n_heads * 2 + n_kv_heads * (nk + 1)) * head_dim
-        if attn_act_func == 'softdelta':
-            attn_params += model_dim * n_heads
-        if apply_attn_gate:
-            attn_params += model_dim * n_heads * head_dim
-        attn_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, n_heads * head_dim)
-        # Norm
-        norm_params = model_dim * (2 if self.apply_rmsnorm else 4)
-        if qknorm:
-            norm_params += (n_heads + n_kv_heads * nk) * head_dim
-        # conv params
-        conv_params = conv_width * (n_heads * head_dim + 2 * n_kv_heads * head_dim)
+        mha_params = mha_num_params(
+            model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, apply_attn_gate,
+            qknorm, self.apply_rmsnorm, self.residual_func, self.residual_stream_width, self.residual_heads
+        )
 
-        activated_params = attn_params + norm_params + conv_params
-        total_params = activated_params
         # MoE
-        shared_expert_params = model_dim * expert_inter_dim * n_shared_experts * 3
-        routed_expert_params = model_dim * expert_inter_dim * n_experts * 3
-        activated_expert_params = model_dim * expert_inter_dim * n_activated_experts * 3
-        router_params = model_dim * n_experts
-        residual_params = num_params_in_residual(self.residual_func, model_dim, self.residual_heads, model_dim)
-        activated_params += shared_expert_params + activated_expert_params + router_params + residual_params
-        total_params += shared_expert_params + routed_expert_params + router_params
+        total_moe_params, activated_moe_params = moe_num_params(
+            model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
+            self.moe_latent_split, self.apply_rmsnorm, self.residual_func,
+            self.residual_stream_width, self.residual_heads
+        )
+
+        activated_params = mha_params + activated_moe_params
+        total_params = mha_params + total_moe_params
 
         return total_params, activated_params
 
@@ -233,25 +207,106 @@ class TransformerMoEBlock(nn.Module):
         qknorm = self.attention.qknorm
         conv_width = self.attention.q_conv.kernel_size if self.apply_causal_conv else 0
 
-        qdim = n_heads * head_dim
-        kdim = vdim = n_kv_heads * head_dim
-
         _, tflops_per_token = self.num_parameters()
-        if attn_act_func == 'softmax':
-            tflops_per_token += n_heads * head_dim * seq_len
-        elif attn_act_func == 'softdelta':
-            tflops_per_token += model_dim * n_heads
-            tflops_per_token += (n_heads + n_kv_heads) * head_dim * seq_len  # qkv - kkv
-        else:
-            raise ValueError(f"Unknown attention activation function: {attn_act_func}")
-
-        # norm flops
-        norm_flops = model_dim * 2 + ((qdim + kdim) if qknorm else 0)
-        # conv flops
-        conv_flops = conv_width * (qdim + kdim + vdim) * 2
-        tflops_per_token += norm_flops + conv_flops
-        # residual
-        # TODO
-        res_flops = 0.0
-
+        tflops_per_token = tflops_per_token + mha_non_matmul_flops_per_token(
+            seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, qknorm
+        )
         return tflops_per_token
+
+
+def moe_num_params(
+    model_dim, expert_inter_dim, n_experts, n_activated_experts, n_shared_experts,
+    latent_split, apply_rmsnorm, residual_func, residual_stream_width, residual_heads
+):
+    # Norm
+    norm_params = model_dim * (1 if apply_rmsnorm else 2)
+    # MoE
+    shared_expert_params = model_dim * expert_inter_dim * n_shared_experts * 3
+    # w_up & w_down in latent MoE
+    if latent_split is not None:
+        latent_dim = model_dim // latent_split
+        latent_params = model_dim * latent_dim * 2
+        routed_expert_params = latent_dim * expert_inter_dim * n_experts * 3
+        activated_expert_params = latent_dim * expert_inter_dim * n_activated_experts * 3
+    else:
+        latent_params = 0
+        routed_expert_params = model_dim * expert_inter_dim * n_experts * 3
+        activated_expert_params = model_dim * expert_inter_dim * n_activated_experts * 3
+    # router
+    router_params = model_dim * n_experts
+    residual_params = num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
+
+    activated_params = shared_expert_params + activated_expert_params + latent_params + router_params + residual_params + norm_params
+    total_params = shared_expert_params + routed_expert_params + latent_params + router_params + residual_params + norm_params
+
+    return total_params, activated_params
+
+
+def build_moe_layer(layer_id: int, cfg: ModelConf):
+    if cfg.moe_latent_split is not None:
+        return NormalizedLatentMoE(
+            layer_id=layer_id,
+            model_dim=cfg.model_dim,
+            expert_inter_dim=cfg.expert_inter_dim,
+            num_experts=cfg.num_experts,
+            num_activated_experts=cfg.num_activated_experts,
+            latent_split=cfg.moe_latent_split,
+            num_shared_experts=cfg.num_shared_experts,
+            expert_backend=cfg.moe_expert_backend,
+            permutation_backend=cfg.moe_permutation_backend,
+            router_type=cfg.moe_router_type,
+            router_score_func=cfg.moe_router_score_func,
+            router_bias_update=cfg.moe_router_bias_update,
+            router_bias_update_rate=cfg.moe_router_bias_update_rate,
+            router_scaling_factor=cfg.moe_router_scaling_factor,
+            smebu_scaling_factor=cfg.moe_router_bias_smebu_scaling_factor,
+            smebu_momentum=cfg.moe_router_bias_smebu_momentum,
+            router_init_std=cfg.init_router_std,
+            dropout=cfg.dropout,
+            hidden_dropout=cfg.hidden_dropout,
+            norm_num_groups=cfg.layernorm_num_groups,
+            norm_affine=cfg.norm_affine,
+            layernorm_eps=cfg.layernorm_eps,
+            rmsnorm_eps=cfg.rmsnorm_eps,
+            stream_eps_scale=cfg.stream_eps_scale,
+            memory_efficient_norm=cfg.memory_efficient_norm,
+            apply_rmsnorm=cfg.apply_rmsnorm,
+            residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
+            residual_heads=cfg.residual_heads,
+            init_mode=cfg.init_mode,
+            init_std=cfg.init_std,
+        )
+    else:
+        return NormalizedMoE(
+            layer_id=layer_id,
+            model_dim=cfg.model_dim,
+            expert_inter_dim=cfg.expert_inter_dim,
+            num_experts=cfg.num_experts,
+            num_activated_experts=cfg.num_activated_experts,
+            num_shared_experts=cfg.num_shared_experts,
+            expert_backend=cfg.moe_expert_backend,
+            permutation_backend=cfg.moe_permutation_backend,
+            router_type=cfg.moe_router_type,
+            router_score_func=cfg.moe_router_score_func,
+            router_bias_update=cfg.moe_router_bias_update,
+            router_bias_update_rate=cfg.moe_router_bias_update_rate,
+            router_scaling_factor=cfg.moe_router_scaling_factor,
+            smebu_scaling_factor=cfg.moe_router_bias_smebu_scaling_factor,
+            smebu_momentum=cfg.moe_router_bias_smebu_momentum,
+            router_init_std=cfg.init_router_std,
+            dropout=cfg.dropout,
+            hidden_dropout=cfg.hidden_dropout,
+            norm_num_groups=cfg.layernorm_num_groups,
+            norm_affine=cfg.norm_affine,
+            layernorm_eps=cfg.layernorm_eps,
+            rmsnorm_eps=cfg.rmsnorm_eps,
+            stream_eps_scale=cfg.stream_eps_scale,
+            memory_efficient_norm=cfg.memory_efficient_norm,
+            apply_rmsnorm=cfg.apply_rmsnorm,
+            residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
+            residual_heads=cfg.residual_heads,
+            init_mode=cfg.init_mode,
+            init_std=cfg.init_std,
+        )

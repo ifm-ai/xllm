@@ -8,6 +8,7 @@ from xllm.modules import (
 )
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
+from xllm.metrics import health
 
 from xllm.models.fused_blocks import TransformerBlockFunction
 
@@ -18,6 +19,7 @@ class TransformerBlock(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.residual_func = cfg.residual_func
+        self.residual_stream_width = cfg.residual_stream_width
         self.residual_heads = cfg.residual_heads
         self.fused_block = cfg.fused_block
         self.recompute_q = cfg.recompute_q
@@ -62,34 +64,17 @@ class TransformerBlock(nn.Module):
             attention_dropout=cfg.attention_dropout,
             hidden_dropout=cfg.hidden_dropout,
             residual_func=cfg.residual_func,
+            residual_stream_width=cfg.residual_stream_width,
             residual_heads=cfg.residual_heads,
             init_mode=cfg.init_mode,
             init_std=cfg.init_std,
         )
 
-        self.nffn = NormalizedFeedForwardNetwork(
-            layer_id=layer_id,
-            model_dim=cfg.model_dim,
-            ffn_hidden_dim=cfg.ffn_hidden_dim,
-            swiglu=cfg.swiglu,
-            dropout=cfg.dropout,
-            hidden_dropout=cfg.hidden_dropout,
-            norm_num_groups=cfg.layernorm_num_groups,
-            norm_affine=cfg.norm_affine,
-            layernorm_eps=cfg.layernorm_eps,
-            rmsnorm_eps=cfg.rmsnorm_eps,
-            stream_eps_scale=cfg.stream_eps_scale,
-            memory_efficient_norm=cfg.memory_efficient_norm,
-            apply_rmsnorm=cfg.apply_rmsnorm,
-            residual_func=cfg.residual_func,
-            residual_heads=cfg.residual_heads,
-            init_mode=cfg.init_mode,
-            init_std=cfg.init_std,
-        )
+        self.nffn = build_ffn_layer(layer_id, cfg)
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segments: Optional[Any] = None,
@@ -103,7 +88,7 @@ class TransformerBlock(nn.Module):
             fn = TransformerBlockFunction
             return fn.apply(
                 self.layer_id,
-                x,
+                streams,
                 None if self.apply_nope else freqs_cis,
                 bos_mask,
                 segments,
@@ -150,18 +135,18 @@ class TransformerBlock(nn.Module):
                 self.recompute_fc3_out,
             )
 
-        y, cache = self.attention(
-            x, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache
+        streams, cache = self.attention(
+            streams, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache
         )
+        health.record_activation(self.layer_id, streams, "post_attention")
         # FFN
-        out = self.nffn(y)
+        streams = self.nffn(streams)
 
-        return out, None, cache
+        return streams, None, cache
 
     def num_parameters(self):
         model_dim = self.attention.mdim
         attn_act_func = self.attention.attn_act_func
-        nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
         head_dim = self.attention.head_dim
         n_heads = self.attention.n_heads
         n_kv_heads = self.attention.n_kv_heads
@@ -172,23 +157,18 @@ class TransformerBlock(nn.Module):
         swiglu = self.nffn.swiglu
 
         # MHA
-        attn_params = model_dim * (n_heads * 2 + n_kv_heads * (nk + 1)) * head_dim
-        if attn_act_func == 'softdelta':
-            attn_params += model_dim * n_heads
-        if apply_attn_gate:
-            attn_params += model_dim * n_heads * head_dim
-        attn_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, n_heads * head_dim)
-        # Norm
-        norm_params = model_dim * (2 if self.apply_rmsnorm else 4)
-        if qknorm:
-            norm_params += (n_heads + n_kv_heads * nk) * head_dim
-        # conv params
-        conv_params = conv_width * (n_heads * head_dim + 2 * n_kv_heads * head_dim)
-        # FFN
-        ffn_params = model_dim * ffn_hidden_dim * (3 if swiglu else 2)
-        ffn_params += num_params_in_residual(self.residual_func, model_dim, self.residual_heads, ffn_hidden_dim)
+        mha_params = mha_num_params(
+            model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, apply_attn_gate,
+            qknorm, self.apply_rmsnorm, self.residual_func, self.residual_stream_width, self.residual_heads
+        )
 
-        activated_params = attn_params + norm_params + conv_params + ffn_params
+        # FFN
+        ffn_params = ffn_num_params(
+            model_dim, ffn_hidden_dim, swiglu, self.apply_rmsnorm,
+            self.residual_func, self.residual_stream_width, self.residual_heads
+        )
+
+        activated_params = mha_params + ffn_params
         return activated_params, activated_params
 
     def tflops_per_token(self, seq_len: int):
@@ -200,26 +180,84 @@ class TransformerBlock(nn.Module):
         qknorm = self.attention.qknorm
         conv_width = self.attention.q_conv.kernel_size if self.apply_causal_conv else 0
 
-        qdim = n_heads * head_dim
-        kdim = vdim = n_kv_heads * head_dim
-
         _, tflops_per_token = self.num_parameters()
-        if attn_act_func == 'softmax':
-            tflops_per_token += n_heads * head_dim * seq_len
-        elif attn_act_func == 'softdelta':
-            tflops_per_token += model_dim * n_heads
-            tflops_per_token += (n_heads + n_kv_heads) * head_dim * seq_len  # qkv - kkv
-        else:
-            raise ValueError(f"Unknown attention activation function: {attn_act_func}")
-
-        # norm flops
-        norm_flops = model_dim * 2 + ((qdim + kdim) if qknorm else 0)
-        # conv flops
-        conv_flops = conv_width * (qdim + kdim + vdim) * 2
-        tflops_per_token += norm_flops + conv_flops
-        # residual
-        # TODO
-        res_flops = 0.0
-
+        tflops_per_token = tflops_per_token + mha_non_matmul_flops_per_token(
+            seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, qknorm
+        )
         return tflops_per_token
 
+
+def mha_num_params(
+    model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, apply_attn_gate,
+    qknorm, apply_rmsnorm, residual_func, residual_stream_width, residual_heads
+):
+    # MHA
+    attn_params = model_dim * (n_heads * 2 + n_kv_heads * 2) * head_dim
+    if apply_attn_gate:
+        attn_params += model_dim * n_heads * head_dim
+    attn_params += num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
+    # Norm
+    norm_params = model_dim * (1 if apply_rmsnorm else 2)
+    if qknorm:
+        norm_params += (n_heads + n_kv_heads) * head_dim
+    # conv params
+    conv_params = conv_width * (n_heads * head_dim + 2 * n_kv_heads * head_dim)
+
+    return attn_params + norm_params + conv_params
+
+
+def ffn_num_params(
+    model_dim, ffn_hidden_dim, swiglu, apply_rmsnorm, residual_func, residual_stream_width, residual_heads
+):
+    # Norm
+    norm_params = model_dim * (1 if apply_rmsnorm else 2)
+    # FFN
+    ffn_params = model_dim * ffn_hidden_dim * (3 if swiglu else 2)
+    ffn_params += num_params_in_residual(residual_func, model_dim, residual_stream_width, residual_heads)
+
+    return ffn_params + norm_params
+
+
+def mha_non_matmul_flops_per_token(
+    seq_len, model_dim, attn_act_func, head_dim, n_heads, n_kv_heads, conv_width, qknorm
+):
+    qdim = n_heads * head_dim
+    kdim = vdim = n_kv_heads * head_dim
+
+    if attn_act_func == 'softmax':
+        tflops_per_token = n_heads * head_dim * seq_len
+    elif attn_act_func == 'softdelta':
+        tflops_per_token = (n_heads + n_kv_heads) * head_dim * seq_len  # qkv - kkv
+    else:
+        raise ValueError(f"Unknown attention activation function: {attn_act_func}")
+
+    # norm flops
+    norm_flops = model_dim * 2 + ((qdim + kdim) if qknorm else 0)
+    # conv flops
+    conv_flops = conv_width * (qdim + kdim + vdim) * 2
+
+    tflops_per_token += norm_flops + conv_flops
+    return tflops_per_token
+
+
+def build_ffn_layer(layer_id: int, cfg: ModelConf):
+    return NormalizedFeedForwardNetwork(
+        layer_id=layer_id,
+        model_dim=cfg.model_dim,
+        ffn_hidden_dim=cfg.ffn_hidden_dim,
+        swiglu=cfg.swiglu,
+        dropout=cfg.dropout,
+        hidden_dropout=cfg.hidden_dropout,
+        norm_num_groups=cfg.layernorm_num_groups,
+        norm_affine=cfg.norm_affine,
+        layernorm_eps=cfg.layernorm_eps,
+        rmsnorm_eps=cfg.rmsnorm_eps,
+        stream_eps_scale=cfg.stream_eps_scale,
+        memory_efficient_norm=cfg.memory_efficient_norm,
+        apply_rmsnorm=cfg.apply_rmsnorm,
+        residual_func=cfg.residual_func,
+        residual_stream_width=cfg.residual_stream_width,
+        residual_heads=cfg.residual_heads,
+        init_mode=cfg.init_mode,
+        init_std=cfg.init_std,
+    )

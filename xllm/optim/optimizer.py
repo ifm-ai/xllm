@@ -28,8 +28,13 @@ def build_optimizer(model: nn.Module, cfg: OptimConf, total_steps: int, param_dt
         from .muon import build_muon
         optimizer = build_muon(model, cfg)
     else:
+        params = list(model.parameters())
+        if cfg.adamw.roles_set():
+            from .muon_spec import split_muon_params
+            from .roles import param_groups
+            params = param_groups(model, cfg, split_muon_params(model)[0], params)
         optimizer = AdamW(
-            model.parameters(),
+            params,
             lr=cfg.adamw.lr,
             betas=(cfg.adamw.beta1, cfg.adamw.beta2),
             weight_decay=cfg.adamw.weight_decay,
@@ -48,11 +53,11 @@ def restore_optimizer_config(optimizer, cfg: OptimConf):
 
     Loading the optimizer alone restores checkpoint values. Training calls this
     after loading state; the scheduler separately determines the current LRs.
-    The standalone AdamW path retains upstream's existing resume behavior.
+    Standalone AdamW without roles retains upstream's existing resume behavior.
     With per-role AdamW values (optim.adamw.<role>.*), an AdamW group's values are its role's; the Muon group is
     optim.muon's. cfg carries the roles, so a resume cannot lose them.
     """
-    if cfg.optimizer != "muon":
+    if cfg.optimizer != "muon" and not cfg.adamw.roles_set():
         return
     from .muon import adamw_group, muon_group
     for group in optimizer.param_groups:
