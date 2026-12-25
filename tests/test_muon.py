@@ -13,6 +13,7 @@ import math
 import os
 import shutil
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -64,6 +65,8 @@ CFG_MATRIX_SCALE = optim_conf(optimizer="muon", lr=1e-3, muon_lr=0.02, muon_mome
                              beta1=0.9, beta2=0.95, epsilon=1e-8, muon_scale_shape="whole")
 CFG_ADAMW = optim_conf(optimizer="muon", lr=1e-3, muon_lr=0.02, weight_decay=0.1, beta1=0.9, beta2=0.95,
                       epsilon=1e-8)
+CFG_NORMED = optim_conf(optimizer="muon", lr=1e-3, muon_lr=0.02, muon_momentum=0.95, weight_decay=0.0,
+                       beta1=0.9, beta2=0.95, epsilon=1e-8, muon_normed_lr=0.01)
 STEPS = 3
 
 
@@ -93,6 +96,29 @@ def dense_muon(full, specs, grads, cfg):
             scale = 0.2 * math.sqrt(max(fan_out, fan_in)) if cfg.muon.adjust_lr == "rms_norm" else math.sqrt(fan_out / fan_in)
             x.mul_(1 - cfg.muon.lr * cfg.muon.weight_decay).add_(out.float(), alpha=-cfg.muon.lr * scale)
     return full
+
+
+def dense_normed(full, specs, grads, cfg):
+    """Reference for the size-free step (muon.normed_lr): per block, the direction loses its part along the block's
+    weight, the update is normed_lr * (the block's RMS singular value) * U V^T, and the block returns to its size."""
+    mom = [torch.zeros_like(x) for x in full]
+    for step_grads in grads:
+        for x, m, g, spec in zip(full, mom, step_grads, specs):
+            m.mul_(cfg.muon.momentum).add_(g)
+            u = (g + cfg.muon.momentum * m if cfg.muon.nesterov else m).to(torch.bfloat16)
+            for b in spec.blocks(tuple(x.shape)):
+                w, blk = x[b.r0:b.r1, b.c0:b.c1], u[b.r0:b.r1, b.c0:b.c1]
+                size = w.norm()
+                blk = blk - ((blk.float() * w).sum() / size**2 * w).to(blk.dtype)
+                o = newton_schulz((blk if blk.shape[0] <= blk.shape[1] else blk.mT)[None])[0]
+                w.sub_((o if blk.shape[0] <= blk.shape[1] else o.mT).float(),
+                       alpha=cfg.muon.normed_lr * size.item() / math.sqrt(min(w.shape)))
+                w.mul_(size / w.norm())
+    return full
+
+
+def block_sizes(full, specs):
+    return torch.stack([x[b.r0:b.r1, b.c0:b.c1].norm() for x, spec in zip(full, specs) for b in spec.blocks(tuple(x.shape))])
 
 
 def run_sharded(opt_cls, grad_mesh, model_params, grads, **kw):
@@ -493,6 +519,28 @@ def main():
             assert err_whole > 0.3, "per-head blocks are indistinguishable from whole matrices"
             assert err_scale > 0.3, "block and matrix scales are indistinguishable"
             assert err_fan > 0.3, "the fan_out dim does not change the update scale"
+
+    # size-free step on normed weights: the matrices whose blocks are row ranges (wq, wk, one-block matrices, blocks
+    # across shard boundaries, uneven and empty shards), all normed
+    k = 7
+    specs = [replace(spec, normed=True) for _, spec in MATRICES[:k]]
+    full, vecs, grads, params = make(mesh, seed=0)
+    got = run_sharded(Muon, mesh, params[:k], [g[:k] for g in grads], muon_params=params[:k],
+                      specs=specs, adamw_params=[], mesh=mesh, cfg=CFG_NORMED)
+    want = dense_normed([x.clone() for x in full[:k]], specs, [g[:k] for g in grads], CFG_NORMED)
+    check("muon size-free step (normed_lr) vs dense reference", got, want, full[:k], 3e-2)
+    drift = (block_sizes(got, specs) / block_sizes(full[:k], specs) - 1).abs().max().item()
+    err_plain = update_error(got, dense_muon([x.clone() for x in full[:k]], specs, [g[:k] for g in grads], CFG_NORMED), full[:k])
+    if dist.get_rank() == 0:
+        print(f"size-free step: largest change of a block's size {drift:.1e}; vs plain Muon {err_plain:.2e}")
+    assert drift < 1e-5, "a normed block changed size"
+    assert err_plain > 0.3, "the size-free step is indistinguishable from plain Muon"
+    # normed_lr = 0: the normed weights take plain Muon
+    _, _, _, params = make(mesh, seed=0)
+    got = run_sharded(Muon, mesh, params[:k], [g[:k] for g in grads], muon_params=params[:k],
+                      specs=specs, adamw_params=[], mesh=mesh, cfg=CFG)
+    check("normed weights at normed_lr 0 vs plain dense reference", got,
+          dense_muon([x.clone() for x in full[:k]], specs, [g[:k] for g in grads], CFG), full[:k], 3e-2)
 
     full, vecs, grads, params = make(mesh, seed=0)
     got = run_sharded(Muon, mesh, params, grads, muon_params=params[:n], specs=[WHOLE] * n,
