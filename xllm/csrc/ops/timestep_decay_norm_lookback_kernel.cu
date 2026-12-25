@@ -17,6 +17,7 @@
 
 #include <ATen/native/cuda/block_reduce.cuh>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 #include <cub/cub.cuh>
@@ -613,6 +614,18 @@ __device__ __forceinline__ void LocalGradients(float rstd, float ds, float db,
   *local_v = -0.5f * (rstd * rstd * rstd) * ds / correction2;
 }
 
+// Local gradients of the surprise norm, the gain constant: the running mean's over its
+// bias correction, and v, dx += 2 * v * (x - m) / Dg. scale = rstd * gain and
+// mean_c = mean(x - m).
+__device__ __forceinline__ void SurpriseLocalGradients(
+    float scale, float rstd, float mean_c, float ds, float db, int64_t count,
+    float log_beta1, float* local_u, float* local_v) {
+  const float correction1 = -expm1f(log_beta1 * static_cast<float>(count));
+  const float rms_grad = scale * rstd * rstd * ds;
+  *local_u = fmaf(rms_grad, mean_c, -scale * db) / correction1;
+  *local_v = -0.5f * rms_grad;
+}
+
 // Recover x - cummean from y, with |scale| clamped to at least eps.
 template <typename T_ACC>
 __device__ __forceinline__ T_ACC CenteredFromOutput(T_ACC y, T_ACC beta,
@@ -733,8 +746,9 @@ __device__ __forceinline__ void PublishTile(const ScanTiles<Value>& tiles,
 
 // Loads for the look-back of tile, rel > 0 tiles into its chain, by a warp: lane p gets the
 // aggregate of the tile p before; lane tail, the farthest, a checkpoint prefix or a
-// constant aggregate.
-template <typename Value>
+// constant aggregate. Polls kMinSleep ns apart at first, doubling up to kMaxSleep.
+template <unsigned int kMinSleep = 32U, unsigned int kMaxSleep = 1024U,
+          typename Value>
 __device__ __forceinline__ void WarpLookBackLanes(const ScanTiles<Value>& tiles,
                                                   int64_t tile, int64_t rel,
                                                   const Value& identity,
@@ -743,7 +757,7 @@ __device__ __forceinline__ void WarpLookBackLanes(const ScanTiles<Value>& tiles,
   // The nearest checkpoint is lane c.
   const int c = static_cast<int>((rel - 1) % kCheckpointTiles);
   const int64_t pred = tile - 1 - lane;
-  for (unsigned int delay = 32;; delay = min(2 * delay, 1024U)) {
+  for (unsigned int delay = kMinSleep;; delay = min(2 * delay, kMaxSleep)) {
     Value agg = identity;
     Value incl = identity;
     const bool agg_valid = lane <= c && tiles.Load(tiles.aggregate, pred, &agg);
@@ -784,7 +798,8 @@ __device__ __forceinline__ Value WarpComposeLanes(const Value& value,
 // Exclusive prefix of a tile, computed by a warp and returned in lane 0.
 // The first tile takes first_prefix. Other tiles compose preceding aggregates
 // back to the nearest checkpoint or constant map, waiting for those tiles.
-template <class Op, typename Value>
+template <class Op, unsigned int kMinSleep = 32U,
+          unsigned int kMaxSleep = 1024U, typename Value>
 __device__ __forceinline__ Value WarpLookBackPrefix(
     const ScanTiles<Value>& tiles, int64_t tile, int64_t chain_start,
     const Value& first_prefix, const Value& identity) {
@@ -794,13 +809,15 @@ __device__ __forceinline__ Value WarpLookBackPrefix(
   }
   Value value = identity;
   int tail = 0;
-  WarpLookBackLanes(tiles, tile, rel, identity, &value, &tail);
+  WarpLookBackLanes<kMinSleep, kMaxSleep>(tiles, tile, rel, identity, &value,
+                                          &tail);
   return WarpComposeLanes<Op>(value, tail);
 }
 
 // Exclusive prefixes of tile and of the next tile of its chain from one look-back, given
 // tile's aggregate, by a warp; valid in lane 0.
-template <class Op, typename Value>
+template <class Op, unsigned int kMinSleep = 32U,
+          unsigned int kMaxSleep = 1024U, typename Value>
 __device__ __forceinline__ void WarpLookBackPrefixPair(
     const ScanTiles<Value>& tiles, int64_t tile, int64_t chain_start,
     const Value& first_prefix, const Value& aggregate, const Value& identity,
@@ -814,7 +831,8 @@ __device__ __forceinline__ void WarpLookBackPrefixPair(
   }
   Value value = identity;
   int tail = 0;
-  WarpLookBackLanes(tiles, tile, rel, identity, &value, &tail);
+  WarpLookBackLanes<kMinSleep, kMaxSleep>(tiles, tile, rel, identity, &value,
+                                          &tail);
   *exclusive = WarpComposeLanes<Op>(value, tail);
   if (rel % kCheckpointTiles == 0 || IsConstantMap(aggregate)) {
     *next_exclusive = op(*exclusive, aggregate);
@@ -843,24 +861,26 @@ __device__ __forceinline__ void PublishCheckpoint(
 
 // The exclusive prefix of a tile published by PublishTile, see
 // WarpLookBackPrefix, and its inclusive prefix if a checkpoint.
-template <class Op, typename Value>
+template <class Op, unsigned int kMinSleep = 32U,
+          unsigned int kMaxSleep = 1024U, typename Value>
 __device__ __forceinline__ Value WarpLookBackPublished(
     const ScanTiles<Value>& tiles, int64_t tile, int64_t chain_start,
     const Value& first_prefix, const Value& aggregate, const Value& identity) {
-  const Value exclusive = WarpLookBackPrefix<Op>(tiles, tile, chain_start,
-                                                 first_prefix, identity);
+  const Value exclusive = WarpLookBackPrefix<Op, kMinSleep, kMaxSleep>(
+      tiles, tile, chain_start, first_prefix, identity);
   PublishCheckpoint<Op>(tiles, tile, chain_start, exclusive, aggregate);
   return exclusive;
 }
 
 // Publishes a tile and looks back from it, see WarpLookBackPublished.
-template <class Op, typename Value>
+template <class Op, unsigned int kMinSleep = 32U,
+          unsigned int kMaxSleep = 1024U, typename Value>
 __device__ __forceinline__ Value WarpLookBack(
     const ScanTiles<Value>& tiles, int64_t tile, int64_t chain_start,
     const Value& first_prefix, const Value& aggregate, const Value& identity) {
   PublishTile<Op>(tiles, tile, chain_start, first_prefix, aggregate);
-  return WarpLookBackPublished<Op>(tiles, tile, chain_start, first_prefix,
-                                   aggregate, identity);
+  return WarpLookBackPublished<Op, kMinSleep, kMaxSleep>(
+      tiles, tile, chain_start, first_prefix, aggregate, identity);
 }
 
 // The prefix of a tile of a single chain of tiles for cub::BlockScan, which
@@ -1171,6 +1191,215 @@ struct FwdScanProblem {
   }
 };
 
+// Surprise norm: y = (x - m) * rstd * gain * gamma + beta, m the running mean of the group
+// means, gain = exp(control * tanh(e - u)), e the log RMS of x - m and u its running mean.
+// A running mean is an affine map x -> mul * x + value with its bias correction d.
+struct EmaState {
+  float mul;
+  float value;
+  float d;
+};
+
+// Polling of the look-back of e, see WarpLookBackLanes.
+constexpr unsigned int kSurpriseMinSleep = 16U;
+constexpr unsigned int kSurpriseMaxSleep = 128U;
+
+// Compose prefix, then current; a constant current map discards the prefix.
+struct EmaStateProd {
+  __device__ __forceinline__ EmaState
+  operator()(const EmaState& prefix, const EmaState& current) const {
+    if (current.mul == 0.0f) {
+      return current;
+    }
+    return {current.mul * prefix.mul,
+            fmaf(current.mul, prefix.value, current.value),
+            fmaf(current.mul, prefix.d, current.d)};
+  }
+};
+
+__device__ __forceinline__ bool IsConstantMap(const EmaState& map) {
+  return map.mul == 0.0f;
+}
+
+__device__ __forceinline__ EmaState IdentityEma() { return {1.0f, 0.0f, 0.0f}; }
+
+// The update of a timestep taking value; padding leaves the state unchanged.
+__device__ __forceinline__ EmaState EmaItem(float value, float one_minus_beta,
+                                            float beta, bool bos, bool pad) {
+  if (pad) {
+    return IdentityEma();
+  }
+  return {bos ? 0.0f : beta, one_minus_beta * value, one_minus_beta};
+}
+
+// The initial state of a (batch, group) as the constant map to it.
+template <typename T_ACC>
+__device__ __forceinline__ EmaState InitialEmaState(int64_t b, int64_t seq,
+                                                    const int64_t* prev_count,
+                                                    const T_ACC* prev_value,
+                                                    float beta) {
+  const int64_t count = prev_count != nullptr ? prev_count[b] : 0;
+  return {0.0f,
+          prev_value != nullptr ? static_cast<float>(prev_value[seq]) : 0.0f,
+          static_cast<float>(-expm1(static_cast<double>(count) *
+                                    log(static_cast<double>(beta))))};
+}
+
+// The running mean m, rstd and e of a timestep from the mean state and its
+// moments, with ms = var + (mean - m)^2.
+struct SurpriseStats {
+  float mean;
+  float rstd;
+  float log_rms;
+};
+
+__device__ __forceinline__ SurpriseStats SurpriseStatsOf(const EmaState& state,
+                                                         float group_mean,
+                                                         float group_var,
+                                                         float eps) {
+  const float mean = state.d > 0.0f ? state.value / state.d : 0.0f;
+  const float dm = group_mean - mean;
+  const float ms = fmaf(dm, dm, group_var) + eps;
+  return {mean, rsqrtf(ms), 0.5f * logf(ms)};
+}
+
+// rstd * gain from the running mean state of e.
+__device__ __forceinline__ float SurpriseScale(const EmaState& state,
+                                               const SurpriseStats& stats,
+                                               float control) {
+  const float u =
+      state.d > 0.0f ? state.value / state.d : stats.log_rms;
+  return stats.rstd * expf(control * tanhf(stats.log_rms - u));
+}
+
+// The forward scans of the surprise norm, the running mean then that of e, over [B, G, L].
+// kSecond: the scan of e; the first writes cummean, rstd and e, the second cumscale.
+template <typename T_ACC, typename IndexT, bool kSecond>
+struct SurpriseScanProblem {
+  using Index = IndexT;
+  using Value = EmaState;
+  using Op = EmaStateProd;
+  template <int ITEMS>
+  struct Context {};
+
+  IndexT num_items;
+  at::cuda::detail::IntDivider<IndexT> L_div;
+  at::cuda::detail::IntDivider<IndexT> G_div;
+  const bool* bos_mask;
+  const bool* padding_mask;
+  const int64_t* prev_count;
+  const T_ACC* prev_value;
+  const T_ACC* group_mean;
+  const T_ACC* group_var;
+  float beta;
+  float eps;
+  float control;
+  T_ACC* cummean;
+  T_ACC* rstd;
+  T_ACC* log_rms;
+  T_ACC* cumscale;
+  T_ACC* value_out;
+
+  static __device__ __forceinline__ EmaState Identity() { return IdentityEma(); }
+
+  template <int ITEMS>
+  __device__ __forceinline__ void Load(IndexT first, Context<ITEMS>&,
+                                       EmaState (&items)[ITEMS]) const {
+    T_ACC values[ITEMS];
+    LoadItems(kSecond ? log_rms : group_mean, first, num_items, values);
+#pragma unroll
+    for (int k = 0; k < ITEMS; ++k) {
+      items[k] = Identity();
+    }
+    if (first >= num_items) {
+      return;
+    }
+    const IndexT L = L_div.divisor;
+    const IndexT G = G_div.divisor;
+    const float one_minus_beta = 1.0f - beta;
+    const auto pos = L_div.divmod(first);
+    IndexT seq = pos.div;
+    IndexT t = pos.mod;
+    IndexT b = G_div.div(seq);
+    IndexT g = seq - b * G;
+#pragma unroll
+    for (int k = 0; k < ITEMS; ++k) {
+      if (first + k < num_items) {
+        const IndexT bt = b * L + t;
+        const bool pad = padding_mask != nullptr && padding_mask[bt];
+        const bool bos = bos_mask != nullptr && bos_mask[bt];
+        items[k] = EmaItem(static_cast<float>(values[k]), one_minus_beta, beta,
+                           bos, pad);
+        if (t == 0) {
+          items[k] = Op{}(
+              InitialEmaState(b, seq, prev_count, prev_value, beta), items[k]);
+        }
+      }
+      if (++t == L) {
+        t = 0;
+        ++seq;
+        if (++g == G) {
+          g = 0;
+          ++b;
+        }
+      }
+    }
+  }
+
+  template <int ITEMS>
+  __device__ __forceinline__ void Store(
+      IndexT first, const Context<ITEMS>&,
+      const EmaState (&states)[ITEMS]) const {
+    if (first >= num_items) {
+      return;
+    }
+    const IndexT L = L_div.divisor;
+    const auto pos = L_div.divmod(first);
+    IndexT seq = pos.div;
+    IndexT t = pos.mod;
+    T_ACC in1[ITEMS];
+    T_ACC in2[ITEMS];
+    T_ACC out1[ITEMS];
+    T_ACC out2[ITEMS];
+    if constexpr (kSecond) {
+      LoadItems(rstd, first, num_items, in1);
+      LoadItems(log_rms, first, num_items, in2);
+    } else {
+      LoadItems(group_mean, first, num_items, in1);
+      LoadItems(group_var, first, num_items, in2);
+    }
+#pragma unroll
+    for (int k = 0; k < ITEMS; ++k) {
+      if constexpr (kSecond) {
+        const SurpriseStats stats = {0.0f, static_cast<float>(in1[k]),
+                                     static_cast<float>(in2[k])};
+        out1[k] = static_cast<T_ACC>(SurpriseScale(states[k], stats, control));
+      } else {
+        const SurpriseStats stats =
+            SurpriseStatsOf(states[k], static_cast<float>(in1[k]),
+                            static_cast<float>(in2[k]), eps);
+        out1[k] = static_cast<T_ACC>(stats.mean);
+        out2[k] = static_cast<T_ACC>(stats.rstd);
+        in1[k] = static_cast<T_ACC>(stats.log_rms);
+      }
+      if (first + k < num_items && t == L - 1) {
+        value_out[seq] = static_cast<T_ACC>(states[k].value);
+      }
+      if (++t == L) {
+        t = 0;
+        ++seq;
+      }
+    }
+    if constexpr (kSecond) {
+      StoreItems(cumscale, first, num_items, out1);
+    } else {
+      StoreItems(cummean, first, num_items, out1);
+      StoreItems(rstd, first, num_items, out2);
+      StoreItems(log_rms, first, num_items, in1);
+    }
+  }
+};
+
 // The initial state of a (batch, group) as the constant map to it.
 template <typename T_ACC>
 __device__ __forceinline__ DecayState InitialDecayState(
@@ -1191,8 +1420,12 @@ __device__ __forceinline__ DecayState InitialDecayState(
 // batch for GT groups: teams of W threads compute the moments, warp w < GT scans group w
 // after WarpLookBack, and the block normalizes x; M warps share each group's loads.
 // Resident blocks claim tiles in timestep-major order and copy the next tile while
-// normalizing the current one.
-template <typename T, typename T_ACC, int VEC, int W, int GT, int M>
+// normalizing the current one. kSurprise: the surprise norm, scanning the running mean
+// (tiles) then that of e (tiles2); prev_var and var_out hold the running mean of e,
+// cumrstd rstd * gain, rstd_out rstd.
+template <typename T, typename T_ACC, int VEC, int W, int GT, int M,
+          bool kSurprise = false,
+          typename Value = std::conditional_t<kSurprise, EmaState, DecayState>>
 __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
     GroupTimestepDecayNormLookbackFusedFwdKernel(
         int64_t B, int64_t L, int64_t G, int64_t num_chunks, int64_t num_tiles,
@@ -1201,10 +1434,11 @@ __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
         const int64_t* __restrict__ prev_count,
         const T_ACC* __restrict__ prev_mean, const T_ACC* __restrict__ prev_var,
         const T* __restrict__ gamma, const T* __restrict__ beta, float beta1,
-        float beta2, float eps, ScanTiles<DecayState> tiles,
+        float beta2, float eps, ScanTiles<Value> tiles,
         T* __restrict__ y, T_ACC* __restrict__ mean_out,
         T_ACC* __restrict__ var_out, T_ACC* __restrict__ cummean,
-        T_ACC* __restrict__ cumrstd) {
+        T_ACC* __restrict__ cumrstd, ScanTiles<EmaState> tiles2, float control,
+        T_ACC* __restrict__ rstd_out) {
   constexpr int kThreads = GT * cuda_utils::kWarpSize * M;
   constexpr int kTokens = cuda_utils::kWarpSize;
   constexpr int kDg = W * VEC;
@@ -1214,7 +1448,7 @@ __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
   constexpr int kSteps = kTokens / kRows;
   static_assert(kRows * kSteps == kTokens, "a tile is kWarpSize timesteps");
   using Vec = AlignedVector<T, VEC>;
-  using WarpScan = cub::WarpScan<DecayState>;
+  using WarpScan = cub::WarpScan<Value>;
 
   // [2][kSteps][kThreads] loads: the current tile and the next one.
   extern __shared__ unsigned char fused_shared[];
@@ -1343,7 +1577,67 @@ __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
 
     // The scan over the timesteps of group g0 + warp, lane l taking t0 + l,
     // by the first GT warps.
-    if (warp < GT) {
+    if constexpr (kSurprise) {
+      if (warp < GT) {
+        const int64_t t = t0 + l;
+        const int64_t seq = b * G + g0 + warp;
+        const bool valid = t < L;
+        const bool pad =
+            !valid || (padding_mask != nullptr && padding_mask[b * L + t]);
+        const bool bos = valid && bos_mask != nullptr && bos_mask[b * L + t];
+        const int64_t tile = seq * num_chunks + chunk;
+        // The running mean, then that of e from the statistics it gives.
+        const EmaState item1 =
+            EmaItem(static_cast<float>(stats1[warp][l]), one_minus_beta1, beta1,
+                    bos, pad);
+        EmaState inclusive1;
+        WarpScan(scan_storage[warp]).InclusiveScan(item1, inclusive1,
+                                                   EmaStateProd{});
+        EmaState prefix1 =
+            chunk == 0 ? InitialEmaState(b, seq, prev_count, prev_mean, beta1)
+                       : IdentityEma();
+        prefix1 = WarpLookBack<EmaStateProd>(
+            tiles, tile, seq * num_chunks, prefix1,
+            cub::ShuffleIndex<cuda_utils::kWarpSize>(
+                inclusive1, cuda_utils::kWarpSize - 1, 0xFFFFFFFFU),
+            IdentityEma());
+        prefix1 =
+            cub::ShuffleIndex<cuda_utils::kWarpSize>(prefix1, 0, 0xFFFFFFFFU);
+        const EmaState state1 = EmaStateProd{}(prefix1, inclusive1);
+        const SurpriseStats stats =
+            SurpriseStatsOf(state1, static_cast<float>(stats1[warp][l]),
+                            static_cast<float>(stats2[warp][l]), eps);
+        const EmaState item2 =
+            EmaItem(stats.log_rms, one_minus_beta2, beta2, bos, pad);
+        EmaState inclusive2;
+        WarpScan(scan_storage[warp]).InclusiveScan(item2, inclusive2,
+                                                   EmaStateProd{});
+        EmaState prefix2 =
+            chunk == 0 ? InitialEmaState(b, seq, prev_count, prev_var, beta2)
+                       : IdentityEma();
+        prefix2 = WarpLookBack<EmaStateProd, kSurpriseMinSleep,
+                               kSurpriseMaxSleep>(
+            tiles2, tile, seq * num_chunks, prefix2,
+            cub::ShuffleIndex<cuda_utils::kWarpSize>(
+                inclusive2, cuda_utils::kWarpSize - 1, 0xFFFFFFFFU),
+            IdentityEma());
+        prefix2 =
+            cub::ShuffleIndex<cuda_utils::kWarpSize>(prefix2, 0, 0xFFFFFFFFU);
+        const EmaState state2 = EmaStateProd{}(prefix2, inclusive2);
+        const float scale = SurpriseScale(state2, stats, control);
+        if (valid) {
+          cummean[seq * L + t] = static_cast<T_ACC>(stats.mean);
+          cumrstd[seq * L + t] = static_cast<T_ACC>(scale);
+          rstd_out[seq * L + t] = static_cast<T_ACC>(stats.rstd);
+          if (t == L - 1) {
+            mean_out[seq] = static_cast<T_ACC>(state1.value);
+            var_out[seq] = static_cast<T_ACC>(state2.value);
+          }
+        }
+        stats1[warp][l] = static_cast<T_ACC>(stats.mean);
+        stats2[warp][l] = static_cast<T_ACC>(scale);
+      }
+    } else if (warp < GT) {
       const int64_t t = t0 + l;
       const int64_t seq = b * G + g0 + warp;
       const bool valid = t < L;
@@ -1436,9 +1730,10 @@ __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
 // group) from its last tile: teams of W threads compute the group sums, warp w < GT scans
 // group w backwards after WarpLookBack, and the block computes dx. Tile gamma/beta gradients
 // go to [B * num_chunks, H] partials reduced by GammaBetaGradReduceLookbackKernel.
-// kMemoryEfficient: x holds y; sums and mean use x - cummean.
+// kMemoryEfficient: x holds y; sums and mean use x - cummean. kSurprise: cumrstd holds
+// rstd * gain and rstd rstd; the running mean is scanned alone (beta2 0).
 template <typename T, typename T_ACC, int VEC, int W, int GT, int M,
-          bool kMemoryEfficient>
+          bool kMemoryEfficient, bool kSurprise = false>
 __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
     GroupTimestepDecayNormLookbackFusedBwdKernel(
         int64_t B, int64_t L, int64_t G, int64_t num_chunks, int64_t num_tiles,
@@ -1452,7 +1747,7 @@ __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
         T* __restrict__ dx,
         T_ACC* __restrict__ prev_mean_grad, T_ACC* __restrict__ prev_var_grad,
         T_ACC* __restrict__ gamma_grad_partial,
-        T_ACC* __restrict__ beta_grad_partial) {
+        T_ACC* __restrict__ beta_grad_partial, const T_ACC* __restrict__ rstd) {
   constexpr int kThreads = GT * cuda_utils::kWarpSize * M;
   constexpr int kTokens = cuda_utils::kWarpSize;
   constexpr int kDg = W * VEC;
@@ -1479,6 +1774,7 @@ __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
   // The statistics of the forward and the counts, of both tiles.
   __shared__ T_ACC cummean_shared[2][GT][kTokens];
   __shared__ T_ACC cumrstd_shared[2][GT][kTokens];
+  __shared__ T_ACC rstd_shared[kSurprise ? 2 : 1][GT][kSurprise ? kTokens : 1];
   __shared__ int64_t count_shared[2][kTokens];
   // The gamma (and beta) of the columns of both tiles.
   __shared__ Vec gamma_tile[2][kRowThreads];
@@ -1570,6 +1866,10 @@ __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
         }
         __pipeline_memcpy_async(&cumrstd_shared[buffer][warp][l],
                                 cumrstd + idx, sizeof(T_ACC));
+        if constexpr (kSurprise) {
+          __pipeline_memcpy_async(&rstd_shared[buffer][warp][l], rstd + idx,
+                                  sizeof(T_ACC));
+        }
         if (warp == 0) {
           __pipeline_memcpy_async(&count_shared[buffer][l],
                                   count + info.b * L + ts, sizeof(int64_t));
@@ -1658,7 +1958,7 @@ __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
             const T_ACC dy_val = static_cast<T_ACC>(dyv.val[i]);
             const T_ACC x_c = x_val - c;
             const T_ACC grad_hat = dy_val * w[i];
-            sums[3 * s] += x_val;
+            sums[3 * s] += kSurprise ? x_c : x_val;
             sums[3 * s + 1] += grad_hat;
             sums[3 * s + 2] += grad_hat * x_c;
             dgamma[i] += dy_val * x_c * r;
@@ -1721,11 +2021,21 @@ __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
       float u_t = 0.0f;
       float v_t = 0.0f;
       if (valid && !pad && count_shared[buffer][u] > 0) {
-        LocalGradients(static_cast<float>(cumrstd_shared[buffer][warp][u]),
-                       static_cast<float>(stats3[warp][u]),
-                       static_cast<float>(stats2[warp][u]),
-                       count_shared[buffer][u], log_beta1, log_beta2, &u_t,
-                       &v_t);
+        if constexpr (kSurprise) {
+          SurpriseLocalGradients(
+              static_cast<float>(cumrstd_shared[buffer][warp][u]),
+              static_cast<float>(rstd_shared[buffer][warp][u]),
+              static_cast<float>(stats1[warp][u] / group_size),
+              static_cast<float>(stats3[warp][u]),
+              static_cast<float>(stats2[warp][u]), count_shared[buffer][u],
+              log_beta1, &u_t, &v_t);
+        } else {
+          LocalGradients(static_cast<float>(cumrstd_shared[buffer][warp][u]),
+                         static_cast<float>(stats3[warp][u]),
+                         static_cast<float>(stats2[warp][u]),
+                         count_shared[buffer][u], log_beta1, log_beta2, &u_t,
+                         &v_t);
+        }
       }
       const float local_u = static_cast<float>(static_cast<T_ACC>(u_t));
       const float local_v = static_cast<float>(static_cast<T_ACC>(v_t));
@@ -1763,8 +2073,13 @@ __global__ void __launch_bounds__(GT * cuda_utils::kWarpSize * M)
         prev_mean_grad[seq] = static_cast<T_ACC>(ApplyAffineX(map, u_in));
         prev_var_grad[seq] = static_cast<T_ACC>(ApplyAffineY(map, v_in));
       }
-      stats1[warp][u] = (valid && !pad) ? stats1[warp][u] / group_size
-                                        : T_ACC(0);
+      if constexpr (kSurprise) {
+        stats1[warp][u] =
+            kMemoryEfficient ? T_ACC(0) : cummean_shared[buffer][warp][u];
+      } else {
+        stats1[warp][u] = (valid && !pad) ? stats1[warp][u] / group_size
+                                          : T_ACC(0);
+      }
       stats2[warp][u] = du;
       stats3[warp][u] = dv;
     }
@@ -1949,8 +2264,11 @@ struct TmaTileInfo {
 // - final warp: normalizing statistics from the scans and prefixes;
 // - NN normalizing warps: normalize the tile.
 // Stage mbarriers: full, moments, published, prefixed, scanned, empty.
+// kSurprise: as in the fused forward; the look-back warps then scan e, look back for
+// tiles2 and work out the normalizing statistics in place of the final warp.
 template <typename T, typename T_ACC, int VEC, int W, int GT, int KC, int NL,
-          int NM, int NN, int S>
+          int NM, int NN, int S, bool kSurprise = false,
+          typename Value = std::conditional_t<kSurprise, EmaState, DecayState>>
 __global__ void __launch_bounds__(((KC + NL) * GT + NM + NN + 2) *
                                       cuda_utils::kWarpSize,
                                   2)
@@ -1962,10 +2280,11 @@ __global__ void __launch_bounds__(((KC + NL) * GT + NM + NN + 2) *
         const int64_t* __restrict__ prev_count,
         const T_ACC* __restrict__ prev_mean, const T_ACC* __restrict__ prev_var,
         const T* __restrict__ gamma, const T* __restrict__ beta, float beta1,
-        float beta2, float eps, ScanTiles<DecayState> tiles,
+        float beta2, float eps, ScanTiles<Value> tiles,
         T* __restrict__ y, T_ACC* __restrict__ mean_out,
         T_ACC* __restrict__ var_out, T_ACC* __restrict__ cummean,
-        T_ACC* __restrict__ cumrstd) {
+        T_ACC* __restrict__ cumrstd, ScanTiles<EmaState> tiles2, float control,
+        T_ACC* __restrict__ rstd_out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   constexpr int kTokens = cuda_utils::kWarpSize;
   // The timesteps of a tile, and its parts.
@@ -1985,7 +2304,8 @@ __global__ void __launch_bounds__(((KC + NL) * GT + NM + NN + 2) *
   constexpr int kMomentWarp = kFinalWarp + 1;
   constexpr int kNormWarp = kMomentWarp + NM;
   constexpr int kProducer = kNormWarp + NN;
-  constexpr int kStateFloats = sizeof(DecayState) / sizeof(float);
+  constexpr int kStateFloats = sizeof(Value) / sizeof(float);
+  constexpr int kEmaFloats = sizeof(EmaState) / sizeof(float);
   using Vec = AlignedVector<T, VEC>;
   constexpr uint32_t kRowBytes = kRowThreads * sizeof(Vec);
   constexpr int kStageVecs =
@@ -1993,7 +2313,8 @@ __global__ void __launch_bounds__(((KC + NL) * GT + NM + NN + 2) *
   constexpr int kBosOffset = TmaFwdBosOffset(kTileRows, kRowBytes);
   constexpr int kParamsVecs =
       TmaFwdParamsOffset(kTileRows, kRowBytes) / sizeof(Vec);
-  using WarpScan = cub::WarpScan<DecayState>;
+  using WarpScan = cub::WarpScan<Value>;
+  using EmaWarpScan = cub::WarpScan<EmaState>;
 
   // The S stages of kStageVecs loads: [kTileRows][kRowThreads], a timestep
   // per row, the bos flags at kBosOffset bytes, then the kRowThreads loads of
@@ -2008,6 +2329,8 @@ __global__ void __launch_bounds__(((KC + NL) * GT + NM + NN + 2) *
   // prefixes.
   __shared__ float inclusive_shared[S][kParts][kStateFloats][kTokens];
   __shared__ float prefix_shared[S][kParts][kStateFloats];
+  __shared__ typename EmaWarpScan::TempStorage scan2_storage[kSurprise ? NL * GT
+                                                                       : 1];
   __shared__ TmaTileInfo infos[S];
   __shared__ uint64_t full[S];
   __shared__ uint64_t moments[S];
@@ -2034,7 +2357,13 @@ __global__ void __launch_bounds__(((KC + NL) * GT + NM + NN + 2) *
   }
   __syncthreads();
 
-  const DecayState identity = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+  using Op = std::conditional_t<kSurprise, EmaStateProd, DecayStateProd>;
+  Value identity;
+  if constexpr (kSurprise) {
+    identity = IdentityEma();
+  } else {
+    identity = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+  }
   if (warp == kProducer) {
     // Claim kTmaClaimTiles consecutive tiles at a time. Tile numbers fit in 32 bits.
     const unsigned int sets = static_cast<unsigned int>(num_sets);
@@ -2249,56 +2578,59 @@ __global__ void __launch_bounds__(((KC + NL) * GT + NM + NN + 2) *
     }
   } else if (warp == kFinalWarp) {
     // The normalizing statistics of the parts of each tile from their scans
-    // and prefixes, lane l taking timestep l of each.
-    for (int64_t k = 0;; ++k) {
-      const int s = static_cast<int>(k % S);
-      const uint32_t parity = static_cast<uint32_t>(k / S) & 1U;
-      MbarrierWait(&full[s], parity);
-      const TmaTileInfo info = infos[s];
-      if (info.tile >= num_tiles) {
-        break;
-      }
-      MbarrierWait(&prefixed[s], parity);
-#pragma unroll
-      for (int part = 0; part < kParts; ++part) {
-        const int n = part % GT;
-        const int u = part / GT * kTokens + l;
-        const int64_t t = info.chunk * kTokens + u;
-        const int64_t seq = info.b * G + info.g0 + n;
-        DecayState inclusive;
-        DecayState prefix;
-        float* const f = reinterpret_cast<float*>(&inclusive);
-        float* const p = reinterpret_cast<float*>(&prefix);
-#pragma unroll
-        for (int i = 0; i < kStateFloats; ++i) {
-          f[i] = inclusive_shared[s][part][i][l];
-          p[i] = prefix_shared[s][part][i];
+    // and prefixes, lane l taking timestep l of each; the look-back warps do
+    // it with kSurprise.
+    if constexpr (!kSurprise) {
+      for (int64_t k = 0;; ++k) {
+        const int s = static_cast<int>(k % S);
+        const uint32_t parity = static_cast<uint32_t>(k / S) & 1U;
+        MbarrierWait(&full[s], parity);
+        const TmaTileInfo info = infos[s];
+        if (info.tile >= num_tiles) {
+          break;
         }
-        const DecayState state = DecayStateProd{}(prefix, inclusive);
-        float curr_mean = 0.0f;
-        float curr_rstd = rsqrtf(eps);
-        if (state.d1 > 0.0f && state.d2 > 0.0f) {
-          curr_mean = state.mean / state.d1;
-          curr_rstd = rsqrtf(state.var / state.d2 + eps);
-        }
-        if (t < L) {
-          cummean[seq * L + t] = static_cast<T_ACC>(curr_mean);
-          cumrstd[seq * L + t] = static_cast<T_ACC>(curr_rstd);
-          if (t == L - 1) {
-            if (mean_out != nullptr) {
-              mean_out[seq] = static_cast<T_ACC>(state.mean);
-            }
-            if (var_out != nullptr) {
-              var_out[seq] = static_cast<T_ACC>(state.var);
+        MbarrierWait(&prefixed[s], parity);
+#pragma unroll
+        for (int part = 0; part < kParts; ++part) {
+          const int n = part % GT;
+          const int u = part / GT * kTokens + l;
+          const int64_t t = info.chunk * kTokens + u;
+          const int64_t seq = info.b * G + info.g0 + n;
+          DecayState inclusive;
+          DecayState prefix;
+          float* const f = reinterpret_cast<float*>(&inclusive);
+          float* const p = reinterpret_cast<float*>(&prefix);
+#pragma unroll
+          for (int i = 0; i < kStateFloats; ++i) {
+            f[i] = inclusive_shared[s][part][i][l];
+            p[i] = prefix_shared[s][part][i];
+          }
+          const DecayState state = DecayStateProd{}(prefix, inclusive);
+          float curr_mean = 0.0f;
+          float curr_rstd = rsqrtf(eps);
+          if (state.d1 > 0.0f && state.d2 > 0.0f) {
+            curr_mean = state.mean / state.d1;
+            curr_rstd = rsqrtf(state.var / state.d2 + eps);
+          }
+          if (t < L) {
+            cummean[seq * L + t] = static_cast<T_ACC>(curr_mean);
+            cumrstd[seq * L + t] = static_cast<T_ACC>(curr_rstd);
+            if (t == L - 1) {
+              if (mean_out != nullptr) {
+                mean_out[seq] = static_cast<T_ACC>(state.mean);
+              }
+              if (var_out != nullptr) {
+                var_out[seq] = static_cast<T_ACC>(state.var);
+              }
             }
           }
+          stats1[s][n][u] = static_cast<T_ACC>(curr_mean);
+          stats2[s][n][u] = static_cast<T_ACC>(curr_rstd);
         }
-        stats1[s][n][u] = static_cast<T_ACC>(curr_mean);
-        stats2[s][n][u] = static_cast<T_ACC>(curr_rstd);
-      }
-      __syncwarp();
-      if (l == 0) {
-        MbarrierArrive(&scanned[s]);
+        __syncwarp();
+        if (l == 0) {
+          MbarrierArrive(&scanned[s]);
+        }
       }
     }
   } else if (warp >= kParts) {
@@ -2316,15 +2648,20 @@ __global__ void __launch_bounds__(((KC + NL) * GT + NM + NN + 2) *
       const int64_t b = info.b;
       const int64_t chunk = info.chunk;
       const int64_t seq = b * G + info.g0 + w;
-      DecayState first_prefix = identity;
+      Value first_prefix = identity;
       if (chunk == 0) {
-        first_prefix = InitialDecayState(b, seq, prev_count, prev_mean,
-                                         prev_var, beta1, beta2);
+        if constexpr (kSurprise) {
+          first_prefix =
+              InitialEmaState(b, seq, prev_count, prev_mean, beta1);
+        } else {
+          first_prefix = InitialDecayState(b, seq, prev_count, prev_mean,
+                                           prev_var, beta1, beta2);
+        }
       }
       MbarrierWait(&published[s], parity);
       // The aggregates of the parts of the group, chunk c being part
       // c * GT + w.
-      DecayState aggregate[KC];
+      Value aggregate[KC];
 #pragma unroll
       for (int c = 0; c < KC; ++c) {
         float* const f = reinterpret_cast<float*>(&aggregate[c]);
@@ -2338,26 +2675,25 @@ __global__ void __launch_bounds__(((KC + NL) * GT + NM + NN + 2) *
       // aggregate.
       if (chunk == 0) {
         tiles.WarpPublish(tiles.inclusive, first_tile,
-                          DecayStateProd{}(first_prefix, aggregate[0]));
+                          Op{}(first_prefix, aggregate[0]));
       }
-      DecayState prefix[KC];
+      Value prefix[KC];
       if constexpr (KC == 1) {
-        prefix[0] = WarpLookBackPublished<DecayStateProd>(
+        prefix[0] = WarpLookBackPublished<Op>(
             tiles, first_tile, seq * num_chunks, first_prefix, aggregate[0],
             identity);
       } else {
-        WarpLookBackPrefixPair<DecayStateProd>(
+        WarpLookBackPrefixPair<Op>(
             tiles, first_tile, seq * num_chunks, first_prefix, aggregate[0],
             identity, &prefix[0], &prefix[1]);
-        PublishCheckpoint<DecayStateProd>(tiles, first_tile, seq * num_chunks,
-                                          prefix[0], aggregate[0]);
+        PublishCheckpoint<Op>(tiles, first_tile, seq * num_chunks, prefix[0],
+                              aggregate[0]);
         if (chunk + 1 < num_chunks) {
-          PublishCheckpoint<DecayStateProd>(tiles, first_tile + 1,
-                                            seq * num_chunks, prefix[1],
-                                            aggregate[1]);
+          PublishCheckpoint<Op>(tiles, first_tile + 1, seq * num_chunks,
+                                prefix[1], aggregate[1]);
         }
       }
-      if (l == 0) {
+      if (!kSurprise && l == 0) {
 #pragma unroll
         for (int c = 0; c < KC; ++c) {
           const float* const p = reinterpret_cast<const float*>(&prefix[c]);
@@ -2366,6 +2702,102 @@ __global__ void __launch_bounds__(((KC + NL) * GT + NM + NN + 2) *
             prefix_shared[s][c * GT + w][i] = p[i];
           }
         }
+      }
+      if constexpr (kSurprise) {
+        // The scan of e over the chunks, from the statistics the running
+        // mean gives, its look-back, and the normalizing statistics.
+        const unsigned char* const bos_stage =
+            reinterpret_cast<const unsigned char*>(stages + s * kStageVecs) +
+            kBosOffset;
+        const EmaState first_prefix2 =
+            chunk == 0 ? InitialEmaState(b, seq, prev_count, prev_var, beta2)
+                       : IdentityEma();
+        EmaState state1[KC];
+        SurpriseStats stats[KC];
+        EmaState inclusive2[KC];
+        EmaState aggregate2[KC];
+#pragma unroll
+        for (int c = 0; c < KC; ++c) {
+          const int part = c * GT + w;
+          const int64_t t = (chunk + c) * kTokens + l;
+          const bool valid = t < L;
+          const bool bos =
+              valid && (bos_tma ? bos_stage[c * kTokens + l] != 0
+                                : bos_mask != nullptr && bos_mask[b * L + t]);
+          EmaState inclusive1;
+          float* const f = reinterpret_cast<float*>(&inclusive1);
+#pragma unroll
+          for (int i = 0; i < kEmaFloats; ++i) {
+            f[i] = inclusive_shared[s][part][i][l];
+          }
+          state1[c] = EmaStateProd{}(
+              cub::ShuffleIndex<cuda_utils::kWarpSize>(prefix[c], 0,
+                                                       0xFFFFFFFFU),
+              inclusive1);
+          stats[c] = SurpriseStatsOf(
+              state1[c], static_cast<float>(stats1[s][w][c * kTokens + l]),
+              static_cast<float>(stats2[s][w][c * kTokens + l]), eps);
+          const EmaState item2 =
+              EmaItem(stats[c].log_rms, 1.0f - beta2, beta2, bos, !valid);
+          EmaWarpScan(scan2_storage[warp - kParts])
+              .InclusiveScan(item2, inclusive2[c], EmaStateProd{});
+          aggregate2[c] = cub::ShuffleIndex<cuda_utils::kWarpSize>(
+              inclusive2[c], cuda_utils::kWarpSize - 1, 0xFFFFFFFFU);
+          if (chunk + c != 0 && chunk + c < num_chunks) {
+            tiles2.WarpPublish(tiles2.aggregate, first_tile + c,
+                               aggregate2[c]);
+          }
+        }
+        if (chunk == 0) {
+          tiles2.WarpPublish(tiles2.inclusive, first_tile,
+                             EmaStateProd{}(first_prefix2, aggregate2[0]));
+        }
+        EmaState prefix2[KC];
+        if constexpr (KC == 1) {
+          prefix2[0] = WarpLookBackPublished<EmaStateProd, kSurpriseMinSleep,
+                                             kSurpriseMaxSleep>(
+              tiles2, first_tile, seq * num_chunks, first_prefix2,
+              aggregate2[0], IdentityEma());
+        } else {
+          WarpLookBackPrefixPair<EmaStateProd, kSurpriseMinSleep,
+                                 kSurpriseMaxSleep>(
+              tiles2, first_tile, seq * num_chunks, first_prefix2,
+              aggregate2[0], IdentityEma(), &prefix2[0], &prefix2[1]);
+          PublishCheckpoint<EmaStateProd>(tiles2, first_tile,
+                                          seq * num_chunks, prefix2[0],
+                                          aggregate2[0]);
+          if (chunk + 1 < num_chunks) {
+            PublishCheckpoint<EmaStateProd>(tiles2, first_tile + 1,
+                                            seq * num_chunks, prefix2[1],
+                                            aggregate2[1]);
+          }
+        }
+#pragma unroll
+        for (int c = 0; c < KC; ++c) {
+          const int u = c * kTokens + l;
+          const int64_t t = (chunk + c) * kTokens + l;
+          const EmaState state2 = EmaStateProd{}(
+              cub::ShuffleIndex<cuda_utils::kWarpSize>(prefix2[c], 0,
+                                                       0xFFFFFFFFU),
+              inclusive2[c]);
+          const float scale = SurpriseScale(state2, stats[c], control);
+          if (t < L) {
+            cummean[seq * L + t] = static_cast<T_ACC>(stats[c].mean);
+            cumrstd[seq * L + t] = static_cast<T_ACC>(scale);
+            rstd_out[seq * L + t] = static_cast<T_ACC>(stats[c].rstd);
+            if (t == L - 1) {
+              mean_out[seq] = static_cast<T_ACC>(state1[c].value);
+              var_out[seq] = static_cast<T_ACC>(state2.value);
+            }
+          }
+          stats1[s][w][u] = static_cast<T_ACC>(stats[c].mean);
+          stats2[s][w][u] = static_cast<T_ACC>(scale);
+        }
+        __syncwarp();
+        if (l == 0) {
+          MbarrierArrive(&scanned[s]);
+        }
+        continue;
       }
       __syncwarp();
       if (l == 0) {
@@ -2401,21 +2833,25 @@ __global__ void __launch_bounds__(((KC + NL) * GT + NM + NN + 2) *
           valid && (bos_tma ? bos_stage[c * kTokens + l] != 0
                             : bos_mask != nullptr && bos_mask[b * L + t]);
       MbarrierWait(&moments[s], parity);
-      DecayState item = identity;
+      Value item = identity;
       if (valid) {
-        item = {bos ? 0.0f : beta1,
-                one_minus_beta1 *
-                    static_cast<float>(stats1[s][n][c * kTokens + l]),
-                one_minus_beta1,
-                bos ? 0.0f : beta2,
-                one_minus_beta2 *
-                    static_cast<float>(stats2[s][n][c * kTokens + l]),
-                one_minus_beta2};
+        if constexpr (kSurprise) {
+          item = EmaItem(static_cast<float>(stats1[s][n][c * kTokens + l]),
+                         one_minus_beta1, beta1, bos, false);
+        } else {
+          item = {bos ? 0.0f : beta1,
+                  one_minus_beta1 *
+                      static_cast<float>(stats1[s][n][c * kTokens + l]),
+                  one_minus_beta1,
+                  bos ? 0.0f : beta2,
+                  one_minus_beta2 *
+                      static_cast<float>(stats2[s][n][c * kTokens + l]),
+                  one_minus_beta2};
+        }
       }
-      DecayState inclusive;
-      WarpScan(scan_storage[warp]).InclusiveScan(item, inclusive,
-                                                 DecayStateProd{});
-      const DecayState aggregate = cub::ShuffleIndex<cuda_utils::kWarpSize>(
+      Value inclusive;
+      WarpScan(scan_storage[warp]).InclusiveScan(item, inclusive, Op{});
+      const Value aggregate = cub::ShuffleIndex<cuda_utils::kWarpSize>(
           inclusive, cuda_utils::kWarpSize - 1, 0xFFFFFFFFU);
       if (chunk != 0 && chunk < num_chunks) {
         tiles.WarpPublish(tiles.aggregate, seq * num_chunks + chunk,
@@ -2454,9 +2890,11 @@ __device__ __forceinline__ void NamedBarrierSync(int id, int threads) {
 // - final warp: gradients flowing into the timesteps;
 // - NN dx warps: dx.
 // Stage mbarriers: full, sums, published, prefixed, scanned, empty.
-// kMemoryEfficient: x_map covers y and a stage also holds beta.
+// kMemoryEfficient: x_map covers y and a stage also holds beta. kSurprise: as in
+// the fused backward; cumrstd_map covers rstd * gain and a stage also holds the
+// rstd of rstd_map.
 template <typename T, typename T_ACC, int VEC, int W, int GT, int NL, int NS,
-          int NM, int NN, int S, bool kMemoryEfficient>
+          int NM, int NN, int S, bool kMemoryEfficient, bool kSurprise = false>
 __global__ void __launch_bounds__(((NL + 1) * GT + NS * NM + NN + 2) *
                                       cuda_utils::kWarpSize,
                                   kTmaBwdBlocks)
@@ -2467,6 +2905,7 @@ __global__ void __launch_bounds__(((NL + 1) * GT + NS * NM + NN + 2) *
         const __grid_constant__ CUtensorMap cummean_map,
         const __grid_constant__ CUtensorMap cumrstd_map,
         const __grid_constant__ CUtensorMap count_map,
+        const __grid_constant__ CUtensorMap rstd_map,
         const T* __restrict__ gamma, const T* __restrict__ beta,
         const bool* __restrict__ bos_mask, const T_ACC* __restrict__ mean_grad,
         const T_ACC* __restrict__ var_grad, float beta1, float beta2, float eps,
@@ -2503,8 +2942,11 @@ __global__ void __launch_bounds__(((NL + 1) * GT + NS * NM + NN + 2) *
   constexpr uint32_t kCountOffset = kRstdOffset + kStatBytes;
   constexpr uint32_t kGammaOffset = kCountOffset + kCountBytes;
   constexpr uint32_t kBetaOffset = kGammaOffset + kGammaBytes;
+  constexpr uint32_t kSurpriseRstdOffset =
+      (kBetaOffset + (kMemoryEfficient ? kGammaBytes : 0) + 127) / 128 * 128;
   constexpr uint32_t kCopyBytes =
-      kBetaOffset + (kMemoryEfficient ? kGammaBytes : 0);
+      kSurprise ? kSurpriseRstdOffset + kStatBytes
+                : kBetaOffset + (kMemoryEfficient ? kGammaBytes : 0);
   constexpr uint32_t kStageBytes = (kCopyBytes + 127) / 128 * 128;
   static_assert(kStatBytes % 128 == 0, "the boxes are at multiples of 128");
   // The gamma/beta gradients of a tile are summed over its rows 16 bytes at a
@@ -2582,10 +3024,22 @@ __global__ void __launch_bounds__(((NL + 1) * GT + NS * NM + NN + 2) *
     float u_t = 0.0f;
     float v_t = 0.0f;
     if (valid && count[u] > 0) {
-      LocalGradients(static_cast<float>(rstd[n * kTokens + u]),
-                     static_cast<float>(stats3[s][n][u]),
-                     static_cast<float>(stats2[s][n][u]), count[u], log_beta1,
-                     log_beta2, &u_t, &v_t);
+      if constexpr (kSurprise) {
+        const T_ACC* const true_rstd = reinterpret_cast<const T_ACC*>(
+            stage_bytes(s) + kSurpriseRstdOffset);
+        SurpriseLocalGradients(
+            static_cast<float>(rstd[n * kTokens + u]),
+            static_cast<float>(true_rstd[n * kTokens + u]),
+            static_cast<float>(stats1[s][n][u] / group_size),
+            static_cast<float>(stats3[s][n][u]),
+            static_cast<float>(stats2[s][n][u]), count[u], log_beta1, &u_t,
+            &v_t);
+      } else {
+        LocalGradients(static_cast<float>(rstd[n * kTokens + u]),
+                       static_cast<float>(stats3[s][n][u]),
+                       static_cast<float>(stats2[s][n][u]), count[u],
+                       log_beta1, log_beta2, &u_t, &v_t);
+      }
     }
     *local_u = static_cast<float>(static_cast<T_ACC>(u_t));
     *local_v = static_cast<float>(static_cast<T_ACC>(v_t));
@@ -2668,6 +3122,11 @@ __global__ void __launch_bounds__(((NL + 1) * GT + NS * NM + NN + 2) *
         if constexpr (kMemoryEfficient) {
           BulkCopy(dst + kBetaOffset, beta + int64_t(g0) * kDg, kGammaBytes,
                    &full[s]);
+        }
+        if constexpr (kSurprise) {
+          TensorCopy2d(dst + kSurpriseRstdOffset, &rstd_map,
+                       static_cast<int>(t0), static_cast<int>(b * G + g0),
+                       &full[s]);
         }
       }
     }
@@ -2827,7 +3286,7 @@ __global__ void __launch_bounds__(((NL + 1) * GT + NS * NM + NN + 2) *
             const T_ACC dy_val = static_cast<T_ACC>(dyv.val[i]);
             const T_ACC x_c = x_val - c;
             const T_ACC grad_hat = dy_val * w[i];
-            sums[3 * step] += x_val;
+            sums[3 * step] += kSurprise ? x_c : x_val;
             sums[3 * step + 1] += grad_hat;
             sums[3 * step + 2] += grad_hat * x_c;
             dgamma[i] += dy_val * x_c * r;
@@ -2914,7 +3373,13 @@ __global__ void __launch_bounds__(((NL + 1) * GT + NS * NM + NN + 2) *
           prev_mean_grad[seq] = static_cast<T_ACC>(ApplyAffineX(map, u_in));
           prev_var_grad[seq] = static_cast<T_ACC>(ApplyAffineY(map, v_in));
         }
-        stats1[s][n][u] = valid ? stats1[s][n][u] / group_size : T_ACC(0);
+        if constexpr (kSurprise) {
+          const T_ACC* const means = reinterpret_cast<const T_ACC*>(
+              stage_bytes(s) + kMeanOffset);
+          stats1[s][n][u] = kMemoryEfficient ? T_ACC(0) : means[n * kTokens + u];
+        } else {
+          stats1[s][n][u] = valid ? stats1[s][n][u] / group_size : T_ACC(0);
+        }
         stats2[s][n][u] = du;
         stats3[s][n][u] = dv;
       }
@@ -3151,8 +3616,9 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
   }
 }
 
-// kMemoryEfficient: x holds y.
-template <typename T, typename T_ACC, int BLOCK_THREADS, bool kMemoryEfficient>
+// kMemoryEfficient: x holds y. kSurprise: see RowwiseInternalGradientsTeamLookbackKernel.
+template <typename T, typename T_ACC, int BLOCK_THREADS, bool kMemoryEfficient,
+          bool kSurprise = false>
 __global__ void RowwiseInternalGradientsLookbackKernel(
     int64_t B, int64_t G, int64_t Dg, int64_t L, float beta1, float beta2,
     float eps, const T* __restrict__ dy, const T* __restrict__ x,
@@ -3160,7 +3626,8 @@ __global__ void RowwiseInternalGradientsLookbackKernel(
     const T_ACC* __restrict__ cummean,
     const T_ACC* __restrict__ cumrstd, const int64_t* __restrict__ count,
     const bool* __restrict__ padding_mask, T_ACC* __restrict__ group_mean,
-    T_ACC* __restrict__ local_u, T_ACC* __restrict__ local_v) {
+    T_ACC* __restrict__ local_u, T_ACC* __restrict__ local_v,
+    const T_ACC* __restrict__ rstd) {
   const int64_t b = blockIdx.x;
   const int64_t g = blockIdx.y;
   const int64_t tid = threadIdx.x;
@@ -3203,7 +3670,8 @@ __global__ void RowwiseInternalGradientsLookbackKernel(
                 : static_cast<float>(x_row[d]);
         const float grad_hat =
             static_cast<float>(dy_row[d]) * static_cast<float>(gamma_row[d]);
-        mean += (x_val - mean) /
+        mean += ((kSurprise && !kMemoryEfficient ? x_val - cummean_t : x_val) -
+                 mean) /
                 static_cast<float>(d + 1);
         db += grad_hat;
         sum_gx += grad_hat * x_val;
@@ -3214,11 +3682,20 @@ __global__ void RowwiseInternalGradientsLookbackKernel(
     float u_t = 0.0f;
     float v_t = 0.0f;
     const int64_t c_t = count[b * L + t];
-    if (!pad && c_t > 0) {
-      LocalGradients(static_cast<float>(cumrstd[idx]), ds, db, c_t, log_beta1,
-                     log_beta2, &u_t, &v_t);
+    if constexpr (kSurprise) {
+      if (!pad && c_t > 0) {
+        SurpriseLocalGradients(static_cast<float>(cumrstd[idx]),
+                               static_cast<float>(rstd[idx]), mean, ds, db,
+                               c_t, log_beta1, &u_t, &v_t);
+      }
+      group_mean[idx] = static_cast<T_ACC>(cummean_t);
+    } else {
+      if (!pad && c_t > 0) {
+        LocalGradients(static_cast<float>(cumrstd[idx]), ds, db, c_t,
+                       log_beta1, log_beta2, &u_t, &v_t);
+      }
+      group_mean[idx] = static_cast<T_ACC>(mean);
     }
-    group_mean[idx] = static_cast<T_ACC>(mean);
     local_u[idx] = static_cast<T_ACC>(u_t);
     local_v[idx] = static_cast<T_ACC>(v_t);
   }
@@ -3226,8 +3703,9 @@ __global__ void RowwiseInternalGradientsLookbackKernel(
 
 // Adds one load of a token to its sums [sum(x), sum(g), sum(g * (x - c))],
 // g = dy * gamma, and to the gamma/beta gradients of its columns. With
-// kMemoryEfficient, x holds y and c is 0.
-template <int VEC, bool kMemoryEfficient, typename T, typename T_ACC>
+// kMemoryEfficient, x holds y and c is 0; kSurprise: sum(x - c) for sum(x).
+template <int VEC, bool kMemoryEfficient, bool kSurprise = false, typename T,
+          typename T_ACC>
 __device__ __forceinline__ void AccumulateInternalGradients(
     const AlignedVector<T, VEC>& x, const AlignedVector<T, VEC>& dy,
     const AlignedVector<T, VEC>& gamma, const AlignedVector<T, VEC>& beta,
@@ -3244,7 +3722,7 @@ __device__ __forceinline__ void AccumulateInternalGradients(
     const T_ACC dy_val = static_cast<T_ACC>(dy.val[k]);
     const T_ACC x_c = x_val - c;
     const T_ACC grad_hat = dy_val * static_cast<T_ACC>(gamma.val[k]);
-    sums[0] += x_val;
+    sums[0] += kSurprise ? x_c : x_val;
     sums[1] += grad_hat;
     sums[2] += grad_hat * x_c;
     dgamma[k] += dy_val * x_c * r;
@@ -3257,9 +3735,10 @@ __device__ __forceinline__ void AccumulateInternalGradients(
 // num_team_ranges apart. Writes the mean of x and the local gradients from
 // ds = sum(g * (x - cummean)) and db = sum(g), g = dy * gamma, forming x - cummean per
 // element. One token at a time; lane k writes the k-th of WIDTH token outputs.
-// kMemoryEfficient: x holds y.
+// kMemoryEfficient: x holds y. kSurprise: cumrstd holds rstd * gain, rstd rstd, and
+// group_mean gets what dx takes from x: c, or 0 if kMemoryEfficient.
 template <typename T, typename T_ACC, int VEC, int ITEMS, int WIDTH,
-          bool kMemoryEfficient>
+          bool kMemoryEfficient, bool kSurprise = false>
 __global__ void __launch_bounds__(TeamBlockSize(WIDTH))
     RowwiseInternalGradientsTeamLookbackKernel(
         int64_t N, int64_t L, int64_t G, int64_t Dg, int64_t num_ranges,
@@ -3271,7 +3750,7 @@ __global__ void __launch_bounds__(TeamBlockSize(WIDTH))
         const bool* __restrict__ padding_mask, T_ACC* __restrict__ group_mean,
         T_ACC* __restrict__ local_u, T_ACC* __restrict__ local_v,
         T_ACC* __restrict__ gamma_grad_partial,
-        T_ACC* __restrict__ beta_grad_partial) {
+        T_ACC* __restrict__ beta_grad_partial, const T_ACC* __restrict__ rstd) {
   constexpr int kOutputTokens = WIDTH == 0 ? 1 : WIDTH;
   __shared__ T_ACC shm[WIDTH == 0 ? 3 * cuda_utils::kWarpSize : 1];
 
@@ -3342,7 +3821,7 @@ __global__ void __launch_bounds__(TeamBlockSize(WIDTH))
             const int64_t v = lane + int64_t(i) * width;
             if (v < num_vecs) {
               const int64_t offset = (cursor.row - x) + v * VEC;
-              AccumulateInternalGradients<VEC, kMemoryEfficient>(
+              AccumulateInternalGradients<VEC, kMemoryEfficient, kSurprise>(
                   *reinterpret_cast<const AlignedVector<T, VEC>*>(x + offset),
                   *reinterpret_cast<const AlignedVector<T, VEC>*>(dy + offset),
                   w[i], bias[i], c, r, eps, sums, dgamma[i], dbeta[i]);
@@ -3365,13 +3844,25 @@ __global__ void __launch_bounds__(TeamBlockSize(WIDTH))
         float u_t = 0.0f;
         float v_t = 0.0f;
         const int64_t c_t = count[tok0 + lane];
-        if (!own_pad && c_t > 0) {
-          LocalGradients(static_cast<float>(own_rstd),
-                         static_cast<float>(own_sums[2]),
-                         static_cast<float>(own_sums[1]), c_t, log_beta1,
-                         log_beta2, &u_t, &v_t);
+        if constexpr (kSurprise) {
+          if (!own_pad && c_t > 0) {
+            SurpriseLocalGradients(
+                static_cast<float>(own_rstd), static_cast<float>(rstd[own_idx]),
+                static_cast<float>(own_sums[0] / group_size),
+                static_cast<float>(own_sums[2]),
+                static_cast<float>(own_sums[1]), c_t, log_beta1, &u_t, &v_t);
+          }
+          group_mean[own_idx] =
+              kMemoryEfficient ? T_ACC(0) : cummean[own_idx];
+        } else {
+          if (!own_pad && c_t > 0) {
+            LocalGradients(static_cast<float>(own_rstd),
+                           static_cast<float>(own_sums[2]),
+                           static_cast<float>(own_sums[1]), c_t, log_beta1,
+                           log_beta2, &u_t, &v_t);
+          }
+          group_mean[own_idx] = own_sums[0] / group_size;
         }
-        group_mean[own_idx] = own_sums[0] / group_size;
         local_u[own_idx] = static_cast<T_ACC>(u_t);
         local_v[own_idx] = static_cast<T_ACC>(v_t);
       }
@@ -3952,7 +4443,8 @@ bool LaunchRowwiseMoments(int64_t N, int64_t L, int64_t G, int64_t Dg,
       N, L, G, Dg, x, padding_mask, group_mean, group_var, cuda_stream);
 }
 
-template <typename T, typename T_ACC, int VEC, bool kMemoryEfficient>
+template <typename T, typename T_ACC, int VEC, bool kMemoryEfficient,
+          bool kSurprise>
 bool LaunchRowwiseInternalGradientsTeams(
     int64_t N, int64_t L, int64_t G, int64_t Dg, float beta1, float beta2,
     float eps, const T* dy, const T* x, const T* gamma, const T* beta,
@@ -3960,7 +4452,7 @@ bool LaunchRowwiseInternalGradientsTeams(
     const bool* padding_mask,
     T_ACC* group_mean, T_ACC* local_u, T_ACC* local_v, T* gamma_grad,
     T* beta_grad, const at::TensorOptions& acc_options,
-    cudaStream_t cuda_stream) {
+    cudaStream_t cuda_stream, const T_ACC* rstd) {
   TeamConfig config;
   if (!MakeTeamConfig(Dg / VEC, 2, &config)) {
     return false;
@@ -3969,7 +4461,7 @@ bool LaunchRowwiseInternalGradientsTeams(
   DispatchTeamConfig<2>(config, [&]<int ITEMS, int WIDTH>() {
     const auto kernel =
         RowwiseInternalGradientsTeamLookbackKernel<T, T_ACC, VEC, ITEMS, WIDTH,
-                                                   kMemoryEfficient>;
+                                                   kMemoryEfficient, kSurprise>;
     // Resident teams iterate over the assigned (range, group) tasks.
     const cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
     int64_t range_size = 0;
@@ -3991,7 +4483,7 @@ bool LaunchRowwiseInternalGradientsTeams(
                        gamma, beta, cummean, cumrstd, count, padding_mask,
                        group_mean, local_u, local_v,
                        gamma_grad_partial.data_ptr<T_ACC>(),
-                       beta_grad_partial.data_ptr<T_ACC>());
+                       beta_grad_partial.data_ptr<T_ACC>(), rstd);
     cuda_utils::LaunchKernel(
         GammaBetaGradReduceLookbackKernel<T, T_ACC>,
         dim3(utils::DivUp(H, cuda_utils::kWarpSize)),
@@ -4003,29 +4495,32 @@ bool LaunchRowwiseInternalGradientsTeams(
 }
 
 // Also computes the gamma/beta gradients. False if a group is too large for
-// the team kernel.
-template <typename T, typename T_ACC, bool kMemoryEfficient>
+// the team kernel. kSurprise: see RowwiseInternalGradientsTeamLookbackKernel.
+template <typename T, typename T_ACC, bool kMemoryEfficient,
+          bool kSurprise = false>
 bool LaunchRowwiseInternalGradients(
     int64_t N, int64_t L, int64_t G, int64_t Dg, float beta1, float beta2,
     float eps, const T* dy, const T* x, const T* gamma, const T* beta,
     const T_ACC* cummean, const T_ACC* cumrstd, const int64_t* count,
     const bool* padding_mask, T_ACC* group_mean, T_ACC* local_u,
     T_ACC* local_v, T* gamma_grad, T* beta_grad,
-    const at::TensorOptions& acc_options, cudaStream_t cuda_stream) {
+    const at::TensorOptions& acc_options, cudaStream_t cuda_stream,
+    const T_ACC* rstd = nullptr) {
   constexpr int kMaxVec = 16 / sizeof(T);
   const int vec = kMemoryEfficient ? VectorSize<T>(Dg, {dy, x, gamma, beta})
                                    : VectorSize<T>(Dg, {dy, x, gamma});
   if (vec == kMaxVec) {
     return LaunchRowwiseInternalGradientsTeams<T, T_ACC, kMaxVec,
-                                               kMemoryEfficient>(
+                                               kMemoryEfficient, kSurprise>(
         N, L, G, Dg, beta1, beta2, eps, dy, x, gamma, beta, cummean, cumrstd,
         count, padding_mask, group_mean, local_u, local_v, gamma_grad,
-        beta_grad, acc_options, cuda_stream);
+        beta_grad, acc_options, cuda_stream, rstd);
   }
-  return LaunchRowwiseInternalGradientsTeams<T, T_ACC, 1, kMemoryEfficient>(
+  return LaunchRowwiseInternalGradientsTeams<T, T_ACC, 1, kMemoryEfficient,
+                                             kSurprise>(
       N, L, G, Dg, beta1, beta2, eps, dy, x, gamma, beta, cummean, cumrstd,
       count, padding_mask, group_mean, local_u, local_v, gamma_grad,
-      beta_grad, acc_options, cuda_stream);
+      beta_grad, acc_options, cuda_stream, rstd);
 }
 
 // Grid, block and token tile of the elementwise kernels, which keep
@@ -4195,8 +4690,9 @@ void DispatchFusedLoads(int64_t w, Launch&& launch) {
   }
 }
 
-// False if the groups do not suit the fused forward.
-template <typename T, typename T_ACC>
+// False if the groups do not suit the fused forward. kSurprise: the surprise
+// norm with control, rstd to rstd_out; see the kernel.
+template <typename T, typename T_ACC, bool kSurprise = false>
 bool LaunchFusedFwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* x,
                     const bool* bos_mask, const bool* padding_mask,
                     const int64_t* prev_count, const T_ACC* prev_mean,
@@ -4204,7 +4700,8 @@ bool LaunchFusedFwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* x,
                     float beta1, float beta2, float eps, T* y,
                     T_ACC* mean_out, T_ACC* var_out, T_ACC* cummean,
                     T_ACC* cumrstd, const at::TensorOptions& options,
-                    cudaStream_t cuda_stream) {
+                    cudaStream_t cuda_stream, float control = 0.0f,
+                    T_ACC* rstd_out = nullptr) {
   constexpr int kMaxVec = 16 / sizeof(T);
   if (VectorSize<T>(Dg, {x, gamma, beta, y}) != kMaxVec ||
       at::cuda::getCurrentDeviceProperties()->major < 8) {
@@ -4215,14 +4712,21 @@ bool LaunchFusedFwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* x,
     return false;
   }
   const int64_t num_chunks = utils::DivUp(L, int64_t(cuda_utils::kWarpSize));
+  using Value = std::conditional_t<kSurprise, EmaState, DecayState>;
   torch::Tensor temp;
-  const ScanTiles<DecayState> tiles =
-      MakeScanTiles<DecayState>(B * G * num_chunks, options, cuda_stream, &temp);
+  torch::Tensor temp2;
+  const ScanTiles<Value> tiles =
+      MakeScanTiles<Value>(B * G * num_chunks, options, cuda_stream, &temp);
+  const ScanTiles<EmaState> tiles2 =
+      kSurprise ? MakeScanTiles<EmaState>(B * G * num_chunks, options,
+                                          cuda_stream, &temp2)
+                : ScanTiles<EmaState>{};
   const auto launch = [&]<int kW, int GT>() {
     const int64_t num_tiles = num_chunks * B * (G / GT);
     const auto kernel =
         GroupTimestepDecayNormLookbackFusedFwdKernel<T, T_ACC, kMaxVec, kW, GT,
-                                                     kFusedFwdThreads(kW)>;
+                                                     kFusedFwdThreads(kW),
+                                                     kSurprise>;
     constexpr int kThreads =
         GT * cuda_utils::kWarpSize * kFusedFwdThreads(kW);
     // Two tiles of kWarpSize timesteps for GT groups.
@@ -4240,7 +4744,7 @@ bool LaunchFusedFwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* x,
         kernel, dim3(num_blocks), dim3(kThreads), kShmSize, cuda_stream, B, L,
         G, num_chunks, num_tiles, x, bos_mask, padding_mask, prev_count,
         prev_mean, prev_var, gamma, beta, beta1, beta2, eps, tiles, y,
-        mean_out, var_out, cummean, cumrstd);
+        mean_out, var_out, cummean, cumrstd, tiles2, control, rstd_out);
   };
   const auto dispatch = [&]<int GT>() {
     DispatchFusedLoads(
@@ -4255,10 +4759,11 @@ bool LaunchFusedFwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* x,
 }
 
 // TMA forward uses kTmaFwdWarps moment and normalizing warps (fewer for small groups),
-// kTmaFwdLookBacks look-back sets, and kTmaStageBytes total staging memory.
-// Larger tiles use 8 stages.
+// kTmaFwdLookBacks look-back sets (kTmaFwdSurpriseLookBacks for the surprise norm), and
+// kTmaStageBytes total staging memory. Larger tiles use 8 stages.
 constexpr int kTmaFwdWarps = 4;
 constexpr int kTmaFwdLookBacks = 2;
+constexpr int kTmaFwdSurpriseLookBacks = 4;
 constexpr int kTmaStageBytes = 64 * 1024;
 constexpr int TmaStages(int tile_bytes) {
   const int stages = kTmaStageBytes / tile_bytes;
@@ -4338,14 +4843,16 @@ CUtensorMap MakeTensorMap2d(const T* data, int64_t outer, int64_t inner,
 }
 
 // False if the GPU, the groups or padding do not suit the TMA forward.
-template <typename T, typename T_ACC>
+// kSurprise: see LaunchFusedFwd.
+template <typename T, typename T_ACC, bool kSurprise = false>
 bool LaunchTmaFwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* x,
                   const bool* bos_mask, const bool* padding_mask,
                   const int64_t* prev_count, const T_ACC* prev_mean,
                   const T_ACC* prev_var, const T* gamma, const T* beta,
                   float beta1, float beta2, float eps, T* y, T_ACC* mean_out,
                   T_ACC* var_out, T_ACC* cummean, T_ACC* cumrstd,
-                  const at::TensorOptions& options, cudaStream_t cuda_stream) {
+                  const at::TensorOptions& options, cudaStream_t cuda_stream,
+                  float control = 0.0f, T_ACC* rstd_out = nullptr) {
   constexpr int kMaxVec = 16 / sizeof(T);
   if (at::cuda::getCurrentDeviceProperties()->major < 9 ||
       padding_mask != nullptr ||
@@ -4364,9 +4871,15 @@ bool LaunchTmaFwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* x,
       L > INT32_MAX || B > INT32_MAX || G * Dg > INT32_MAX) {
     return false;
   }
+  using Value = std::conditional_t<kSurprise, EmaState, DecayState>;
   torch::Tensor temp;
-  const ScanTiles<DecayState> tiles =
-      MakeScanTiles<DecayState>(B * G * num_chunks, options, cuda_stream, &temp);
+  torch::Tensor temp2;
+  const ScanTiles<Value> tiles =
+      MakeScanTiles<Value>(B * G * num_chunks, options, cuda_stream, &temp);
+  const ScanTiles<EmaState> tiles2 =
+      kSurprise ? MakeScanTiles<EmaState>(B * G * num_chunks, options,
+                                          cuda_stream, &temp2)
+                : ScanTiles<EmaState>{};
   const CUtensorMap x_map = MakeTensorMap(x, B, L, G * Dg, GT * Dg,
                                          KC * cuda_utils::kWarpSize);
   // The bos flags of the tiles by TMA too, if their rows of [B, L] are
@@ -4378,7 +4891,7 @@ bool LaunchTmaFwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* x,
               : x_map;
   const auto launch = [&]<int kW, int GT, int KC>() {
     constexpr int NW = TmaWarps(kTmaFwdWarps, GT * kW);
-    constexpr int NL = kTmaFwdLookBacks;
+    constexpr int NL = kSurprise ? kTmaFwdSurpriseLookBacks : kTmaFwdLookBacks;
     constexpr int kStageBytes =
         TmaFwdStageBytes(KC * cuda_utils::kWarpSize, GT * kW * 16);
     constexpr int S = TmaStages(kStageBytes);
@@ -4386,7 +4899,8 @@ bool LaunchTmaFwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* x,
         utils::DivUp(num_chunks, int64_t(KC)) * B * (G / GT);
     const auto kernel =
         GroupTimestepDecayNormLookbackTmaFwdKernel<T, T_ACC, kMaxVec, kW, GT,
-                                                   KC, NL, NW, NW, S>;
+                                                   KC, NL, NW, NW, S,
+                                                   kSurprise>;
     constexpr int kThreads =
         ((KC + NL) * GT + 2 * NW + 2) * cuda_utils::kWarpSize;
     constexpr int64_t kShmSize = S * kStageBytes;
@@ -4403,7 +4917,8 @@ bool LaunchTmaFwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* x,
         kernel, dim3(num_blocks), dim3(kThreads), kShmSize, cuda_stream, B, L,
         G, num_chunks, num_tiles, x_map, bos_map, bos_tma, bos_mask,
         prev_count, prev_mean, prev_var, gamma, beta, beta1, beta2, eps,
-        tiles, y, mean_out, var_out, cummean, cumrstd);
+        tiles, y, mean_out, var_out, cummean, cumrstd, tiles2, control,
+        rstd_out);
   };
   DispatchFusedLoads(W, [&]<int kW>() {
     launch.template operator()<kW, 1, (kW <= 8 ? 2 : 1)>();
@@ -4426,7 +4941,9 @@ constexpr int TmaBwdStages(int stage_bytes) {
 
 // False if the GPU, the groups, padding or the sequence length do not suit the
 // TMA backward. Also computes the gamma/beta gradients.
-template <typename T, typename T_ACC, bool kMemoryEfficient>
+// kSurprise: see LaunchFusedBwd.
+template <typename T, typename T_ACC, bool kMemoryEfficient,
+          bool kSurprise = false>
 bool LaunchTmaBwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* dy,
                   const T* x, const T* gamma, const T* beta,
                   const T_ACC* cummean, const T_ACC* cumrstd,
@@ -4435,7 +4952,8 @@ bool LaunchTmaBwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* dy,
                   const T_ACC* var_grad, float beta1, float beta2, float eps,
                   T* dx, T_ACC* prev_mean_grad, T_ACC* prev_var_grad,
                   T* gamma_grad, T* beta_grad,
-                  const at::TensorOptions& options, cudaStream_t cuda_stream) {
+                  const at::TensorOptions& options, cudaStream_t cuda_stream,
+                  const T_ACC* rstd = nullptr) {
   constexpr int kMaxVec = 16 / sizeof(T);
   const auto aligned = [](const void* ptr) {
     return reinterpret_cast<std::uintptr_t>(ptr) % 16 == 0;
@@ -4445,7 +4963,7 @@ bool LaunchTmaBwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* dy,
                       : VectorSize<T>(Dg, {dy, x, gamma, dx});
   if (at::cuda::getCurrentDeviceProperties()->major < 9 ||
       padding_mask != nullptr || vec != kMaxVec || !aligned(cummean) ||
-      !aligned(cumrstd) || !aligned(count)) {
+      !aligned(cumrstd) || !aligned(count) || (kSurprise && !aligned(rstd))) {
     return false;
   }
   const int64_t W = Dg / kMaxVec;
@@ -4475,6 +4993,9 @@ bool LaunchTmaBwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* dy,
       MakeTensorMap2d(cumrstd, B * G, L, GT, cuda_utils::kWarpSize);
   const CUtensorMap count_map =
       MakeTensorMap2d(count, B, L, 1, cuda_utils::kWarpSize);
+  const CUtensorMap rstd_map =
+      kSurprise ? MakeTensorMap2d(rstd, B * G, L, GT, cuda_utils::kWarpSize)
+                : cumrstd_map;
   const auto launch = [&]<int kW, int kGT>() {
     constexpr int NM = kGT * kFusedBwdThreads(kW);
     constexpr int NN = TmaWarps(kTmaBwdWarps, kGT * kW);
@@ -4486,13 +5007,14 @@ bool LaunchTmaBwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* dy,
          2 * kGT * cuda_utils::kWarpSize * int(sizeof(T_ACC)) +
          cuda_utils::kWarpSize * int(sizeof(int64_t)) +
          (kMemoryEfficient ? 2 : 1) * kGT * kW * 16 + 127) /
-        128 * 128;
+            128 * 128 +
+        (kSurprise ? kGT * cuda_utils::kWarpSize * int(sizeof(T_ACC)) : 0);
     constexpr int S = TmaBwdStages(kStageBytes);
     const int64_t num_tiles = num_chunks * B * (G / kGT);
     const auto kernel =
         GroupTimestepDecayNormLookbackTmaBwdKernel<T, T_ACC, kMaxVec, kW, kGT,
                                                    NL, NS, NM, NN, S,
-                                                   kMemoryEfficient>;
+                                                   kMemoryEfficient, kSurprise>;
     constexpr int kThreads =
         ((NL + 1) * kGT + NS * NM + NN + 2) * cuda_utils::kWarpSize;
     constexpr int64_t kShmSize = int64_t(S) * kStageBytes;
@@ -4508,7 +5030,8 @@ bool LaunchTmaBwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* dy,
     cuda_utils::LaunchKernel(
         kernel, dim3(num_blocks), dim3(kThreads), kShmSize, cuda_stream, B, L,
         G, num_chunks, num_tiles, x_map, dy_map, cummean_map, cumrstd_map,
-        count_map, gamma, beta, bos_mask, mean_grad, var_grad, beta1, beta2,
+        count_map, rstd_map, gamma, beta, bos_mask, mean_grad, var_grad, beta1,
+        beta2,
         eps, tiles, dx, prev_mean_grad, prev_var_grad,
         gamma_grad_partial.data_ptr<T_ACC>(),
         beta_grad_partial.data_ptr<T_ACC>());
@@ -4536,7 +5059,8 @@ bool LaunchTmaBwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* dy,
 
 // False if the groups do not suit the fused backward. Also computes the
 // gamma/beta gradients.
-template <typename T, typename T_ACC, bool kMemoryEfficient>
+template <typename T, typename T_ACC, bool kMemoryEfficient,
+          bool kSurprise = false>
 bool LaunchFusedBwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* dy,
                     const T* x, const T* gamma, const T* beta,
                     const T_ACC* cummean, const T_ACC* cumrstd,
@@ -4546,7 +5070,7 @@ bool LaunchFusedBwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* dy,
                     T* dx, T_ACC* prev_mean_grad, T_ACC* prev_var_grad,
                     T* gamma_grad, T* beta_grad,
                     const at::TensorOptions& options,
-                    cudaStream_t cuda_stream) {
+                    cudaStream_t cuda_stream, const T_ACC* rstd = nullptr) {
   constexpr int kMaxVec = 16 / sizeof(T);
   const int vec = kMemoryEfficient
                       ? VectorSize<T>(Dg, {dy, x, gamma, beta, dx})
@@ -4572,7 +5096,8 @@ bool LaunchFusedBwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* dy,
     const auto kernel =
         GroupTimestepDecayNormLookbackFusedBwdKernel<T, T_ACC, kMaxVec, kW, GT,
                                                      kFusedBwdThreads(kW),
-                                                     kMemoryEfficient>;
+                                                     kMemoryEfficient,
+                                                     kSurprise>;
     constexpr int kThreads =
         GT * cuda_utils::kWarpSize * kFusedBwdThreads(kW);
     // x and dy of two tiles of kWarpSize timesteps for GT groups.
@@ -4591,7 +5116,7 @@ bool LaunchFusedBwd(int64_t B, int64_t L, int64_t G, int64_t Dg, const T* dy,
         G, num_chunks, num_tiles, dy, x, gamma, beta, cummean, cumrstd, count,
         bos_mask, padding_mask, mean_grad, var_grad, beta1, beta2, eps, tiles,
         dx, prev_mean_grad, prev_var_grad, gamma_grad_partial.data_ptr<T_ACC>(),
-        beta_grad_partial.data_ptr<T_ACC>());
+        beta_grad_partial.data_ptr<T_ACC>(), rstd);
   };
   const auto dispatch = [&]<int GT>() {
     DispatchFusedLoads(
@@ -4681,6 +5206,59 @@ void LaunchBwdScan(int64_t B, int64_t L, int64_t G, const bool* bos_mask,
         prev_var_grad};
     LaunchDecoupledScan<kLookbackScanBlockSize, kLookbackScanItems>(
         problem, num_items, options, cuda_stream);
+  });
+}
+
+// The two forward scans of the surprise norm; log_rms is [B, G, L] scratch.
+template <typename T_ACC>
+void LaunchSurpriseFwdScans(
+    int64_t B, int64_t L, int64_t G, const bool* bos_mask,
+    const bool* padding_mask, const int64_t* prev_count,
+    const T_ACC* prev_mean, const T_ACC* prev_log_rms,
+    const T_ACC* group_mean, const T_ACC* group_var, float beta1, float beta2,
+    float eps, float control, T_ACC* mean_out, T_ACC* log_rms_out,
+    T_ACC* cummean, T_ACC* cumscale, T_ACC* rstd, T_ACC* log_rms,
+    const at::TensorOptions& options, cudaStream_t cuda_stream) {
+  const int64_t num_items = B * G * L;
+  DispatchIndexType(num_items, [&]<typename IndexT>() {
+    using Divider = at::cuda::detail::IntDivider<IndexT>;
+    const SurpriseScanProblem<T_ACC, IndexT, false> first{
+        static_cast<IndexT>(num_items),
+        Divider(static_cast<IndexT>(L)),
+        Divider(static_cast<IndexT>(G)),
+        bos_mask,
+        padding_mask,
+        prev_count,
+        prev_mean,
+        group_mean,
+        group_var,
+        beta1,
+        eps,
+        control,
+        cummean,
+        rstd,
+        log_rms,
+        cumscale,
+        mean_out};
+    LaunchDecoupledScan<kLookbackScanBlockSize, kLookbackScanItems>(
+        first, num_items, options, cuda_stream);
+    SurpriseScanProblem<T_ACC, IndexT, true> second{};
+    second.num_items = first.num_items;
+    second.L_div = first.L_div;
+    second.G_div = first.G_div;
+    second.bos_mask = bos_mask;
+    second.padding_mask = padding_mask;
+    second.prev_count = prev_count;
+    second.prev_value = prev_log_rms;
+    second.beta = beta2;
+    second.eps = eps;
+    second.control = control;
+    second.rstd = rstd;
+    second.log_rms = log_rms;
+    second.cumscale = cumscale;
+    second.value_out = log_rms_out;
+    LaunchDecoupledScan<kLookbackScanBlockSize, kLookbackScanItems>(
+        second, num_items, options, cuda_stream);
   });
 }
 
@@ -4880,7 +5458,8 @@ void GroupTimestepDecayNormLookbackCUDABwdImpl(
         dim3(B, G), dim3(kLookbackBwdBlockSize), 0, cuda_stream, B, G, Dg, L,
         beta1_f, beta2_f, eps_f, y_grad_data, x_data, gamma_data, beta_data,
         cummean_data, cumrstd_data, count_array_data, padding_mask_data,
-        group_mean_data, local_u_data, local_v_data);
+        group_mean_data, local_u_data, local_v_data,
+        static_cast<const T_ACC*>(nullptr));
   }
   LaunchBwdScan<T_ACC>(B, L, G, bos_mask_data, padding_mask_data,
                        mean_grad_data, var_grad_data, local_u_data,
@@ -4911,6 +5490,215 @@ void GroupTimestepDecayNormLookbackCUDABwdImpl(
   }
 }
 
+
+// The surprise norm, see SurpriseStatsOf. log_rms holds the running mean of e.
+template <typename T>
+void GroupTimestepDecayNormSurpriseCUDAFwdImpl(
+    const torch::Tensor& x, const torch::Tensor& bos_mask,
+    const torch::Tensor& prev_count, const torch::Tensor& prev_mean,
+    const torch::Tensor& prev_log_rms, const torch::Tensor& gamma,
+    const torch::Tensor& beta, const torch::Tensor& padding_mask,
+    int64_t num_groups, double beta1, double beta2, double control,
+    double eps, torch::Tensor& y, torch::Tensor& count, torch::Tensor& mean,
+    torch::Tensor& log_rms, torch::Tensor& cummean, torch::Tensor& cumscale,
+    torch::Tensor& cumrstd) {
+  using T_ACC = at::acc_type<T, true>;
+
+  const int64_t B = x.size(0);
+  const int64_t L = x.size(1);
+  const int64_t H = x.size(2);
+  const int64_t G = num_groups;
+  const int64_t Dg = H / G;
+
+  const T* x_data = x.data_ptr<T>();
+  const bool* bos_mask_data = bos_mask.defined() ? bos_mask.data_ptr<bool>() : nullptr;
+  const int64_t* prev_count_data = prev_count.data_ptr<int64_t>();
+  const T_ACC* prev_mean_data = prev_mean.data_ptr<T_ACC>();
+  const T_ACC* prev_log_rms_data = prev_log_rms.data_ptr<T_ACC>();
+  const T* gamma_data = gamma.data_ptr<T>();
+  const T* beta_data = beta.data_ptr<T>();
+  const bool* padding_mask_data =
+      padding_mask.defined() ? padding_mask.data_ptr<bool>() : nullptr;
+
+  T* y_data = y.data_ptr<T>();
+  int64_t* count_data = count.data_ptr<int64_t>();
+  T_ACC* mean_data = mean.data_ptr<T_ACC>();
+  T_ACC* log_rms_data = log_rms.data_ptr<T_ACC>();
+  T_ACC* cummean_data = cummean.data_ptr<T_ACC>();
+  T_ACC* cumscale_data = cumscale.data_ptr<T_ACC>();
+  T_ACC* cumrstd_data = cumrstd.data_ptr<T_ACC>();
+
+  at::cuda::OptionalCUDAGuard guard(at::device_of(x));
+  cudaStream_t cuda_stream = at::cuda::getCurrentCUDAStream();
+  const float beta1_f = static_cast<float>(beta1);
+  const float beta2_f = static_cast<float>(beta2);
+  const float eps_f = static_cast<float>(eps);
+  const float control_f = static_cast<float>(control);
+
+  LaunchCount<false>(B, L, bos_mask_data, padding_mask_data, prev_count_data,
+                     count_data, cuda_stream);
+  if (LaunchTmaFwd<T, T_ACC, true>(
+          B, L, G, Dg, x_data, bos_mask_data, padding_mask_data,
+          prev_count_data, prev_mean_data, prev_log_rms_data, gamma_data,
+          beta_data, beta1_f, beta2_f, eps_f, y_data, mean_data, log_rms_data,
+          cummean_data, cumscale_data, cummean.options(), cuda_stream,
+          control_f, cumrstd_data) ||
+      LaunchFusedFwd<T, T_ACC, true>(
+          B, L, G, Dg, x_data, bos_mask_data, padding_mask_data,
+          prev_count_data, prev_mean_data, prev_log_rms_data, gamma_data,
+          beta_data, beta1_f, beta2_f, eps_f, y_data, mean_data, log_rms_data,
+          cummean_data, cumscale_data, cummean.options(), cuda_stream,
+          control_f, cumrstd_data)) {
+    return;
+  }
+  // The moments of each (timestep, group) and e, [B, G, L].
+  const torch::Tensor group_mean = torch::empty_like(cummean);
+  const torch::Tensor group_var = torch::empty_like(cummean);
+  const torch::Tensor group_log_rms = torch::empty_like(cummean);
+  T_ACC* group_mean_data = group_mean.data_ptr<T_ACC>();
+  T_ACC* group_var_data = group_var.data_ptr<T_ACC>();
+  if (!LaunchRowwiseMoments<T, T_ACC>(B * L, L, G, Dg, x_data,
+                                      padding_mask_data, group_mean_data,
+                                      group_var_data, cuda_stream)) {
+    cuda_utils::LaunchKernel(
+        RowwiseMomentsLookbackKernel<T, T_ACC, kLookbackMomentBlockSize>,
+        dim3(B * L, G), dim3(kLookbackMomentBlockSize), 0, cuda_stream, G, Dg,
+        L, x_data, padding_mask_data, group_mean_data, group_var_data);
+  }
+  LaunchSurpriseFwdScans<T_ACC>(
+      B, L, G, bos_mask_data, padding_mask_data, prev_count_data,
+      prev_mean_data, prev_log_rms_data, group_mean_data, group_var_data,
+      beta1_f, beta2_f, eps_f, control_f, mean_data, log_rms_data,
+      cummean_data, cumscale_data, cumrstd_data,
+      group_log_rms.data_ptr<T_ACC>(), cummean.options(), cuda_stream);
+  LaunchApplyFwd<T, T_ACC>(B, L, G, Dg, x_data, cummean_data, cumscale_data,
+                           gamma_data, beta_data, padding_mask_data, y_data,
+                           cuda_stream);
+}
+
+// kMemoryEfficient: x holds y. The lookback backward with beta2 0, scanning only
+// the running mean.
+template <typename T, bool kMemoryEfficient>
+void GroupTimestepDecayNormSurpriseCUDABwdImpl(
+    const torch::Tensor& y_grad, const torch::Tensor& mean_grad,
+    const torch::Tensor& x, const torch::Tensor& prev_count,
+    const torch::Tensor& bos_mask, const torch::Tensor& cummean,
+    const torch::Tensor& cumscale, const torch::Tensor& cumrstd,
+    const torch::Tensor& gamma, const torch::Tensor& beta,
+    const torch::Tensor& padding_mask, torch::Tensor& count_array,
+    int64_t num_groups, double beta1, double eps, torch::Tensor& x_grad,
+    torch::Tensor& prev_mean_grad, torch::Tensor& gamma_grad,
+    torch::Tensor& beta_grad) {
+  using T_ACC = at::acc_type<T, true>;
+
+  const int64_t B = x.size(0);
+  const int64_t L = x.size(1);
+  const int64_t H = x.size(2);
+  const int64_t G = num_groups;
+  const int64_t Dg = H / G;
+
+  const T* y_grad_data = y_grad.data_ptr<T>();
+  const T_ACC* mean_grad_data = mean_grad.data_ptr<T_ACC>();
+  const T* x_data = x.data_ptr<T>();
+  const int64_t* prev_count_data = prev_count.data_ptr<int64_t>();
+  const bool* bos_mask_data = bos_mask.defined() ? bos_mask.data_ptr<bool>() : nullptr;
+  const T_ACC* cummean_data = cummean.data_ptr<T_ACC>();
+  const T_ACC* cumscale_data = cumscale.data_ptr<T_ACC>();
+  const T_ACC* cumrstd_data = cumrstd.data_ptr<T_ACC>();
+  const T* gamma_data = gamma.data_ptr<T>();
+  const T* beta_data = beta.data_ptr<T>();
+  const bool* padding_mask_data =
+      padding_mask.defined() ? padding_mask.data_ptr<bool>() : nullptr;
+
+  T* x_grad_data = x_grad.data_ptr<T>();
+  T_ACC* prev_mean_grad_data = prev_mean_grad.data_ptr<T_ACC>();
+  T* gamma_grad_data = gamma_grad.data_ptr<T>();
+  T* beta_grad_data = beta_grad.data_ptr<T>();
+  int64_t* count_array_data = count_array.data_ptr<int64_t>();
+  // The variance terms of the lookback backward, unused.
+  const torch::Tensor var_grad = torch::zeros_like(mean_grad);
+  const torch::Tensor prev_var_grad = torch::empty_like(mean_grad);
+  const T_ACC* var_grad_data = var_grad.data_ptr<T_ACC>();
+  T_ACC* prev_var_grad_data = prev_var_grad.data_ptr<T_ACC>();
+
+  at::cuda::OptionalCUDAGuard guard(at::device_of(x));
+  cudaStream_t cuda_stream = at::cuda::getCurrentCUDAStream();
+
+  const float beta1_f = static_cast<float>(beta1);
+  const float eps_f = static_cast<float>(eps);
+  LaunchCount<true>(B, L, bos_mask_data, padding_mask_data, prev_count_data,
+                    count_array_data, cuda_stream);
+  if (LaunchTmaBwd<T, T_ACC, kMemoryEfficient, true>(
+          B, L, G, Dg, y_grad_data, x_data, gamma_data, beta_data,
+          cummean_data, cumscale_data, count_array_data, bos_mask_data,
+          padding_mask_data, mean_grad_data, var_grad_data, beta1_f, 0.0f,
+          eps_f, x_grad_data, prev_mean_grad_data, prev_var_grad_data,
+          gamma_grad_data, beta_grad_data, cumscale.options(), cuda_stream,
+          cumrstd_data) ||
+      LaunchFusedBwd<T, T_ACC, kMemoryEfficient, true>(
+          B, L, G, Dg, y_grad_data, x_data, gamma_data, beta_data,
+          cummean_data, cumscale_data, count_array_data, bos_mask_data,
+          padding_mask_data, mean_grad_data, var_grad_data, beta1_f, 0.0f,
+          eps_f, x_grad_data, prev_mean_grad_data, prev_var_grad_data,
+          gamma_grad_data, beta_grad_data, cumscale.options(), cuda_stream,
+          cumrstd_data)) {
+    return;
+  }
+  // What dx takes from x, the local gradients and their scan, [B, G, L].
+  const torch::Tensor group_mean = torch::empty_like(cumscale);
+  const torch::Tensor local_u = torch::empty_like(cumscale);
+  const torch::Tensor local_v = torch::empty_like(cumscale);
+  const torch::Tensor du = torch::empty_like(cumscale);
+  const torch::Tensor dv = torch::empty_like(cumscale);
+  T_ACC* group_mean_data = group_mean.data_ptr<T_ACC>();
+  T_ACC* local_u_data = local_u.data_ptr<T_ACC>();
+  T_ACC* local_v_data = local_v.data_ptr<T_ACC>();
+  T_ACC* du_data = du.data_ptr<T_ACC>();
+  T_ACC* dv_data = dv.data_ptr<T_ACC>();
+  const bool param_grads_done =
+      LaunchRowwiseInternalGradients<T, T_ACC, kMemoryEfficient, true>(
+          B * L, L, G, Dg, beta1_f, 0.0f, eps_f, y_grad_data, x_data,
+          gamma_data, beta_data, cummean_data, cumscale_data, count_array_data,
+          padding_mask_data, group_mean_data, local_u_data, local_v_data,
+          gamma_grad_data, beta_grad_data, group_mean.options(), cuda_stream,
+          cumrstd_data);
+  if (!param_grads_done) {
+    cuda_utils::LaunchKernel(
+        RowwiseInternalGradientsLookbackKernel<T, T_ACC, kLookbackBwdBlockSize,
+                                               kMemoryEfficient, true>,
+        dim3(B, G), dim3(kLookbackBwdBlockSize), 0, cuda_stream, B, G, Dg, L,
+        beta1_f, 0.0f, eps_f, y_grad_data, x_data, gamma_data, beta_data,
+        cummean_data, cumscale_data, count_array_data, padding_mask_data,
+        group_mean_data, local_u_data, local_v_data, cumrstd_data);
+  }
+  LaunchBwdScan<T_ACC>(B, L, G, bos_mask_data, padding_mask_data,
+                       mean_grad_data, var_grad_data, local_u_data,
+                       local_v_data, beta1_f, 0.0f, prev_mean_grad_data,
+                       prev_var_grad_data, du_data, dv_data,
+                       group_mean.options(), cuda_stream);
+  LaunchBwd<T, T_ACC, kMemoryEfficient>(
+      B, L, G, Dg, y_grad_data, x_data, group_mean_data, cumscale_data,
+      gamma_data, beta_data, eps_f, padding_mask_data, du_data, dv_data,
+      x_grad_data, cuda_stream);
+  if (!param_grads_done && L < cuda_utils::kColwiseThreshold) {
+    const int64_t param_blocks =
+        utils::DivUp(H, int64_t(kParamGradBlockSize));
+    GroupGammaBetaLookbackBwdSmallKernel<T, T_ACC, kMemoryEfficient>
+        <<<param_blocks, kParamGradBlockSize, 0, cuda_stream>>>(
+            B, L, H, G, Dg, y_grad_data, x_data, cummean_data, cumscale_data,
+            gamma_data, beta_data, eps_f, padding_mask_data, gamma_grad_data,
+            beta_grad_data);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  } else if (!param_grads_done) {
+    const int64_t param_blocks = utils::DivUp(H, int64_t(cuda_utils::kWarpSize));
+    GroupGammaBetaLookbackBwdLargeKernel<T, T_ACC, kMemoryEfficient>
+        <<<param_blocks, dim3(cuda_utils::kWarpSize, cuda_utils::kWarpSize), 0,
+           cuda_stream>>>(B, L, H, G, Dg, y_grad_data, x_data, cummean_data,
+                          cumscale_data, gamma_data, beta_data, eps_f,
+                          padding_mask_data, gamma_grad_data, beta_grad_data);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
 
 }  // namespace
 
@@ -5046,6 +5834,118 @@ GroupTimestepDecayNormLookbackCUDABwd(
 
   return std::make_tuple(x_grad, prev_mean_grad, prev_var_grad, gamma_grad,
                          beta_grad);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
+           torch::Tensor, torch::Tensor, torch::Tensor>
+GroupTimestepDecayNormSurpriseCUDAFwd(
+    const torch::Tensor& x, const c10::optional<torch::Tensor>& bos_mask,
+    const torch::Tensor& prev_count, const torch::Tensor& prev_mean,
+    const torch::Tensor& prev_log_rms, const torch::Tensor& gamma,
+    const torch::Tensor& beta, const c10::optional<torch::Tensor>& padding_mask,
+    int64_t num_groups, double beta1, double beta2, double control,
+    double eps) {
+  CheckTimestepDecayNormLookbackFwdInputs(
+      x, bos_mask, prev_count, prev_mean, prev_log_rms, gamma, beta,
+      padding_mask, num_groups, beta1, beta2, eps);
+  TORCH_CHECK(std::isfinite(control), "control must be finite, but got ",
+              control);
+
+  const int64_t B = x.size(0);
+  const int64_t L = x.size(1);
+
+  c10::MaybeOwned<torch::Tensor> bos_mask_maybe_owned =
+      at::borrow_from_optional_tensor(bos_mask);
+  c10::MaybeOwned<torch::Tensor> padding_mask_maybe_owned =
+      at::borrow_from_optional_tensor(padding_mask);
+
+  torch::Tensor y =
+      torch::empty_like(x, x.options().memory_format(at::MemoryFormat::Contiguous));
+  torch::Tensor count = torch::empty_like(
+      prev_count, prev_count.options().memory_format(at::MemoryFormat::Contiguous));
+  const auto acc_type = at::toAccumulateType(x.scalar_type(), true);
+  const torch::Tensor prev_mean_acc = prev_mean.to(acc_type).contiguous();
+  const torch::Tensor prev_log_rms_acc = prev_log_rms.to(acc_type).contiguous();
+  torch::Tensor mean = torch::empty_like(prev_mean_acc);
+  torch::Tensor log_rms = torch::empty_like(prev_log_rms_acc);
+  const auto stat_options = x.options().dtype(acc_type).memory_format(
+      at::MemoryFormat::Contiguous);
+  torch::Tensor cummean = torch::empty({B, num_groups, L}, stat_options);
+  torch::Tensor cumscale = torch::empty({B, num_groups, L}, stat_options);
+  torch::Tensor cumrstd = torch::empty({B, num_groups, L}, stat_options);
+
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf, at::kBFloat16, x.scalar_type(),
+      "GroupTimestepDecayNormSurpriseCUDAFwd", [&]() {
+        GroupTimestepDecayNormSurpriseCUDAFwdImpl<scalar_t>(
+            *(x.expect_contiguous()),
+            *(bos_mask_maybe_owned->expect_contiguous()),
+            *(prev_count.expect_contiguous()), prev_mean_acc,
+            prev_log_rms_acc, *(gamma.expect_contiguous()),
+            *(beta.expect_contiguous()),
+            *(padding_mask_maybe_owned->expect_contiguous()), num_groups,
+            beta1, beta2, control, eps, y, count, mean, log_rms, cummean,
+            cumscale, cumrstd);
+      });
+
+  return std::make_tuple(y, count, mean, log_rms, cummean, cumscale, cumrstd);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+GroupTimestepDecayNormSurpriseCUDABwd(
+    const torch::Tensor& y_grad, const torch::Tensor& mean_grad,
+    const torch::Tensor& x_or_y, const torch::Tensor& prev_count,
+    const c10::optional<torch::Tensor>& bos_mask, const torch::Tensor& cummean,
+    const torch::Tensor& cumscale, const torch::Tensor& cumrstd,
+    const torch::Tensor& gamma, const torch::Tensor& beta,
+    const c10::optional<torch::Tensor>& padding_mask, int64_t num_groups,
+    double beta1, double eps, bool memory_efficient) {
+  CheckTimestepDecayNormLookbackBwdInputs(
+      y_grad, mean_grad, mean_grad, x_or_y, prev_count, bos_mask, cummean,
+      cumscale, gamma, beta, padding_mask, num_groups, beta1, 0.0, eps);
+  TORCH_CHECK(cumrstd.sizes() == cumscale.sizes(),
+              "cumrstd must have the shape of cumscale, but got ",
+              cumrstd.sizes(), " and ", cumscale.sizes());
+
+  const int64_t B = x_or_y.size(0);
+  const int64_t L = x_or_y.size(1);
+
+  c10::MaybeOwned<torch::Tensor> bos_mask_maybe_owned =
+      at::borrow_from_optional_tensor(bos_mask);
+  c10::MaybeOwned<torch::Tensor> padding_mask_maybe_owned =
+      at::borrow_from_optional_tensor(padding_mask);
+
+  torch::Tensor x_grad = torch::empty_like(
+      x_or_y, x_or_y.options().memory_format(at::MemoryFormat::Contiguous));
+  const auto acc_type = at::toAccumulateType(x_or_y.scalar_type(), true);
+  const torch::Tensor mean_grad_acc = mean_grad.to(acc_type).contiguous();
+  torch::Tensor prev_mean_grad = torch::empty_like(mean_grad_acc);
+  torch::Tensor gamma_grad = torch::empty_like(
+      gamma, gamma.options().memory_format(at::MemoryFormat::Contiguous));
+  torch::Tensor beta_grad = torch::empty_like(
+      gamma, gamma.options().memory_format(at::MemoryFormat::Contiguous));
+  torch::Tensor count_array =
+      torch::empty({B, L}, prev_count.options().memory_format(
+                               at::MemoryFormat::Contiguous));
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf, at::kBFloat16, x_or_y.scalar_type(),
+      "GroupTimestepDecayNormSurpriseCUDABwd", [&]() {
+        const auto impl =
+            memory_efficient
+                ? GroupTimestepDecayNormSurpriseCUDABwdImpl<scalar_t, true>
+                : GroupTimestepDecayNormSurpriseCUDABwdImpl<scalar_t, false>;
+        impl(*(y_grad.expect_contiguous()), mean_grad_acc,
+             *(x_or_y.expect_contiguous()), *(prev_count.expect_contiguous()),
+             *(bos_mask_maybe_owned->expect_contiguous()),
+             *(cummean.expect_contiguous()), *(cumscale.expect_contiguous()),
+             *(cumrstd.expect_contiguous()), *(gamma.expect_contiguous()),
+             *(beta.expect_contiguous()),
+             *(padding_mask_maybe_owned->expect_contiguous()), count_array,
+             num_groups, beta1, eps, x_grad, prev_mean_grad, gamma_grad,
+             beta_grad);
+      });
+
+  return std::make_tuple(x_grad, prev_mean_grad, gamma_grad, beta_grad);
 }
 
 }  // namespace ops

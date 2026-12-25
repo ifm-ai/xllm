@@ -37,6 +37,16 @@ from xllm.config import TokenizerConf
 from xllm.data.dataset_streamer.tokenizer.build import build_tokenizer
 from xllm.data.dataloader import MultiSourceDataLoader
 from xllm.data.data_types import Batch
+from xllm.metrics.data import data_metrics
+
+_ATTN_METRIC_KEYS = (
+    "attn work",
+    "attn work (max rank)",
+    "dp attn imbalance",
+    "cp attn imbalance (max)",
+    "segments per step",
+    "segments per step (max)",
+)
 
 # ── defaults ──────────────────────────────────────────────────────────────────
 DEFAULT_SEQ_LEN         = 20480
@@ -59,6 +69,27 @@ def get_world_size() -> int:
 
 def log(rank: int, msg: str):
     print(f"[rank {rank}] {msg}", flush=True)
+
+
+def reduce_scalars_local(values: List[float], op: str) -> List[float]:
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return [float(v) for v in values]
+    backend = dist.get_backend()
+    device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0))) if backend == "nccl" else torch.device("cpu")
+    tensor = torch.tensor(values, dtype=torch.float64, device=device)
+    if op == "mean":
+        if backend == "nccl":
+            dist.all_reduce(tensor, op=dist.ReduceOp.AVG)
+        else:
+            dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+            tensor /= dist.get_world_size()
+    elif op == "max":
+        dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
+    elif op == "min":
+        dist.all_reduce(tensor, op=dist.ReduceOp.MIN)
+    else:
+        raise ValueError(f"Unsupported reduce op: {op!r}")
+    return tensor.tolist()
 
 
 def write_batch_sources(f: IO, step: int, batch: Batch) -> None:
@@ -141,6 +172,7 @@ def build_loader(args, rank: int, world_size: int) -> MultiSourceDataLoader:
         world_size=world_size,
         packing_type=args.packing_type,
         num_workers=args.num_workers,
+        context_parallel_size=args.context_parallel_size,
     )
 
 
@@ -160,6 +192,8 @@ def main():
     parser.add_argument("--log_freq",         type=int, default=DEFAULT_LOG_FREQ)
     parser.add_argument("--packing_type",     type=str, default="bestfit",
                         choices=["simple", "bestfit"])
+    parser.add_argument("--context_parallel_size", type=int, default=1,
+                        help="Context-parallel size for CP attention imbalance metric")
     parser.add_argument("--log_sources",      action="store_true",
                         help="Log per-batch data sources to rank{N}_run1.log / run2.log")
     parser.add_argument("--checkpoint_step",  type=int, default=DEFAULT_CHECKPOINT_STEP,
@@ -171,6 +205,8 @@ def main():
     args = parser.parse_args()
 
     if "RANK" in os.environ:
+        if torch.cuda.is_available() and "LOCAL_RANK" in os.environ:
+            torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         dist.init_process_group(backend="nccl" if torch.cuda.is_available() else "gloo")
 
     rank       = get_rank()
@@ -184,7 +220,8 @@ def main():
 
     log(rank, "=" * 60)
     log(rank, f"world_size={world_size}  seq_len={args.seq_len}  "
-              f"batch_size={args.batch_size}  packing={args.packing_type}")
+              f"batch_size={args.batch_size}  packing={args.packing_type}  "
+              f"cp={args.context_parallel_size}")
     log(rank, f"num_steps={args.num_steps}  checkpoint_step={args.checkpoint_step}  "
               f"compare_steps={args.compare_steps}  log_sources={args.log_sources}")
     log(rank, "=" * 60)
@@ -195,6 +232,9 @@ def main():
     global_batch_size = world_size * args.batch_size
     padding_ratios: List[float] = []
     truncation_ratios: List[float] = []
+    attn_works: List[float] = []
+    cp_imbalances: List[float] = []
+    segments: List[int] = []
 
     # ── Phase 1: run num_steps steps ──────────────────────────────────────────
     # Save checkpoint at checkpoint_step.
@@ -234,6 +274,9 @@ def main():
         if args.packing_type == "bestfit":
             padding_ratios.append(batch.padding_ratio)
             truncation_ratios.append(batch.truncation_ratio)
+        attn_works.append(batch.attn_work)
+        cp_imbalances.append(batch.cp_imbalance)
+        segments.append(batch.segments)
 
         if step % args.log_freq == 0 or step == args.num_steps:
             delta = timer() - t0
@@ -245,9 +288,19 @@ def main():
                          f"  trunc={np.mean(truncation_ratios)*100:.2f}%")
             log(rank, f"step={step:6d}  tokens={n_gb:.3f}B  "
                       f"wps={wps:,.0f}  load={data_load_time*1e3:.1f}ms{pinfo}")
+            stats = data_loader.buffer_stats()
+            if stats:
+                reduced = data_metrics(stats, attn_works, cp_imbalances, segments, reduce_scalars_local)
+                log(rank, "buffer: " + "  ".join(f"{k}={v:.4g}" for k, v in sorted(stats.items())))
+                if rank == 0 and "attn work" in reduced:
+                    attn_summary = "  ".join(f"{k}={reduced[k]:.4g}" for k in _ATTN_METRIC_KEYS if k in reduced)
+                    log(rank, f"attn: {attn_summary}")
             last_tokens = 0
             padding_ratios.clear()
             truncation_ratios.clear()
+            attn_works.clear()
+            cp_imbalances.clear()
+            segments.clear()
             t0 = timer()
 
     if src_log1 is not None:

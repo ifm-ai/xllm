@@ -40,6 +40,14 @@ def test_state_of_adamw_from_the_parameters():
     assert state.optim == 2 * (136 * 4 + 32 * 2) + 3 * STEP_BYTES
     amsgrad = rank_state(model, torch.optim.AdamW(model.parameters(), amsgrad=True))
     assert amsgrad.optim == 3 * (136 * 4 + 32 * 2) + 3 * STEP_BYTES
+    # Standalone torch.optim.AdamW with per-role param groups (which carry algorithm="adamw")
+    # still stores moments in each parameter's dtype, not Muon's fp32 AdamW state.
+    role_groups = [
+        {"params": [model.fp32.weight, model.fp32.bias], "algorithm": "adamw", "role": "readout"},
+        {"params": [model.bf16.weight], "algorithm": "adamw"},
+    ]
+    with_roles = rank_state(model, torch.optim.AdamW(role_groups))
+    assert with_roles.optim == state.optim
 
 
 def test_state_of_muon_from_its_groups():

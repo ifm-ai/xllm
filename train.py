@@ -19,6 +19,7 @@ from xllm.config import (
     TrainerConf,
     ValidConf,
     DataLoaderConfig,
+    HealthConf,
 )
 from xllm.checkpointing import (
     get_latest_checkpoint_paths_for_sharded_states,
@@ -36,7 +37,7 @@ from xllm.distributed import (
     get_data_parallel_group,
     get_hybrid_shard_data_parallel_group,
 )
-from xllm.distributed.utils import reduce_scalar
+from xllm.distributed.utils import reduce_scalar, reduce_scalars
 from xllm.distributed.slurm import get_global_rank
 from xllm.logger import initialize_logger, add_logger_file_handler
 from xllm.cluster_check import check_cluster
@@ -58,15 +59,14 @@ from xllm.utils import (
 )
 from xllm.models import build_model
 from xllm.optim import build_optimizer, rescale_grads, restore_optimizer_config
-from xllm.monitor import GPUMonitor, Timings
-from xllm.metrics import MetricLogger, build_mlogger
+from xllm.metrics.monitor import GPUMonitor, Timings
+from xllm.metrics.metric_logger import MetricLogger, build_mlogger
 from xllm.ft.trainer import FtTrainer, prepare_log_dir as ft_prepare_log_dir
 from xllm.ft.trainer import ignore_requeue_signal as ft_ignore_requeue_signal
 from xllm.ft.trainer import dump_restart as ft_dump_restart, memory_restart as ft_memory_restart
 from xllm.ft.trainer import pin_copy_rail as ft_pin_copy_rail
-from xllm.health_metrics import HealthMetricCollector
-from xllm.modules.moe.moe import moe_layer_ids
-from xllm.modules.moe.mova import mova_layer_ids
+from xllm.metrics.health_builder import build_health_collector
+from xllm.metrics.data import data_metrics
 from xllm.configuration import cfg_from_cli
 try:
     import wandb
@@ -305,8 +305,8 @@ def main(cfg: TrainerConf):
     # setup loggers
     enable_loggers = cfg.slurm.is_master and not cfg.disable_logging
     enable_wandb = cfg.slurm.is_master and cfg.log_wandb and has_wandb
-    enable_health = cfg.health_metrics and not cfg.disable_logging
-    to_log = ["train", "optim", "timings", "cluster_checks"]
+    enable_health = cfg.health.enabled and not cfg.disable_logging
+    to_log = ["train", "optim", "timings", "cluster_checks", "data"]
     if cfg.async_eval_ngpus < 1:
         to_log.append("eval")
     if enable_health:
@@ -317,22 +317,7 @@ def main(cfg: TrainerConf):
             cfg.log_dir, k, enable_loggers, enable_wandb, enable_prefix_keys=k != "health"
         ) for k in to_log
     }
-    router_stats_layers = {}
-    if cfg.health_moe_stats:
-        router_stats_layers["moe"] = moe_layer_ids(model)
-    if cfg.health_mova_stats:
-        router_stats_layers["mova"] = mova_layer_ids(model)
-    health_collector = HealthMetricCollector(
-        enabled=enable_health,
-        freq=cfg.health_log_freq,
-        num_layers=cfg.model.num_layers,
-        enable_query_key_stats=cfg.health_query_key_stats,
-        enable_weight_norms=cfg.health_weight_norms,
-        enable_gradient_norms=cfg.health_gradient_norms,
-        enable_logits_stats=cfg.health_logits_stats,
-        enable_gekko_stats=cfg.health_gekko_stats,
-        router_stats_layers=router_stats_layers,
-    )
+    health_collector = build_health_collector(cfg.health, model, cfg.model.num_layers, enabled=enable_health)
 
     model.train()
     state = State(step=0, scale=1.0, scale_updates=0, clip_cumulative=0)
@@ -404,7 +389,7 @@ def main(cfg: TrainerConf):
             set_sharded_optimizer_state(model, optimizer, reloaded_optim_state_dict, cfg.dcp_for_optimizer)
             del reloaded_optim_state_dict
 
-    if cfg.optim.optimizer == "muon":
+    if cfg.optim.optimizer == "muon" or cfg.optim.adamw.roles_set():
         restore_optimizer_config(optimizer, cfg.optim)
         # Full resume uses the restored scheduler position; base-model loading
         # keeps the newly constructed schedule, including its warmup LR.
@@ -442,6 +427,9 @@ def main(cfg: TrainerConf):
     grad_norms: List[float] = []
     padding_ratios: List[float] = []
     truncation_ratios: List[float] = []
+    attn_works: List[float] = []  # this rank's, one per step
+    cp_imbalances: List[float] = []
+    segments: List[int] = []
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -458,6 +446,9 @@ def main(cfg: TrainerConf):
         if cfg.dataloader.packing_type == "bestfit":
             padding_ratios.append(batch.padding_ratio)
             truncation_ratios.append(batch.truncation_ratio)
+        attn_works.append(batch.attn_work)
+        cp_imbalances.append(batch.cp_imbalance)
+        segments.append(batch.segments)
 
         if cfg.sync_check_freq > 0 and state.step % cfg.sync_check_freq == 0:
             logger.info("Checking batch randomness at step: {}, ...".format(state.step))
@@ -502,6 +493,7 @@ def main(cfg: TrainerConf):
         train_loss.backward()
         if enable_health:
             health_collector.record_matrix_norms(model, gradient_scale=state.scale)
+            health_collector.record_norm_gains()
 
         # grad clip
         s_clip = timer()
@@ -568,12 +560,9 @@ def main(cfg: TrainerConf):
             aux_loss = aux_loss.item()
             aux_losses.append(aux_loss)
         grad_norms.append(grad_norm)
-        if cfg.optim.optimizer == "muon":
-            # muon and adamw, or with roles muon and one AdamW group per role
-            group_lrs = {group.get("role") or group["algorithm"]: float(group["lr"]) for group in optimizer.param_groups}
-            curr_lr = group_lrs.pop("muon")
-        else:
-            curr_lr = float(optimizer.param_groups[0]["lr"])
+        # lr is the matrices' group; the other groups (adamw, or one per role) are logged as <name>_lr
+        group_lrs = {group.get("role") or group.get("algorithm", "adamw"): float(group["lr"]) for group in optimizer.param_groups}
+        curr_lr = group_lrs.pop(cfg.optim.optimizer)
         assert math.isfinite(curr_loss), f"loss is not finite:{curr_loss}"
 
         n_tokens = float(cfg.global_batch_size) * cfg.seq_len / 1e9 * state.step
@@ -581,7 +570,7 @@ def main(cfg: TrainerConf):
         optim_metrics = {
             "step": state.step,
             "lr": curr_lr,
-            **({f"{name}_lr": lr for name, lr in group_lrs.items()} if cfg.optim.optimizer == "muon" else {}),
+            **{f"{name}_lr": lr for name, lr in group_lrs.items()},
             "avg_loss": reduce_scalar(curr_loss, op='mean'),
             "max_loss": reduce_scalar(curr_loss, op='max'),
         }
@@ -675,17 +664,16 @@ def main(cfg: TrainerConf):
                 "gnorm": avg_gnorm,
                 "gnorm (max)": max_gnorm,
             }
-            if cfg.dataloader.packing_type == "bestfit":
-                metrics.update({
-                    "padding ratio": padding_ratio,
-                    "truncation ratio": truncation_ratio,
-                })
             if global_avg_aux_loss is not None:
                 metrics.update({
                     "aux loss": global_avg_aux_loss,
                     "aux loss (max)": global_max_aux_loss,
                 })
             mloggers["train"].log(metrics, state.step)
+            data_log = data_metrics(data_iterator.buffer_stats(), attn_works, cp_imbalances, segments, reduce_scalars)
+            if cfg.dataloader.packing_type == "bestfit":
+                data_log.update({"padding ratio": padding_ratio, "truncation ratio": truncation_ratio})
+            mloggers["data"].log(data_log, state.step)
             mloggers["cluster_checks"].log(agg_gpu_info, state.step)
             timings.logging += timer() - s_logging
             s_logging = timer()  # update logging time
@@ -700,6 +688,9 @@ def main(cfg: TrainerConf):
             grad_norms.clear()
             padding_ratios.clear()
             truncation_ratios.clear()
+            attn_works.clear()
+            cp_imbalances.clear()
+            segments.clear()
             t0 = timer()
 
         # checkpoint
@@ -779,6 +770,7 @@ if __name__ == "__main__":
         optim=OptimConf(),
         valid=ValidConf(),
         dataloader=DataLoaderConfig(),
+        health=HealthConf(),
     )
     cfg = cfg_from_cli(cfg)
     main(cfg)

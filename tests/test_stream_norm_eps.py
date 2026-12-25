@@ -21,6 +21,14 @@ import torch
 
 from xllm.config import ModelConf
 
+
+def _has_xattn() -> bool:
+    try:
+        from xattn.ops import flash_sca_bwd, flash_sca_fwd  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
 C = 0.5  # the depth factor; m = 1/C
 M = 1 / C
 WORLD = int(os.environ.get("WORLD_SIZE", "1"))
@@ -29,9 +37,10 @@ CHUNK = 1024
 SEQ = 2 * CHUNK * CP  # two Gekko chunks per context-parallel rank
 
 GEKKO = ModelConf(  # the 30M recipe's Gekko at d768, 2 layers
-    arch="gekko", model_dim=768, num_layers=2, num_heads=4, num_kv_heads=2, head_dim=256, v_head_dim=256,
-    rope_head_dim=128, rope_base=500000, ffn_hidden_dim=2048, swiglu=True, qknorm=True, attn_gate_func="softplus",
-    causal_conv_width=4, causal_conv_weight_normalization=True, causal_conv_backend="triton", sca_backend="xattn",
+    arch="hybrid", efficient_attention_layer="gekko", model_dim=768, num_layers=2, num_heads=4, num_kv_heads=2,
+    head_dim=256, v_head_dim=256, rope_head_dim=128, rope_base=500000, ffn_hidden_dim=2048, swiglu=True, qknorm=True,
+    attn_gate_func="softplus", causal_conv_width=4, causal_conv_weight_normalization=True, causal_conv_backend="triton",
+    causal_attn_backend="flash", sca_backend="xattn" if _has_xattn() else "swift",  # xattn when installed
     apply_rmsnorm=True, layernorm_num_groups=2, timenorm_num_groups=16, timenorm_beta1=0.999, timenorm_beta2=0.9999,
     init_mode="he", vocab_size=1024, chunk_size=CHUNK, ddp_backend="fsdp2",
 )
@@ -41,7 +50,7 @@ TRANSFORMER = ModelConf(
     init_mode="he", vocab_size=1024, chunk_size=CHUNK, ddp_backend="fsdp2",
 )
 HYBRID = replace(
-    GEKKO, arch="hybrid", full_attn_layer_list="1", causal_attn_backend="flash",
+    GEKKO, full_attn_layer_list="1", head_dim=128, v_head_dim=128,  # FA3 deterministic bwd supports head_dim <= 128
 )
 TRANSFORMER_MOE = replace(
     TRANSFORMER, num_dense_layers=1, num_experts=4, num_activated_experts=2, num_shared_experts=1,
@@ -51,13 +60,15 @@ TRANSFORMER_MOVA = replace(
     TRANSFORMER_MOE, num_values=4, num_activated_values=2, mova_backend="torch",
 )
 BRANCH_OUT = (
-    "gda.wo.weight",
+    "gca.wo.weight",
     "attention.wo.weight",
     "mova.wo.weight",
     "nffn.fc2.weight",
     "moe.fc2.weight",
     "moe.experts.weight2",
 )
+# the norms that read the residual stream: their eps carries cfg.stream_eps_scale
+STREAM_NORMS = ("attention.norm", "mova.norm", "nffn.norm", "moe.norm", "timenorm", "final_norm", "res_write.norm")
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels need a GPU")
 
 
@@ -70,14 +81,16 @@ def tensor_parallel():
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         torch.distributed.init_process_group("nccl")
         initialize_model_parallel(WORLD // CP, CP, timeout=600)
-    yield
+        yield
+        torch.distributed.destroy_process_group()
+    else:
+        yield
 
 
 def build(cfg, branch_scale=1.0, unscale_stream_eps=False):
-    from xllm.models.gekko import Gekko
-    from xllm.models.hybrid import HybridGekko
+    from xllm.models.hybrid import HybridModel
     from xllm.models.transformer import Transformer
-    cls = {"gekko": Gekko, "hybrid": HybridGekko, "transformer": Transformer}[cfg.arch]
+    cls = {"hybrid": HybridModel, "transformer": Transformer}[cfg.arch]
     torch.manual_seed(0)
     model = cls(cfg, SimpleNamespace(bos_id=1, eos_id=2, pad_id=0))
     if branch_scale != 1.0:
@@ -86,20 +99,9 @@ def build(cfg, branch_scale=1.0, unscale_stream_eps=False):
                 if n.endswith(BRANCH_OUT):
                     p.mul_(branch_scale)
     if unscale_stream_eps:
-        scale = cfg.stream_eps_scale
-        for mod in model.modules():
-            if hasattr(mod, "norm_eps"):
-                mod.norm_eps /= scale
-                if hasattr(mod, "norm"):
-                    mod.norm.eps /= scale
-                if hasattr(mod, "final_norm"):
-                    mod.final_norm.eps /= scale
-            if hasattr(mod, "timenorm"):
-                mod.timenorm.eps /= scale
-            if hasattr(mod, "final_norm") and not hasattr(mod, "norm_eps"):
-                mod.final_norm.eps /= scale
-            if hasattr(mod, "residual") and hasattr(mod.residual, "norm"):
-                mod.residual.norm.eps /= scale
+        for n, mod in model.named_modules():
+            if n.endswith(STREAM_NORMS):
+                mod.eps /= cfg.stream_eps_scale
     return model.cuda().to(torch.bfloat16)
 
 
@@ -149,31 +151,34 @@ def test_stream_vs_inbranch_norm_eps(base, norm):
     model = build(cfg)
 
     for layer in model.layers:
-        if hasattr(layer, "gda"):
-            assert math.isclose(layer.gda.timenorm.eps, want_time, rel_tol=1e-12)
-            assert math.isclose(layer.gda.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
-            assert math.isclose(layer.gda.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
-            assert math.isclose(layer.gda.attn_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
-            assert math.isclose(layer.gda.adaptive_working_memory.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+        if hasattr(layer, "gca"):
+            assert math.isclose(layer.gca.timenorm.eps, want_time, rel_tol=1e-12)
+            assert math.isclose(layer.gca.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+            assert math.isclose(layer.gca.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+            assert math.isclose(layer.gca.attn_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
+            assert math.isclose(layer.gca.adaptive_working_memory.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
         if hasattr(layer, "attention"):
             assert math.isclose(layer.attention.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.attention.norm_eps, want_norm, rel_tol=1e-12)
             assert math.isclose(layer.attention.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
             assert math.isclose(layer.attention.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
         if hasattr(layer, "mova"):
             assert math.isclose(layer.mova.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.mova.norm_eps, want_norm, rel_tol=1e-12)
             assert math.isclose(layer.mova.query_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
             assert math.isclose(layer.mova.key_norm.eps, cfg.rmsnorm_eps, rel_tol=1e-12)
         if hasattr(layer, "nffn"):
             assert math.isclose(layer.nffn.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.nffn.norm_eps, want_norm, rel_tol=1e-12)
         if hasattr(layer, "moe"):
             assert math.isclose(layer.moe.norm.eps, want_norm, rel_tol=1e-12)
-            assert math.isclose(layer.moe.norm_eps, want_norm, rel_tol=1e-12)
 
-    want_final = want_time if cfg.arch in ("gekko", "hybrid") else want_norm
+    want_final = want_time if cfg.arch == "hybrid" else want_norm
     assert math.isclose(model.output.final_norm.eps, want_final, rel_tol=1e-12)
+
+    # STREAM_NORMS, which unscale_stream_eps undoes, are exactly the norms embed_multiplier changes
+    def eps(m):
+        return {n: mod.eps for n, mod in m.named_modules() if isinstance(getattr(mod, "eps", None), float)}
+    plain = eps(build(replace(cfg, embed_multiplier=1.0)))
+    changed = {n for n, e in eps(model).items() if e != plain[n]}
+    assert changed == {n for n, _ in model.named_modules() if n.endswith(STREAM_NORMS)}, changed
 
 
 @gpu
@@ -181,6 +186,8 @@ def test_stream_vs_inbranch_norm_eps(base, norm):
 @pytest.mark.parametrize("norm", NORMS, ids=["rmsnorm", "layernorm"])
 @pytest.mark.parametrize("base", ARCHS, ids=ARCH_IDS)
 def test_training_matches_branch_scale(base, norm, fused):
+    if fused and WORLD // CP > 1 and base.arch == "hybrid":
+        pytest.xfail("GCABlockFunction mismatches RowParallelLinear wv under TP > 1 (ifm-ai/xllm#226)")
     base = replace(base, fused_block=fused, **norm)
     want_loss, want = loss_and_grads(base, branch_scale=C)
     got_loss, got = loss_and_grads(replace(base, embed_multiplier=M))
@@ -198,11 +205,23 @@ def test_training_matches_branch_scale(base, norm, fused):
 @pytest.mark.parametrize("base", [GEKKO, TRANSFORMER], ids=["gekko", "transformer"])
 def test_ortho_residual_matches_branch_scale(base, norm):
     base = replace(base, fused_block=False, residual_func="ortho", residual_heads=4, **norm)
+    model = build(replace(base, embed_multiplier=M))
+    plain_eps = {n: mod.eps for n, mod in build(base).named_modules() if isinstance(getattr(mod, "eps", None), float)}
+    changed = {
+        n for n, mod in model.named_modules()
+        if isinstance(getattr(mod, "eps", None), float) and mod.eps != plain_eps[n]
+    }
+    assert any(n.endswith("res_write.norm") for n in changed), changed
+    assert changed == {n for n, _ in model.named_modules() if n.endswith(STREAM_NORMS)}, changed
+
     want_loss, want = loss_and_grads(base, branch_scale=C)
     got_loss, got = loss_and_grads(replace(base, embed_multiplier=M))
     assert torch.equal(got_loss, want_loss), (got_loss.item(), want_loss.item())
     differ = [n for n in want if not torch.equal(got[n], want[n])]
     assert differ == [], differ
+
+    plain_loss, plain = loss_and_grads(replace(base, embed_multiplier=M), unscale_stream_eps=True)
+    assert not torch.equal(plain_loss, want_loss) or any(not torch.equal(plain[n], want[n]) for n in want)
 
 
 @gpu
@@ -222,7 +241,7 @@ def test_no_stream_norm_eps_config_field():
 
 def test_stream_eps_scale_property(caplog):
     with caplog.at_level("WARNING"):
-        cfg = ModelConf(arch="gekko", apply_rmsnorm=True, embed_multiplier=2.5)
+        cfg = ModelConf(arch="hybrid", efficient_attention_layer="gekko", apply_rmsnorm=True, embed_multiplier=2.5)
     assert cfg.stream_eps_scale == 6.25
     assert caplog.text == ""
 

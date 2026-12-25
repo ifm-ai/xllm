@@ -3,7 +3,6 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
-from einops import rearrange
 
 from xllm.distributed import (
     get_model_parallel_world_size,
@@ -15,6 +14,7 @@ from xllm.modules.model_parallel import (
     gather_copy_model_parallel_region,
 )
 from xllm.modules.context_parallel import (
+    finite_zero_anchor,
     should_send_to_next,
     should_recv_from_prev,
     send_to_next_context_parallel_region,
@@ -71,6 +71,7 @@ class MultiheadAttention(nn.Module):
         attention_dropout: float,
         hidden_dropout: float,
         residual_func: str = 'base',
+        residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
         init_mode: str = 'he',
         init_std: Optional[float] = None,
@@ -129,10 +130,9 @@ class MultiheadAttention(nn.Module):
         )
 
         # key & value projections
-        nk = {"softmax": 1, "softdelta": 2}[attn_act_func]
         self.wk = ColumnParallelLinear(
             mdim,
-            self.n_kv_heads * self.head_dim * nk,
+            self.n_kv_heads * self.head_dim,
             bias=False,
             input_is_parallel=False,
             disable_input_reduce=True,
@@ -161,7 +161,7 @@ class MultiheadAttention(nn.Module):
         ) if apply_causal_conv else None
 
         self.k_conv = CausalConv1d(
-            self.n_kv_heads * self.head_dim * nk,
+            self.n_kv_heads * self.head_dim,
             causal_conv_width,
             bias=False,
             apply_weight_normalization=causal_conv_weight_normalization,
@@ -188,26 +188,23 @@ class MultiheadAttention(nn.Module):
         ) if self.qknorm else None
 
         self.key_norm = GroupRMSNorm(
-            self.n_kv_heads * self.head_dim * nk,
-            num_groups=self.n_kv_heads * nk,
+            self.n_kv_heads * self.head_dim,
+            num_groups=self.n_kv_heads,
             elementwise_affine=True,
             eps=rmsnorm_eps,
             memory_efficient=False,
         ) if self.qknorm else None
 
         # attention gate projection
-        rdim = {"softmax": 0, "softdelta": self.n_heads}[attn_act_func]
-        if self.apply_attn_gate:
-            rdim += self.n_heads * self.head_dim
         self.wr = ColumnParallelLinear(
             mdim,
-            rdim,
+            self.n_heads * self.head_dim,
             bias=False,
             input_is_parallel=False,
             disable_input_reduce=True,
             gather_output=False,
             init_method=init_fn
-        ) if rdim > 0 else None
+        ) if apply_attn_gate > 0 else None
 
         if self.attn_act_func == "softmax":
             causal_attention_cls = CausalSoftmaxAttention
@@ -238,30 +235,33 @@ class MultiheadAttention(nn.Module):
             init_method=init_fn,
         )
 
-        self.residual = build_residual(
-            residual_func, 2 * layer_id + 1, mdim, num_heads=residual_heads,
-            num_features=self.n_heads * self.head_dim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
+        self.res_read, self.res_write = build_residual(
+            residual_func, mdim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
         )
 
-        # Muon (xllm/optim/muon.py): one Newton-Schulz block per head (each of a kv head's two softdelta
-        # keys is its own block; wr holds a head's gate rows and, for softdelta, its forget logit); wo is whole
-        for w in (self.wq, self.wk, self.wv):
-            register_muon(w, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0)
+        # register muon params
+        register_muon(self.wq, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
+        register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
+        register_muon(self.wv, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
         if self.wr is not None:
-            register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=rdim // self.n_heads, tp_dim=0)
+            register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
         register_muon(self.wo, tp_dim=1)
 
         # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
-        for module in (self.norm, self.query_norm, self.key_norm, self.q_conv, self.k_conv, self.v_conv):
-            if module is not None:
-                register_role(module, "weight", "hidden_vector")
-                register_role(module, "bias", "hidden_vector")
+        register_role(self.norm, "weight", "affine_vector")
+        register_role(self.norm, "bias", "bias_vector")
+        if self.qknorm:
+            register_role(self.query_norm, "weight", "affine_vector")
+            register_role(self.key_norm, "weight", "affine_vector")
+        if self.causal_conv:
+            register_role(self.q_conv, "weight", "affine_vector")
+            register_role(self.k_conv, "weight", "affine_vector")
+            register_role(self.v_conv, "weight", "affine_vector")
 
     def _receive_prev_tensors(self, x):
         bsz, seq_len, _ = x.size()
-        nk = {"softmax": 1, "softdelta": 2}[self.attn_act_func]
         width = self.q_conv.kernel_size - 1
-        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim * nk + self.head_dim)
+        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim + self.head_dim)
         prev_tensor = torch.empty(
             (bsz, width * cdim), dtype=x.dtype, device=x.device, requires_grad=self.training
         )
@@ -278,24 +278,23 @@ class MultiheadAttention(nn.Module):
 
     def _unpack_prev_tensors(self, x, prev_tensor):
         bsz = x.size(0)
-        nk = {"softmax": 1, "softdelta": 2}[self.attn_act_func]
         width = self.q_conv.kernel_size - 1
         n_heads = self.local_heads
         n_kv_heads = self.local_kv_heads
         kdim = self.head_dim
         vdim = self.head_dim
         conv_q_size = width * n_heads * kdim
-        conv_k_size = width * n_kv_heads * kdim * nk
+        conv_k_size = width * n_kv_heads * kdim
         conv_v_size = width * n_kv_heads * vdim
         conv_q, conv_k, conv_v = torch.split(prev_tensor, [conv_q_size, conv_k_size, conv_v_size], dim=-1)
         conv_q = conv_q.view(bsz, width, n_heads * kdim)
-        conv_k = conv_k.view(bsz, width, n_kv_heads * kdim * nk)
+        conv_k = conv_k.view(bsz, width, n_kv_heads * kdim)
         conv_v = conv_v.view(bsz, width, n_kv_heads * vdim)
         return conv_q, conv_k, conv_v
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         freqs_cis: Optional[Tensor],
         bos_mask: Optional[Tensor] = None,
         segments: Optional[Any] = None,
@@ -304,8 +303,9 @@ class MultiheadAttention(nn.Module):
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
     ) -> Tuple[Tensor, Optional[Any]]:
+        # read from residual streams
+        x = self.res_read(streams)
         bsz, seq_len, _ = x.size()
-        residual = x
 
         if cache is not None:
             cache_attn, cache_conv = cache
@@ -354,45 +354,42 @@ class MultiheadAttention(nn.Module):
             elif should_send_to_next():
                 prev_tensor = self._pack_prev_tensors(conv_state_q, conv_state_k, conv_state_v)
                 prev_tensor = send_to_next_context_parallel_region(prev_tensor)
-                xv = xv + prev_tensor.to(xv).mean() * 0
+                xv = xv + finite_zero_anchor(prev_tensor, xv)
 
         if self.qknorm:
             xq = self.query_norm(xq)
             xk = self.key_norm(xk)
 
-        if self.wr is not None:
-            rg = rearrange(self.wr(x), 'b l (h s) -> b l h s', h=self.local_heads)
-            # B x L x H*S
-            r = rearrange(rg[:, :, :, :self.head_dim], 'b l h s -> b l (h s)') if self.apply_attn_gate else None
-            # B x L x H
-            g = rg[:, :, :, -1] if self.attn_act_func == 'softdelta' else None
-        else:
-            r = g = None
-
-        # B x L x (H*S)
-        attn, cache_attn = self.causal_attention(
-            xq, xk, xv, g, None if self.nope else freqs_cis,
-            bos_mask, segments, stability_control, deterministic, cache_attn
-        )
         if self.apply_attn_gate:
+            r = self.wr(x)
             if self.attn_gate_fn == "silu":
                 r = F.silu(r)
             elif self.attn_gate_fn == "softplus":
                 r = F.softplus(r, beta=math.log(2))
             else:
                 raise ValueError(f"Unknown attention gate function {self.attn_gate_fn}")
+        else:
+            r = None
+
+        # B x L x (H*S)
+        attn, cache_attn = self.causal_attention(
+            xq, xk, xv, None if self.nope else freqs_cis,
+            bos_mask, segments, stability_control, deterministic, cache_attn
+        )
+        if self.apply_attn_gate:
             attn = attn * r
 
         attn = memory_efficient_dropout(attn, self.hidden_dropout, self.training)
         h = self.wo(attn)
         h = memory_efficient_dropout(h, self.dropout, self.training)
-        # residual
-        out = self.residual(h, residual, c=attn)
+
+        # write to residual streams
+        streams = self.res_write(h, streams)
 
         if cache is not None:
             cache = (cache_attn, cache_conv)
 
-        return out, cache
+        return streams, cache
 
     def extra_repr(self) -> str:
         return 'dim={}, heads={} ({}), head_dim={} ({}), act={}, backend={}, gate={}, init={} ({})'.format(

@@ -1,4 +1,4 @@
-from .gekko import (
-    GekkoBlockFunction,
+from .gca import (
+    GCABlockFunction,
     GekkoOutputLayerFunction
 )

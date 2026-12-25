@@ -1,3 +1,4 @@
+import math
 from typing import Optional, Tuple
 
 import torch
@@ -11,6 +12,8 @@ from xllm_extension.ops import (
     group_timestep_decay_norm_lookback_fwd,
     group_timestep_decay_norm_cub_bwd,
     group_timestep_decay_norm_lookback_bwd,
+    group_timestep_decay_norm_surprise_fwd,
+    group_timestep_decay_norm_surprise_bwd,
 )
 
 from xllm.distributed import get_model_parallel_world_size
@@ -87,6 +90,58 @@ class TimestepDecayNormFunc(torch.autograd.Function):
 timestep_decay_norm = TimestepDecayNormFunc.apply
 
 
+class TimestepDecayNormSurpriseFunc(torch.autograd.Function):
+    """y = (x - m) * rstd * gain * gamma + beta: m the running mean, rstd from the mean square of
+    x - m, gain = exp(control * tanh(log RMS - its running mean)), held constant in backward.
+    The running mean of the log RMS takes the place of the variance state."""
+
+    @staticmethod
+    def forward(
+        ctx: FunctionCtx,
+        x: torch.Tensor,
+        bos_mask: Optional[torch.Tensor],
+        prev_count: torch.Tensor,
+        prev_mean: torch.Tensor,
+        prev_log_rms: torch.Tensor,
+        gamma: torch.Tensor,
+        beta: torch.Tensor,
+        num_groups: int,
+        padding_mask: Optional[torch.Tensor],
+        beta1: float,
+        beta2: float,
+        control: float,
+        eps: float,
+        memory_efficient: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        y, count, mean, log_rms, cummean, cumscale, cumrstd = group_timestep_decay_norm_surprise_fwd(
+            x, bos_mask, prev_count, prev_mean, prev_log_rms, gamma, beta, padding_mask, num_groups,
+            beta1, beta2, control, eps,
+        )
+        ctx.save_for_backward(
+            y if memory_efficient else x, bos_mask, prev_count, cummean, cumscale, cumrstd, gamma, beta,
+            padding_mask,
+        )
+        ctx.num_groups = num_groups
+        ctx.beta1 = beta1
+        ctx.eps = eps
+        ctx.memory_efficient = memory_efficient
+        ctx.mark_non_differentiable(count, log_rms)
+        return y, count, mean, log_rms
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, y_grad: torch.Tensor, _, mean_grad: torch.Tensor, __):
+        x_or_y, bos_mask, prev_count, cummean, cumscale, cumrstd, gamma, beta, padding_mask = ctx.saved_tensors
+        x_grad, prev_mean_grad, gamma_grad, beta_grad = group_timestep_decay_norm_surprise_bwd(
+            y_grad, mean_grad, x_or_y, prev_count, bos_mask, cummean, cumscale, cumrstd, gamma, beta,
+            padding_mask, ctx.num_groups, ctx.beta1, ctx.eps, ctx.memory_efficient,
+        )
+        return (x_grad, None, None, prev_mean_grad, None, gamma_grad, beta_grad,
+                None, None, None, None, None, None, None)
+
+
+timestep_decay_norm_surprise = TimestepDecayNormSurpriseFunc.apply
+
+
 class TimestepDecayNorm(nn.Module):
 
     def __init__(
@@ -97,7 +152,8 @@ class TimestepDecayNorm(nn.Module):
         beta2: float = 0.9999,
         eps: float = 1e-5,
         memory_efficient: bool = False,
-        backend: str = 'cub'
+        backend: str = 'cub',
+        surprise_gain_control: Optional[float] = None,
     ) -> None:
 
         super().__init__()
@@ -107,7 +163,9 @@ class TimestepDecayNorm(nn.Module):
 
         assert num_groups < num_features and num_features % num_groups == 0
         assert backend in ['cub', 'lookback'], backend
-        if backend == 'cub':
+        # With surprise_gain_control, the surprise norm, whatever the backend.
+        assert surprise_gain_control is None or math.isfinite(surprise_gain_control), surprise_gain_control
+        if backend == 'cub' and surprise_gain_control is None:
             assert not memory_efficient, 'timestep decay norm cub backend does not support memory efficient backward'
 
         # Divide the weight matrix along the last dimension.
@@ -127,6 +185,7 @@ class TimestepDecayNorm(nn.Module):
         self.eps = eps
         self.memory_efficient = memory_efficient
         self.backend = backend
+        self.surprise_gain_control = surprise_gain_control
 
     def forward(
         self,
@@ -147,6 +206,13 @@ class TimestepDecayNorm(nn.Module):
         if prev_var is None:
             prev_var = self.prior_var.expand(batch_size, -1).float().contiguous()
 
+        if self.surprise_gain_control is not None:
+            # prev_var holds the running mean of the log RMS.
+            return timestep_decay_norm_surprise(
+                x, bos_mask, prev_count, prev_mean, prev_var, self.weight + 1.0, self.bias,
+                self.groups_per_partition, padding_mask, self.beta1, self.beta2,
+                self.surprise_gain_control, self.eps, self.memory_efficient
+            )
         output = timestep_decay_norm(
             x, bos_mask, prev_count, prev_mean, prev_var, self.weight + 1.0, self.bias,
             self.groups_per_partition, padding_mask, self.beta1, self.beta2,
@@ -158,4 +224,5 @@ class TimestepDecayNorm(nn.Module):
         return 'num_features={num_features} ({features_per_partition}), ' \
                'num_groups={num_groups} ({groups_per_partition}), ' \
                'betas=({beta1}, {beta2}), eps={eps}, backend={backend}, ' \
-               'memory_efficient={memory_efficient}'.format(**self.__dict__)
+               'memory_efficient={memory_efficient}, ' \
+               'sgc={surprise_gain_control}'.format(**self.__dict__)

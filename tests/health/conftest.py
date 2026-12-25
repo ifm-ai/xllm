@@ -3,12 +3,19 @@ import torch.distributed as dist
 
 import tests.health.helpers as helpers  # installs the CPU stubs before any xllm import
 import xllm.distributed.initialize as parallel_state
+import xllm.metrics.health as health
 from xllm.modules.rms_norm import GroupRMSNorm
 
 
 @pytest.fixture(autouse=True)
 def cpu_norms(monkeypatch):
     monkeypatch.setattr(GroupRMSNorm, "forward", helpers.cpu_rms_norm_forward)
+
+
+@pytest.fixture(autouse=True)
+def no_live_collector():
+    yield
+    health._ACTIVE_COLLECTOR = None  # a test that stops between begin_step and end_forward leaves its collector live
 
 
 @pytest.fixture
