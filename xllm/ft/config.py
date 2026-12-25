@@ -31,6 +31,7 @@ class FtConf(Config):
     lease_renew: float = 6.0  # Seconds between the leader's lease renewals (and state flushes) on the shared FS.
     slot_dir: str = "/dev/shm/xllm_ft"  # Directory holding the in-memory copies (must be RAM-backed).
     local_log_dir: str = "/tmp/xllm_ft_logs"  # Per-host local directory for logs and metrics when enabled (a job subfolder is used).
+    send_window: bool = False  # The neighbour copy is sent only between the end of a backward and the next step's start: forward and backward keep the network to themselves (a copy may then take a few steps to reach the neighbour; the own copies go on meanwhile).
     copy_send_fraction: float = 0.5  # When the neighbour copy goes through the GPU's NCCL rail (no other NIC on the node), it is paced to last this fraction of the interval between copies, not to burst on NCCL's NIC (0 = as fast as the network goes).
     ucx_net_devices: str = ""  # Comma separated NIC per local rank for the copies (e.g. mlx5_0,mlx5_2,...). Empty = the NIC closest to each GPU, from sysfs.
 

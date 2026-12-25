@@ -22,7 +22,9 @@ from queue import Queue
 from timeit import default_timer as timer
 from typing import Any, Dict, List, Optional
 
-COPY_SEND_CHUNK_BYTES = 256 * 2**20  # the neighbour copy is sent in chunks of this size (both sides cut it alike)
+# the neighbour copy is sent in chunks of this size (both sides cut it alike; the tests set a small one)
+COPY_SEND_CHUNK_BYTES = int(os.environ.get("FT_SEND_CHUNK_BYTES", 256 * 2**20))
+SEND_AHEAD = 2  # chunks in flight at most: a hold stops the send within about this many chunks
 
 
 class SenderGone(RuntimeError):
@@ -110,23 +112,34 @@ def _helper(cfg: Dict[str, Any]):
         return [t[i:i + COPY_SEND_CHUNK_BYTES] for i in range(0, t.numel(), COPY_SEND_CHUNK_BYTES)]
 
     def pair(sends: List[torch.Tensor], recvs: List[torch.Tensor], rate: Optional[float] = None):
-        """Sends to peer_of and receives from peer_src at once; tag i pairs the i-th tensors. A posted send is never
-        waited on before the next is posted (UCC completes a group's requests in posting order)."""
-        works = [dist.irecv(t, peer_src, tag=i) for i, t in enumerate(recvs)]
+        """Sends to peer_of and receives from peer_src at once; tag i pairs the i-th tensors. UCC completes a group's
+        requests in posting order, so receive i is posted together with send i (all receives first would put every
+        send behind the last receive, which needs the neighbour's last send), and chunk i is posted only once chunk
+        i - SEND_AHEAD completed (polled): at most SEND_AHEAD chunks in flight, so a hold stops the send quickly
+        instead of after every chunk already posted."""
+        works: List[List[Any]] = []
         t0, sent = timer(), 0
-        for i, t in enumerate(sends):
+        for i in range(max(len(sends), len(recvs))):
+            while i >= SEND_AHEAD and not all(w.is_completed() for w in works[i - SEND_AHEAD]):
+                time.sleep(0.001)
             if not may_send.is_set():
                 held = timer()
                 may_send.wait()
                 t0 += timer() - held
-            if rate is not None:
+            if rate is not None and i < len(sends):
                 ahead = t0 + sent / rate - timer()
                 if ahead > 0:
                     time.sleep(ahead)
-            works.append(dist.isend(t, peer_of, tag=i))
-            sent += t.numel()
-        for w in works:
-            w.wait()
+            group = []
+            if i < len(recvs):
+                group.append(dist.irecv(recvs[i], peer_src, tag=i))
+            if i < len(sends):
+                group.append(dist.isend(sends[i], peer_of, tag=i))
+                sent += sends[i].numel()
+            works.append(group)
+        for group in works:
+            for w in group:
+                w.wait()
 
     def check(msg):
         store = dist.PrefixStore(cfg["prefix"], dist.TCPStore(os.environ["MASTER_ADDR"], int(os.environ["MASTER_PORT"]),
