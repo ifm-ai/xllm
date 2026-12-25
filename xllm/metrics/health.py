@@ -419,7 +419,7 @@ class HealthMetricCollector:
         if x.numel() == 0:
             raise RuntimeError(f"Empty activation tensor for layer {layer_idx} ({point})")
 
-        squares = torch.linalg.vector_norm(x, dtype=torch.float32).square()
+        squares = torch.linalg.vector_norm(x, dtype=torch.float32).double().square()  # flush packs it as float64
         records[layer_idx] = self._local_stats(x), squares
 
     @torch.no_grad()
