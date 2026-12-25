@@ -18,7 +18,7 @@ from xllm.ft.progress import Progress
 from xllm.ft.rail import is_rail, pin_ucx_rail, rail_nic
 from xllm.ft.replica import (DUMP_LOAD_EXIT, NO_COMMON_STEP_EXIT, NODE_FAULT_EXIT, PEER_FAULT_EXIT, CopyTransportError,
                               Replica, job_slot_dir, restore, restore_from_dump)
-from xllm.ft.sizing import startup_gate
+from xllm.ft.sizing import SIZING_EXIT, SizingRefused, startup_gate
 
 logger = logging.getLogger()
 
@@ -80,7 +80,11 @@ class FtTrainer:
     def __init__(self, cfg, model, optimizer):
         ignore_requeue_signal()  # already done at startup by train.py; also for a trainer built another way
         # sizing gate: host memory now, GPU memory after the first steps
-        self.gpu_peak = startup_gate(model, optimizer, str(job_slot_dir(cfg.ft.slot_dir)), cfg.dcp_for_optimizer)
+        try:
+            self.gpu_peak = startup_gate(model, optimizer, str(job_slot_dir(cfg.ft.slot_dir)), cfg.dcp_for_optimizer)
+        except SizingRefused as e:  # every rank takes this decision: the agents end the job, no retry
+            logger.error(str(e))
+            sys.exit(SIZING_EXIT)
         if memory_restart(cfg):
             # the copies a memory restart restores from passed the GPU check in an earlier generation of this run,
             # with this model on these GPUs: copy from the first step (the check of the first steps still runs)
@@ -100,7 +104,7 @@ class FtTrainer:
             if e.faulty_nodes:
                 mine = int(os.environ["RANK"]) // gpus_per_node() in e.faulty_nodes
                 exit_now(NODE_FAULT_EXIT if mine else PEER_FAULT_EXIT)
-            raise
+            exit_now(SIZING_EXIT)  # no node to blame (no UCC in this torch, every node): no retry or swap fixes it
         self.progress = Progress.for_trainer()  # None when ft runs without the agent
 
     def restore(self, cfg) -> Dict[str, Any]:

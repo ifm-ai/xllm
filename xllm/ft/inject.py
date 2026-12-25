@@ -29,6 +29,7 @@ KINDS = {
     "fail_spare_health": "node",  # the next spare health gate on the node fails
     "dump_kill": "node",  # the agent's dumper is killed in the middle of a write
     "ucc_fault": "node",  # UCC cannot start on the node from its next trainers on; its current trainers are killed
+    "lease_cut": "node",  # every later lease read and write of the agent fails, as if cut off from the shared FS
 }
 
 
