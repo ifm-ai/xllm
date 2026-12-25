@@ -75,7 +75,7 @@ def eval_ppl(
     len_data = reduce_scalar(len(batches), op="max")
     extra = int(len_data) - len(batches)
     if extra > 0:
-        dummy_batch = batches[0] if len(batches) > 0 else data_iterator.dummy_batch(8)
+        dummy_batch = batches[0] if len(batches) > 0 else data_iterator.dummy_batch(cfg.seq_len)
         batches.extend([dummy_batch for _ in range(extra)])
 
     metric = 0.0

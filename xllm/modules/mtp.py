@@ -29,6 +29,7 @@ from xllm.modules.model_parallel import (
     scatter_to_model_parallel_region,
 )
 from xllm.modules.rms_norm import GroupRMSNorm, group_rms_norm
+from xllm.modules.residual import build_residual_read, build_residual_write
 from xllm.utils import get_init_fn
 
 IGNORE_INDEX = -100
@@ -108,6 +109,12 @@ class MTPLayer(nn.Module):
             init_method=get_init_fn(cfg.init_mode, dim=2 * cfg.model_dim, std=cfg.init_std),
         )
         self.block = block
+        self.stream_write = build_residual_write(
+            'repeat', cfg.model_dim, cfg.residual_stream_width, cfg.residual_heads, eps=None
+        )
+        self.stream_read = build_residual_read(
+            'pool', cfg.model_dim, cfg.residual_stream_width, cfg.residual_heads, eps=None
+        )
 
     def _normalize(self, norm: nn.Module, x: Tensor) -> Tensor:
         x = norm(x)
@@ -124,11 +131,13 @@ class MTPLayer(nn.Module):
         nxt[:, :-self.k] = embeddings[:, self.k:]
         x = torch.cat([self._normalize(self.hidden_norm, hidden), self._normalize(self.embed_norm, nxt)], dim=-1)
         x = self.proj(x)
-        args = (x, *block_args, None)
+        streams = self.stream_write(x, streams=None)
+        args = (streams, *block_args, None)
         if layerwise_ckpt:
-            x, aux_loss, _ = checkpoint(self.block, *args, use_reentrant=False, preserve_rng_state=True)
+            streams, aux_loss, _ = checkpoint(self.block, *args, use_reentrant=False, preserve_rng_state=True)
         else:
-            x, aux_loss, _ = self.block(*args)
+            streams, aux_loss, _ = self.block(*args)
+        x = self.stream_read(streams)
         return x, aux_loss
 
 
@@ -188,34 +197,28 @@ class MultiTokenPrediction(nn.Module):
         outputs, self._outputs = self._outputs, None
         return outputs
 
-    @contextlib.contextmanager
-    def _with_layers(self, model: nn.Module):
-        """The model's counts with mtp_depth more layers of the last layer's kind: they are linear in the layers."""
-        depth = len(self.layers)
-        dense = model.num_dense_layers == model.num_layers
-        model.num_layers += depth
-        model.num_dense_layers += depth * int(dense)
-        try:
-            yield
-        finally:
-            model.num_layers -= depth
-            model.num_dense_layers -= depth * int(dense)
-
     def num_parameters(self, model: nn.Module) -> Tuple[int, int, int]:
-        """model._num_parameters() with the modules: a block, the projection, two input norms and a final norm each."""
-        with self._with_layers(model):
-            total, activated, embed = model._num_parameters()
+        """Base model counts plus the modules: a block, the projection, two input norms and a final norm each."""
+        total, activated, embed = super(type(model), model).num_parameters()
         dim = model.model_dim
-        extra = len(self.layers) * (2 * dim * dim + 3 * dim * (1 if model.apply_rmsnorm else 2))
-        return total + extra, activated + extra, embed
+        extra_per_layer = 2 * dim * dim + 3 * dim * (1 if model.apply_rmsnorm else 2)
+        for layer in self.layers:
+            raw_layer = getattr(layer, "_fsdp_wrapped_module", layer)
+            block_total, block_act = raw_layer.block.num_parameters()
+            total += block_total + extra_per_layer
+            activated += block_act + extra_per_layer
+        return total, activated, embed
 
     def tflops_per_token(self, model: nn.Module, seq_len: int) -> float:
-        """model._tflops_per_token() with the modules: a block, the projection and an output-layer pass each."""
-        with self._with_layers(model):
-            tflops = model._tflops_per_token(seq_len)
+        """Base model TFLOPs/token plus the modules: a block, the projection and an output-layer pass each."""
+        tflops = super(type(model), model).tflops_per_token(seq_len)
         expansion_factor = 6
-        extra = len(self.layers) * (2 * model.model_dim * model.model_dim + model.model_dim * model.vocab_size)
-        return tflops + extra * expansion_factor / 10**12
+        extra_flops = 0
+        for layer in self.layers:
+            raw_layer = getattr(layer, "_fsdp_wrapped_module", layer)
+            extra_flops += raw_layer.block.tflops_per_token(seq_len)
+            extra_flops += 2 * model.model_dim * model.model_dim + model.model_dim * model.vocab_size
+        return tflops + extra_flops * expansion_factor / 10**12
 
 
 def mtp_train_loss(

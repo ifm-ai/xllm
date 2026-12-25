@@ -23,7 +23,7 @@ from torch.utils.checkpoint import checkpoint
 
 from xllm.configuration import ConfStore
 from xllm.distributed import get_model_parallel_rank, get_model_parallel_world_size, initialize_model_parallel
-from xllm.models.transformer import TransformerOutputLayer
+from xllm.models.blocks import TransformerOutputLayer
 from xllm.modules.mtp import IGNORE_INDEX, MultiTokenPrediction, mtp_targets
 
 EOS = 2

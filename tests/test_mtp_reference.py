@@ -65,11 +65,11 @@ def main():
     x, y = tokens[:, :-1].contiguous(), tokens[:, 1:].contiguous()
 
     captured = {}
-    model.layers[-1].register_forward_hook(lambda module, inputs, output: captured.update(main=output[0]))
+    model.out_stream_read.register_forward_hook(lambda module, inputs, output: captured.update(main=output))
     model.embed.register_forward_hook(lambda module, inputs, output: captured.update(emb=output))
     for k, layer in enumerate(model.mtp.layers, start=1):
         layer.register_forward_hook(lambda module, inputs, output, k=k: captured.update({f"out{k}": output[0]}))
-        layer.block.register_forward_pre_hook(lambda module, inputs, k=k: captured.update({f"in{k}": inputs[0]}))
+        layer.proj.register_forward_hook(lambda module, inputs, output, k=k: captured.update({f"in{k}": output}))
     tok_loss, _, _ = model(tokens=x, targets=y, token_mask=None, multi_segments=True,
                            moe_router_load_balancing_type="dot" if args.moe else None)
     mtp_losses, mtp_masks, mtp_aux_loss = model.mtp.take_outputs()

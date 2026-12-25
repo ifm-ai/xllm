@@ -59,12 +59,7 @@ class AdaptiveWorkingMemory(nn.Module):
         xq = rearrange(xq, 'b l (h s) -> b h l s', h=self.n_heads)
         xq = F.softmax(xq, dim=-1, dtype=torch.float32).to(xq)
         xk = rearrange(xk, 'b l (k s) -> b k l s', k=self.n_kv_heads)
-        if xk.shape[3] == self.head_dim:
-            xqk = xkk = xk  # shared qk & kk
-        else:
-            assert xk.shape[3] == 2 * self.head_dim  # separate qk & kk
-            xqk = xk[:, :, :, :self.head_dim]
-            xkk = xk[:, :, :, self.head_dim:]
+        xqk = xkk = xk
         # softmax to qk
         xqk = F.softmax(xqk, dim=-1, dtype=torch.float32).to(xqk)
         xv = rearrange(xv, 'b l (k v) -> b k l v', k=self.n_kv_heads)
@@ -101,7 +96,7 @@ class AdaptiveWorkingMemory(nn.Module):
                 assert self.chunk_size < xqk.shape[2] <= self.chunk_size * 2
                 n_rep = self.n_heads // self.n_kv_heads
                 # B x K x S x V -> B x H x S x V
-                memory_ = repeat(memory, 'b h s v -> b (h n) s v', n=n_rep)
+                memory_ = repeat(memory.to(xq), 'b h s v -> b (h n) s v', n=n_rep)
                 # (B x H x L x S) x (B x H x S x V) -> B x H x L x V
                 out = torch.matmul(xq, memory_)
                 if segment_idx is not None:
@@ -136,7 +131,7 @@ class AdaptiveWorkingMemory(nn.Module):
         if memory is None:
             assert qkey.shape[2] == self.chunk_size
             assert prev_gate is None
-            memory = torch.zeros(bsz, self.n_kv_heads, self.head_dim, self.v_head_dim, dtype=qkey.dtype, device=qkey.device)
+            memory = torch.zeros(bsz, self.n_kv_heads, self.head_dim, self.v_head_dim, dtype=torch.float32, device=qkey.device)
             log_norm_term = torch.full((bsz, self.n_kv_heads, self.head_dim), float("-inf"), device=qkey.device)
         else:
             assert qkey.shape[2] == self.chunk_size * 2
@@ -156,10 +151,10 @@ class AdaptiveWorkingMemory(nn.Module):
             prev_kk = F.softmax(prev_kk_fp32, dim=-1).to(kkey)
             curr_log_norm_term = torch.logsumexp(prev_kk_fp32, dim=-1)
             log_norm_term = torch.logsumexp(torch.stack([curr_log_norm_term, log_norm_term], dim=0), dim=0)
-            ratio = torch.exp(curr_log_norm_term - log_norm_term)[..., None]
+            ratio = torch.exp(curr_log_norm_term - log_norm_term)[..., None]  # fp32
             if self.ortho:
                 # B x H x C x V -> B*H x C x V
-                rv = rearrange(torch.matmul(prev_qk, memory), 'b h c v -> (b h) c v')
+                rv = rearrange(torch.matmul(prev_qk, memory.to(prev_qk)), 'b h c v -> (b h) c v')
                 # B*H x C x V -> B x H x C x V
                 rv = rearrange(group_rms_norm(rv, None, 1, self.eps), '(b h) c v -> b h c v', b=bsz)
                 vv = rejection(prev_v, rv)
@@ -167,14 +162,14 @@ class AdaptiveWorkingMemory(nn.Module):
                 if prev_gate is not None:
                     prev_gate = prev_gate[..., None]
                     ratio = 1.0 - prev_gate + prev_gate * ratio
-                    gmemory = prev_gate.to(memory) * memory
+                    gmemory = prev_gate * memory  # fp32
                 else:
-                    gmemory = memory
+                    gmemory = memory  # fp32
                 # B x H x C x V
-                vv = prev_v - torch.matmul(prev_qk, gmemory)
+                vv = prev_v - torch.matmul(prev_qk, gmemory.to(prev_qk))
 
-            memory_update = torch.matmul(prev_kk, vv)
-            memory = torch.addcmul(memory, memory_update - memory, ratio.to(memory))
+            memory_update = torch.matmul(prev_kk, vv).float()  # fp32
+            memory = torch.addcmul(memory, memory_update - memory, ratio)
 
         return memory, log_norm_term
 
