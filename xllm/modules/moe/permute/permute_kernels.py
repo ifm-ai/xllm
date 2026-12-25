@@ -19,17 +19,17 @@ def _fused_y_perm_fwd_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    pid_token = tl.program_id(0)
+    pid_token = tl.program_id(0).to(tl.int64)
     pid_d = tl.program_id(1)
 
-    d_offsets = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    d_offsets = (pid_d * BLOCK_D + tl.arange(0, BLOCK_D)).to(tl.int64)
     d_mask = d_offsets < D
 
     acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
     for k in tl.static_range(0, K):
         flat_idx = pid_token * K + k
-        inv_idx = tl.load(inverse_indices_ptr + flat_idx)
+        inv_idx = tl.load(inverse_indices_ptr + flat_idx).to(tl.int64)
         y_vals = tl.load(y_ptr + inv_idx * D + d_offsets, mask=d_mask, other=0.0)
         score = tl.load(routing_scores_ptr + flat_idx)
         acc += y_vals.to(tl.float32) * score.to(tl.float32)
@@ -48,10 +48,10 @@ def _y_grad_bwd_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    pid_token = tl.program_id(0)
+    pid_token = tl.program_id(0).to(tl.int64)
     pid_d = tl.program_id(1)
 
-    d_offsets = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    d_offsets = (pid_d * BLOCK_D + tl.arange(0, BLOCK_D)).to(tl.int64)
     d_mask = d_offsets < D
 
     # Load grad_output[token] once, reuse for all K experts
@@ -61,7 +61,7 @@ def _y_grad_bwd_kernel(
 
     for k in tl.static_range(0, K):
         flat_idx = pid_token * K + k
-        inv_idx = tl.load(inverse_indices_ptr + flat_idx)
+        inv_idx = tl.load(inverse_indices_ptr + flat_idx).to(tl.int64)
         score = tl.load(routing_scores_ptr + flat_idx).to(tl.float32)
 
         # grad_y2[inv_idx] = grad_output[token] * score
@@ -84,10 +84,10 @@ def _scores_grad_bwd_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    pid_token = tl.program_id(0)
+    pid_token = tl.program_id(0).to(tl.int64)
     pid_d = tl.program_id(1)
 
-    d_offsets = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    d_offsets = (pid_d * BLOCK_D + tl.arange(0, BLOCK_D)).to(tl.int64)
     d_mask = d_offsets < D
 
     # Load grad_output[token] once, reuse for all K experts
@@ -97,7 +97,7 @@ def _scores_grad_bwd_kernel(
 
     for k in tl.static_range(0, K):
         flat_idx = pid_token * K + k
-        inv_idx = tl.load(inverse_indices_ptr + flat_idx)
+        inv_idx = tl.load(inverse_indices_ptr + flat_idx).to(tl.int64)
 
         # grad_score[flat_idx] += dot(grad_output[token], y2[inv_idx])
         # partial dot over this D-block; needs atomic add across D-blocks
@@ -120,10 +120,10 @@ def _fused_y_perm_bwd_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    pid_token = tl.program_id(0)
+    pid_token = tl.program_id(0).to(tl.int64)
     pid_d = tl.program_id(1)
 
-    d_offsets = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    d_offsets = (pid_d * BLOCK_D + tl.arange(0, BLOCK_D)).to(tl.int64)
     d_mask = d_offsets < D
 
     # Load grad_output[token] once, reuse for all K experts
@@ -133,7 +133,7 @@ def _fused_y_perm_bwd_kernel(
 
     for k in tl.static_range(0, K):
         flat_idx = pid_token * K + k
-        inv_idx = tl.load(inverse_indices_ptr + flat_idx)
+        inv_idx = tl.load(inverse_indices_ptr + flat_idx).to(tl.int64)
         score = tl.load(routing_scores_ptr + flat_idx).to(tl.float32)
 
         # grad_y2[inv_idx] = grad_output[token] * score

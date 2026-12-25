@@ -13,9 +13,9 @@ from tests.health.helpers import MASK, TARGETS, TOKENS, grouped_rms_norm, logged
 FLAGS = dict(enable_query_key_stats=True, enable_logits_stats=True)
 
 
-def _layer_or_rmsnorm_fwd(x, weight, bias, groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm):
+def _layer_or_rmsnorm_fwd(x, weight, bias, groups, eps, apply_rmsnorm):
     assert apply_rmsnorm
-    return grouped_rms_norm(x, weight, groups, rmsnorm_eps), None, None
+    return grouped_rms_norm(x, weight, groups, eps), None, None
 
 
 def _rmsnorm_fwd(x, weight, num_groups, eps):  # qk-norm: one group per head

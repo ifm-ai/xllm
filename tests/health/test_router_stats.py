@@ -7,8 +7,9 @@ import torch
 import torch.distributed as dist
 
 import xllm.distributed.initialize as parallel_state
-import xllm.health_metrics as health_metrics
-from xllm.health_metrics import HealthMetricCollector
+from tests.health.helpers import record_layer
+from xllm.metrics import health
+from xllm.metrics.health import HealthMetricCollector
 
 pytestmark = pytest.mark.usefixtures("single_process_group")
 
@@ -30,7 +31,7 @@ def flush(records, layers=None, num_layers=2, after_recording=None):
     collector = HealthMetricCollector(True, 1, num_layers, router_stats_layers={"moe": [1]} if layers is None else layers)
     collector.begin_step(0)
     for layer_idx in range(num_layers):
-        collector.record_activation(layer_idx, torch.ones(2))
+        record_layer(collector, layer_idx, torch.ones(2))
     for family, layer_idx, kwargs in records:
         collector.record_router_stats(family, layer_idx, **kwargs)
     collector.end_forward()
@@ -161,15 +162,16 @@ def test_router_stats_ride_in_the_existing_sum_packet(monkeypatch):
     calls = []
     for name in ("all_reduce", "reduce"):
         original = getattr(dist, name)
-        monkeypatch.setattr(health_metrics.dist, name, lambda tensor, *a, _f=original, _n=name, **kw: (
+        monkeypatch.setattr(health.dist, name, lambda tensor, *a, _f=original, _n=name, **kw: (
             calls.append((_n, kw.get("op"), tensor.numel())), _f(tensor, *a, **kw))[1])
 
     flush([("moe", 1, BASE | dict(aux_loss=torch.tensor(0.3)))])
 
     router_packet = len(LOADS) + 2 + 2  # loads, entropy sum and token count, aux sum and count
+    entries = 2 * 2  # two layers, two activation points each
     assert calls == [
         ("all_reduce", dist.ReduceOp.MAX, 1),
-        ("reduce", dist.ReduceOp.SUM, 2 * 2 + router_packet),  # two activation entries: sums and counts
-        ("reduce", dist.ReduceOp.MIN, 2),
-        ("reduce", dist.ReduceOp.MAX, 2),
+        ("reduce", dist.ReduceOp.SUM, 2 * entries + router_packet),  # sums and counts
+        ("reduce", dist.ReduceOp.MIN, entries),
+        ("reduce", dist.ReduceOp.MAX, entries),
     ]

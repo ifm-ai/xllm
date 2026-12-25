@@ -136,7 +136,7 @@ def recv_prev_key_or_value_grad_from_next(x, chunk_size, n_heads, head_dim):
 
 def recv_prev_memory(x, n_heads, qk_head_dim, v_head_dim):
     bsz = x.shape[0]
-    memory = torch.empty(bsz, n_heads, qk_head_dim, v_head_dim, dtype=x.dtype, device=x.device)
+    memory = torch.empty(bsz, n_heads, qk_head_dim, v_head_dim, dtype=torch.float32, device=x.device)
     memory, handle = _receive_tensor_from_prev(None, memory, async_op=True)
     return memory, handle
 
@@ -166,7 +166,7 @@ def send_log_norm_term_to_next(log_norm_term):
 
 def recv_memory_grad_from_next(x, n_heads, qk_head_dim, v_head_dim):
     bsz = x.shape[0]
-    memory_grad = torch.empty(bsz, n_heads, qk_head_dim, v_head_dim, dtype=x.dtype, device=x.device)
+    memory_grad = torch.empty(bsz, n_heads, qk_head_dim, v_head_dim, dtype=torch.float32, device=x.device)
     memory_grad, handle = _receive_grad_from_next(None, memory_grad, async_op=True)
     return memory_grad, handle
 

@@ -49,6 +49,7 @@ class DataLoaderConfig(Config):
     packing_type: str = "simple"  # Sequence packing strategy: simple = concatenation, bestfit = find best sequence to pack into to reduce truncations
     skip_long_docs: bool = False  # True skips overlong non-text docs; otherwise they are split into seq_len chunks
     max_consecutive_skips: int = 10000  # Fail a source that repeatedly produces no tokenized sample
+    drop_datasets: str = ""  # Comma-separated dataset paths, as written in the checkpoint's --data, to discard on resume
 
 
 @dataclass
@@ -98,14 +99,18 @@ class AdamWConf(Config):
     beta2: float = 0.95
     epsilon: float = 1e-8
     weight_decay: float = 0.1  # decoupled weight decay
-    # Per-role values (optim.optimizer=muon). Modules tag their parameters with a role (register_role,
+    # Per-role values (optim.optimizer=muon or adamw). Modules tag their parameters with a role (register_role,
     # xllm/optim/roles.py); AdamW then steps one param group per role, each at the values above unless the role
-    # replaces them. All unset: one AdamW group, as before. The Muon matrices are optim.muon's, not a role.
+    # replaces them. All unset: one AdamW group, as before. The matrices have no role: they take optim.muon's values
+    # with Muon, the values above with standalone AdamW.
     # Scaling rules (muP, Complete(d)P) are the launcher's: it sets these, model.embed_multiplier and the init stds.
     embed: AdamWRoleConf = field(default_factory=AdamWRoleConf)
+    affine_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # norm scales; no module registers it yet
+    bias_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # additive biases; no module registers it yet
     hidden_vector: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # norm gains, biases, gekko's conv kernels in the blocks
     final_norm: AdamWRoleConf = field(default_factory=AdamWRoleConf)
     readout: AdamWRoleConf = field(default_factory=AdamWRoleConf)
+    router: AdamWRoleConf = field(default_factory=AdamWRoleConf)  # MoE and MoVA router weights
 
     def roles(self) -> Dict[str, "AdamWRoleConf"]:
         """role -> its values, for the roles AdamW steps."""
@@ -135,6 +140,7 @@ class MuonConf(Config):
     momentum: float = 0.95
     nesterov: bool = False  # Nesterov momentum (Keller Jordan Muon, Moonlight)
     adjust_lr: str = "rms_norm"  # update scale: spectral_norm sqrt(fan_out / fan_in), rms_norm 0.2 sqrt(max(fan_out, fan_in)), or none (1)
+    per_head: bool = True  # orthogonalize attention weights per head; false applies each spec's fan_out_override
     scale_shape: str = "block"  # shape whose fans give adjust_lr's scale: block (each Newton-Schulz block, e.g. one head) or whole (the whole weight)
     weight_decay: float = 0.1  # decoupled weight decay
 
@@ -160,8 +166,6 @@ class OptimConf(Config):
 
     def __post_init__(self):
         assert self.optimizer in ['adamw', 'muon']
-        assert not self.adamw.roles_set() or self.optimizer == "muon", \
-            "per-role AdamW values (--optim.adamw.<role>.*) require optim.optimizer=muon"
         assert self.scheduler in ['linear', 'cosine', 'constant', 'wsd']
         assert self.warmup >= 0
         if self.scheduler == 'wsd':
@@ -174,6 +178,7 @@ class ModelConf(Config):
     ddp_backend: str = 'fsdp2'  # Distributed parameter sharding implementation: fsdp1 or fsdp2
     num_layers: int = 8
     model_dim: int = 1024  # Dimensions of token hidden state and residual stream
+    efficient_attention_layer: Optional[str] = None  # efficient attention layer in hybrid models
     full_attn_layer_list: Optional[str] = None  # Comma separated list of full attention layer indices
     # Attention
     chunk_size: int = 2048  # Used for local attention, memory update in Gekko and prefilling.
@@ -193,20 +198,30 @@ class ModelConf(Config):
     awm_orthogonal_update: bool = False  # Whether to apply orthogonal update when updating the memory in AWM
     apply_awm_gate: bool = False  # Whether to apply gating to AWM
     # MoE & MoVA
+    mova_router_type: str = "topk"  # Router of the MoVA: topk or dynamic
+    moe_router_type: str = "topk"  # Router of the MoE: topk or dynamic
     num_values: int = 0  # Num of value projections available for routing to in MoVA. 0 means MoVA off. Requires using MoE as well when using MoVA.
     num_activated_values: int = 0  # Num of activated value projections per token (top-k) in MoVA
+    mova_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected values. None means no scaling
     mova_backend: str = 'torch'  # sequential, nested, torch, or te
     num_experts: int = 0  # Num of experts to be routed in each MoE layer (not counting shared experts). 0 means using dense FFN
     num_activated_experts: int = 0  # Num of activated experts per token (top-k)
     num_shared_experts: int = 0  # Num of shared experts for each token, in addition to routed experts
     num_dense_layers: Optional[int] = None  # Number of initial dense layers. If None, defaults to 0 when MoE is enabled, otherwise to all layers.
     expert_inter_dim: int = 0  # Hidden dimension of the FFN in a single expert.
+    moe_latent_split: Optional[int] = None  # LatentMoE: routed experts run in a model_dim/split latent space, with split times the experts and top-k
     moe_router_score_func: str = 'sigmoid'  # sigmoid or softmax
-    moe_router_bias: bool = False  # Whether to include the router bias, only affects top-k selection.
+    moe_router_bias_update: Optional[str] = None  # Router bias update methods.
     moe_router_bias_update_rate: Optional[float] = None  # Update rate for the router bias during backprop
+    moe_router_bias_smebu_scaling_factor: Optional[float] = None  # SMEBU scaling factor
+    moe_router_bias_smebu_momentum: Optional[float] = None  # SMEBU momentum
     moe_router_scaling_factor: Optional[float] = None  # The scaling factor for outputs from selected experts. None means no scaling
     moe_expert_backend: str = 'torch'  # sequential, nested, torch, or te
     moe_permutation_backend: str = 'triton'  # Token permutation and unpermutation backend: torch or triton
+    # CEMA
+    cema_ndim: int = 16
+    cema_backend: str = 'seq'
+    cema_residual: bool = False
     # Causal conv1d
     causal_conv_width: int = 4  # Width of Q/K/V causal convolution kernel in Gekko. Currently supports 1-4 tokens
     causal_conv_backend: str = 'triton'  # triton or fla
@@ -217,12 +232,14 @@ class ModelConf(Config):
     init_std: Optional[float] = None  # Init std for gaussian; If None, deriving from input dimensions. he/xavier requires None
     init_embed_std: Optional[float] = None  # Std used to truncate normal init of embedding weights. If None, = 1 / sqrt(model_dim)
     init_logits_std: Optional[float] = None  # Std used to truncate normal init of output projection weights. If None, = 1 / sqrt(model_dim)
+    init_router_std: Optional[float] = None  # Std used to truncate normal init of router projection weights. If None, = 1 / sqrt(model_dim)
     # Input & output
     vocab_size: int = -1  # Defined later by tokenizer
     # Normalization
     timenorm_num_groups: int = 32  # Num of groups of features used in timestep decay normalization in Gekko.
     timenorm_beta1: float = 0.999  # Used in timestep decay normalization.
     timenorm_beta2: float = 0.9999  # Used in timestep decay normalization.
+    timenorm_sgc: Optional[float] = None  # surprise gain control in timestep decay normalization
     timenorm_backend: str = 'lookback'  # cub or lookback
     layernorm_num_groups: int = 1  # Num of groups of features in LayerNorm/RMSNorm.
     memory_efficient_norm: bool = False  # Whether to use norm output for backward to save activation memory. Unsupported by 'cub' timestep norm backend.
@@ -233,6 +250,7 @@ class ModelConf(Config):
     apply_rmsnorm: bool = False  # True = RMSNorm, False = LayerNorm
     residual_func: str = "base"  # Residual connection type: base/add means standard addition, ortho for orthogonal residuals.
     residual_heads: Optional[int] = None  # Num of feature groups for orthogonal residuals. Required when using residual_func='ortho'.
+    residual_stream_width: int = 1  # stream width of residual connection
     # Rope base
     rope_base: float = 100000  # RoPE frequency base
     rope_head_dim: Optional[int] = None  # RoPE dimensions per Q/K head. None means full head_dim, 0 disables RoPE.
@@ -263,8 +281,8 @@ class ModelConf(Config):
 
     @property
     def full_attention_layers(self) -> Optional[List[int]]:
-        if self.full_attn_layer_list is None:
-            return None
+        if self.full_attn_layer_list is None or len(self.full_attn_layer_list) == 0:
+            return []
 
         layers = [int(layer_id) for layer_id in self.full_attn_layer_list.split(',')]
         return layers
@@ -274,7 +292,7 @@ class ModelConf(Config):
         return self.embed_multiplier * self.embed_multiplier
 
     def __post_init__(self):
-        assert self.arch in ['transformer', 'gekko', 'hybrid']
+        assert self.arch in ['transformer', 'hybrid']
         assert self.ddp_backend in ['fsdp1', 'fsdp2']
         assert self.embed_multiplier > 0 and math.isfinite(self.stream_eps_scale), \
             f'model.embed_multiplier must be finite and > 0, got {self.embed_multiplier}'
@@ -286,6 +304,7 @@ class ModelConf(Config):
         assert self.moe_permutation_backend in ['torch', 'triton']
         assert self.timenorm_backend in ['cub', 'lookback']
         assert self.causal_conv_backend in ['fla', 'triton']
+        assert self.cema_backend in ['cub', 'seq']
 
         if self.fused_block:
             assert not self.layerwise_ckpt, 'disable layer-wise checkpointing when using fused block'
@@ -295,7 +314,7 @@ class ModelConf(Config):
 
         assert self.attn_act_func in ['softmax', 'softdelta']
         assert self.attn_gate_func in ['silu', 'softplus']
-        assert self.residual_func in ['base', 'add', 'ortho']
+        assert self.residual_func in ['base', 'ortho', 'ihc']
 
         if self.num_values > 0:
             assert 0 < self.num_activated_values <= self.num_values
@@ -305,11 +324,25 @@ class ModelConf(Config):
             assert 0 < self.num_activated_experts <= self.num_experts
             assert self.num_dense_layers is None or self.num_dense_layers <= self.num_layers
             assert self.expert_inter_dim > 0
+            assert self.moe_router_type in ['topk', 'dynamic'], self.moe_router_type
+            assert self.mova_router_type in ['topk', 'dynamic'], self.mova_router_type
             assert self.moe_router_score_func in ['softmax', 'sigmoid']
-            if self.moe_router_bias:
+            if self.moe_router_type == 'dynamic' or self.mova_router_type == 'dynamic':
+                assert self.moe_router_bias_update == 'qb', 'dynamic routing requires QB'
+            if self.moe_router_bias_update is not None:
+                assert self.moe_router_bias_update in ["sign", "sign_ctr", "smebu", "qb"]
                 assert self.moe_router_bias_update_rate > 0.0, f"Invalid MoE router bias update rate: {self.moe_router_bias_update_rate}"
+                if self.moe_router_bias_update == "smebu":
+                    assert self.moe_router_bias_smebu_scaling_factor is not None
+                    assert self.moe_router_bias_smebu_momentum is not None
         else:
             assert self.num_dense_layers is None
+
+        if self.moe_latent_split is not None:
+            assert self.num_experts > 0, "LatentMoE requires routed experts."
+            assert isinstance(self.moe_latent_split, int) and self.moe_latent_split > 1
+            assert self.model_dim % self.moe_latent_split == 0
+            assert (self.model_dim // self.moe_latent_split) % self.layernorm_num_groups == 0
 
         assert self.timenorm_num_groups <= 256
 
@@ -321,11 +354,10 @@ class ModelConf(Config):
             assert self.arch == 'hybrid', 'NoPE requires hybrid architecture'
 
         if self.arch == 'hybrid':
-            assert self.full_attn_layer_list is not None
+            assert self.efficient_attention_layer in ['gekko', 'hare']
 
-        if self.arch in ['transformer', 'hybrid']:
-            if self.fused_block:
-                assert self.causal_attn_backend is not None, 'requiring efficient attention when using fused block'
+        if self.fused_block:
+            assert self.causal_attn_backend is not None, 'requiring efficient attention when using fused block'
 
 
 @dataclass
@@ -397,6 +429,43 @@ class ValidConf(Config):
 
 
 @dataclass
+class HealthConf(Config):
+    enabled: bool = False
+    log_freq: int = 100
+    query_key_stats: bool = False
+    weight_norms: bool = False
+    gradient_norms: bool = False
+    logits_stats: bool = False
+    gekko_stats: bool = False
+    moe_stats: bool = False
+    mova_stats: bool = False
+    norm_gains: bool = False
+
+    def check(self, model: ModelConf) -> None:
+        families = (
+            self.query_key_stats, self.weight_norms, self.gradient_norms, self.logits_stats,
+            self.gekko_stats, self.moe_stats, self.mova_stats, self.norm_gains,
+        )
+        if not self.enabled:
+            assert not any(families), "Health statistics require health.enabled=true"
+            return
+        assert self.log_freq > 0
+        assert model.arch in ("transformer", "hybrid"), "Health metrics require Transformer or Hybrid"
+        if model.arch == "hybrid":
+            assert model.attn_act_func == "softmax", "Hybrid health metrics currently require softmax attention"
+        assert not self.gekko_stats or model.arch == "hybrid", "Gekko statistics require model.arch=hybrid"
+        assert not self.moe_stats or model.num_experts > 0, "MoE statistics require model.num_experts > 0"
+        assert not self.mova_stats or model.num_values > 0, "MoVA statistics require model.num_values > 0"
+        assert not (self.weight_norms or self.gradient_norms) or model.swiglu, "Matrix norms require SwiGLU"
+        # The fused Gekko block does not apply the AWM forget gate, which then has no gradient to log.
+        assert not (self.gradient_norms and model.arch == "hybrid" and model.fused_block and model.apply_awm_gate), (
+            "Gradient norms require the AWM forget gate to be trained: model.fused_block does not apply it"
+        )
+        # FSDP1 keeps the gains inside flat parameters, where a per-channel minimum is not reachable.
+        assert not self.norm_gains or model.ddp_backend == "fsdp2", "Norm gains require model.ddp_backend=fsdp2"
+
+
+@dataclass
 class TrainerConf(Config):
     slurm: Optional[SlurmConf]
     model: ModelConf
@@ -404,6 +473,7 @@ class TrainerConf(Config):
     valid: ValidConf
     tokenizer: TokenizerConf
     dataloader: DataLoaderConfig  # Configs for multi-source data loading.
+    health: HealthConf  # Training health metrics, logged every health.log_freq steps.
 
     # Training data / iterator
     data: str = ""  # Comma seperated data mix. Each mix is formatted as path:weight:json_key:source_format. Weights need not sum to 1.
@@ -423,15 +493,6 @@ class TrainerConf(Config):
     # Logging
     disable_workers_print: bool = False  # Whether to disable logging from non-main training processes (workers).
     disable_logging: bool = False  # Whether to disable metric logging via MetricLogger, including JSONL, TensorBoard, and W&B.
-    health_metrics: bool = False
-    health_log_freq: int = 100
-    health_query_key_stats: bool = False
-    health_weight_norms: bool = False
-    health_gradient_norms: bool = False
-    health_logits_stats: bool = False
-    health_gekko_stats: bool = False
-    health_moe_stats: bool = False
-    health_mova_stats: bool = False
 
     # Training hyperparameters
     batch_size: Optional[int] = None  # Num of sequences per DP rank per step. Set either this or global_batch_size.
@@ -527,43 +588,24 @@ class TrainerConf(Config):
         if self.optim.optimizer == "muon":
             assert self.model.ddp_backend == "fsdp2", "Muon requires FSDP2."
             assert self.dcp_for_optimizer, "Muon requires dcp_for_optimizer (sharded momentum)."
+        if self.optim.adamw.roles_set():  # FSDP1 flattens the parameters, so the roles' tags no longer find them
+            assert self.model.ddp_backend == "fsdp2", "per-role AdamW values (--optim.adamw.<role>.*) require FSDP2."
 
         # MoE
         if self.model.num_experts > 0:
             assert self.model.num_experts % self.model_parallel_size == 0, f"{self.model.num_experts}/{self.model_parallel_size}"
+            # Shared-expert hidden activation is replicated across TP ranks, but train.py seeds CUDA RNG per global rank,
+            # so each TP rank draws a different dropout mask before fc2's backward all-reduce (silently wrong gradients).
+            assert not (
+                self.model.num_shared_experts > 0 and self.model.hidden_dropout > 0 and self.model_parallel_size > 1
+            ), "hidden_dropout > 0 with shared experts is not supported when model_parallel_size > 1"
         if self.moe_router_load_balancing_type is not None:
             assert self.moe_router_load_balancing_type in ['dot', 'entropy']
             assert self.moe_aux_loss_coeff >= 0.0
         # freq checks
         assert self.dump_freq % self.log_freq == 0
         assert self.eval_freq < 0 or (self.eval_freq % self.log_freq == 0)
-        if self.health_metrics:
-            assert self.health_log_freq > 0
-            assert self.model.arch in ("transformer", "gekko"), "Health metrics require Transformer or Gekko"
-            if self.model.arch == "gekko":
-                assert self.model.attn_act_func == "softmax", "Gekko health metrics currently require softmax attention"
-                assert self.model.num_experts == 0 and self.model.num_values == 0, "Gekko health metrics currently require dense layers"
-        if self.health_gekko_stats:
-            assert self.health_metrics, "Gekko statistics require health_metrics=true"
-            assert self.model.arch == "gekko", "Gekko statistics require model.arch=gekko"
-        if self.health_query_key_stats:
-            assert self.health_metrics, "Query/key statistics require health_metrics=true"
-        if self.health_moe_stats:
-            assert self.health_metrics, "MoE statistics require health_metrics=true"
-            assert self.model.num_experts > 0, "MoE statistics require model.num_experts > 0"
-        if self.health_mova_stats:
-            assert self.health_metrics, "MoVA statistics require health_metrics=true"
-            assert self.model.num_values > 0, "MoVA statistics require model.num_values > 0"
-        if self.health_logits_stats:
-            assert self.health_metrics, "Logit statistics require health_metrics=true"
-        if self.health_weight_norms or self.health_gradient_norms:
-            assert self.health_metrics, "Matrix norms require health_metrics=true"
-            # Transformer layers may be dense, MoE or MoVA (experts and values are logged one by one).
-            # Gekko must be dense; the health_metrics gate above enforces it.
-            assert self.model.arch in ("transformer", "gekko"), (
-                "Matrix norms currently require a Transformer or Gekko"
-            )
-            assert self.model.swiglu, "Matrix norms require SwiGLU"
+        self.health.check(self.model)
 
         # async eval
         if self.async_eval_ngpus > 0:
@@ -578,9 +620,8 @@ class TrainerConf(Config):
         assert self.valid.seq_len % self.model.chunk_size == 0, f"{self.valid.seq_len}/{self.model.chunk_size}"
 
         assert self.model.num_heads % self.model_parallel_size == 0, f"{self.model.num_heads}/{self.model_parallel_size}"
-        if self.model.arch == 'transformer':
-            assert self.model.layernorm_num_groups == 1 or self.model.layernorm_num_groups % self.model_parallel_size == 0, \
-                f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"
-        elif self.model.arch in ['gekko', 'hybrid']:
+        assert self.model.layernorm_num_groups == 1 or self.model.layernorm_num_groups % self.model_parallel_size == 0, \
+            f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"
+        if self.model.arch in ['hybrid'] or self.model.num_values > 0:
             assert self.model.layernorm_num_groups % self.model_parallel_size == 0, \
                 f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"
