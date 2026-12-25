@@ -95,21 +95,24 @@ def optimizer_bytes(optimizer: torch.optim.Optimizer) -> int:
     A parameter that never gets a gradient gets no state; those that do not require one are left out.
     """
     total = 0
+    is_torch_adamw = isinstance(optimizer, torch.optim.AdamW)
     for group in optimizer.param_groups:
         algorithm = group.get("algorithm")
-        if algorithm is None and not isinstance(optimizer, torch.optim.AdamW):
+        if algorithm is None and not is_torch_adamw:
             raise ValueError(f"ft sizing: unknown optimizer state for {type(optimizer).__name__}")
         for p in group["params"]:
             if not p.requires_grad:
                 continue
             n = _local(p).numel()
-            if algorithm == "muon":
+            if is_torch_adamw:
+                moments = 3 if group.get("amsgrad") else 2
+                total += moments * n * _local(p).element_size() + STEP_BYTES
+            elif algorithm == "muon":
                 total += 4 * n
             elif algorithm == "adamw":
                 total += 2 * 4 * n + STEP_BYTES
             else:
-                moments = 3 if group.get("amsgrad") else 2
-                total += moments * n * _local(p).element_size() + STEP_BYTES
+                raise ValueError(f"ft sizing: unknown optimizer algorithm {algorithm!r}")
     return total
 
 

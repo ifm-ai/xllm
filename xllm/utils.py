@@ -113,6 +113,9 @@ def get_init_fn(mode, dim=None, std=None) -> Callable[[torch.Tensor], torch.Tens
         assert (dim is not None) or (std is not None), 'dim or std need to be specified'
         if std is None:
             std = 1.0 / math.sqrt(dim)
+        assert std >= 0, f'std must be non-negative, got {std}'
+        if std == 0.0:
+            return nn.init.zeros_
         a = -3 * std
         b = 3 * std
         init_fn = partial(nn.init.trunc_normal_, mean=0.0, std=std, a=a, b=b)
@@ -372,6 +375,8 @@ def get_sharded_optimizer_state(model, optimizer, dcp: bool) -> Dict[str, Any]:
 
 
 def set_sharded_optimizer_state(model, optimizer, optimizer_state_dict, dcp: bool):
+    loaded, built = ([len(g["params"]) for g in groups] for groups in (optimizer_state_dict["param_groups"], optimizer.param_groups))
+    assert loaded == built, f"optimizer checkpoint has param groups of sizes {loaded}, this run {built}: --optim.adamw.<role>.* differ"
     if dcp:
         state_dict_options = StateDictOptions(
             full_state_dict=False,

@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from xllm.config import DataLoaderConfig, ModelConf, OptimConf, SlurmConf, TokenizerConf, TrainerConf, ValidConf
+from xllm.config import DataLoaderConfig, HealthConf, ModelConf, OptimConf, SlurmConf, TokenizerConf, TrainerConf, ValidConf
 from xllm.ft.config import FtConf
 from xllm.ft.node import discover_node, existing_ancestor
 
@@ -18,6 +18,7 @@ def make_cfg(**kwargs) -> TrainerConf:
         model=ModelConf(),
         optim=OptimConf(),
         valid=ValidConf(),
+        health=HealthConf(),
         dataloader=DataLoaderConfig(),
         **kwargs,
     )

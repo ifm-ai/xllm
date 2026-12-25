@@ -25,6 +25,7 @@ from xllm.data.buffer_assembler.packer.packer import (
     BestFitPacker,
     IGNORE_INDEX
 )
+from xllm.metrics.data import batch_attention_work
 from xllm.data.data_types import PackedSeq, Batch
 from xllm.data.dataset_streamer.tokenizer import Tokenizer
 
@@ -54,6 +55,11 @@ class MultiSourceDataLoader:
     - num_workers: Number of tokenizer worker threads used during buffer refill.
     - max_consecutive_skips: Fail a source after this many consecutive records
       fail to produce tokenized features.
+    - drop_datasets: Comma-separated dataset paths to discard when resuming from a
+      checkpoint that has them. Any other checkpoint dataset missing from
+      data_mix_str is an error.
+    - context_parallel_size: Ranks a sequence is split across, for the attention
+      imbalance metric only.
     """
     def __init__(
         self,
@@ -69,11 +75,14 @@ class MultiSourceDataLoader:
         num_workers: int = 1,
         max_consecutive_skips: int = 10000,
         skip_long_docs: bool = False,
+        drop_datasets: str = "",
+        context_parallel_size: int = 1,
     ):
         dataset_weights, dataset_json_keys, dataset_source_formats = self._parse_data_mix_str(data_mix_str)
 
         self.seq_len = seq_len
         self.num_buffered_seq = num_buffered_seq
+        self.context_parallel_size = context_parallel_size
         self.batch_size = batch_size
 
         # shared components
@@ -130,6 +139,7 @@ class MultiSourceDataLoader:
             max_consecutive_skips=max_consecutive_skips,
             world_rank=world_rank,
             world_size=world_size,
+            drop_datasets=[path.strip() for path in drop_datasets.split(",") if path.strip()],
         )
         self._steps = 0
 
@@ -149,6 +159,10 @@ class MultiSourceDataLoader:
         
         padding_ratio = total_padding / total_tokens if total_tokens > 0 else 0.0
         truncation_ratio = truncation_count / self.batch_size if self.batch_size > 0 else 0.0
+        eos_id = getattr(self.tokenizer, "eos_id", None)
+        attn_work, cp_imbalance, segments = batch_attention_work(
+            [seq.x for seq in seqs], eos_id, self.context_parallel_size
+        )
         
         # Keep the model input contract uniform across ranks and batches.
         masks = [seq.mask for seq in seqs]
@@ -172,7 +186,14 @@ class MultiSourceDataLoader:
             src_infos=src_infos,
             padding_ratio=padding_ratio,
             truncation_ratio=truncation_ratio,
+            attn_work=attn_work,
+            cp_imbalance=cp_imbalance,
+            segments=segments,
         )
+
+    def buffer_stats(self) -> Dict[str, float]:
+        """Metrics of the buffer batches are drawn from now (xllm.metrics.data.refill_stats)."""
+        return self.assembler.buffer_stats()
 
     @staticmethod
     def _parse_data_mix_str(data_mix_str: str) -> Tuple[Dict[str, float], Dict[str, str], Dict[str, str]]:
