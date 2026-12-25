@@ -164,7 +164,7 @@ def _matrix_parameter_paths(layer: Any, fqns: list[str]) -> _MatrixParameterPath
 
 
 def _matrix_metric_path(
-    layer_idx: int, fqn: str, paths: _MatrixParameterPaths,
+    layer_idx: Union[int, str], fqn: str, paths: _MatrixParameterPaths,
 ) -> Optional[str]:
     for name, matrix_path in paths:
         if fqn == name:
@@ -388,7 +388,7 @@ class HealthMetricCollector:
         # One block per parameter: (metric names, squared l2 of each logical matrix in it, dashboard prefix).
         self.matrix_norm_blocks: List[_MatrixNormBlock] = []
         self.expected_matrix_norm_records: Optional[int] = None
-        self.matrix_norm_layouts: Dict[Tuple[int, str], _MatrixNormLayout] = {}
+        self.matrix_norm_layouts: Dict[Tuple[Union[int, str], str], _MatrixNormLayout] = {}
         self.fsdp2_matrix_norms: Optional[_FSDP2MatrixNorms] = None
         self.matrix_norm_names_checked = False
         self.logits_stats_record: Optional[Tuple[
@@ -620,7 +620,7 @@ class HealthMetricCollector:
         self._check_matrix_norm_records(plan.num_matrices)
 
     def _matrix_norm_layout(
-        self, layer: Any, layer_idx: int, fqn: str, shape: Any, paths: _MatrixParameterPaths,
+        self, layer: Any, layer_idx: Union[int, str], fqn: str, shape: Any, paths: _MatrixParameterPaths,
     ) -> _MatrixNormLayout:
         key = (layer_idx, fqn)
         if key not in self.matrix_norm_layouts:
