@@ -63,6 +63,7 @@ from xllm.metrics.monitor import GPUMonitor, Timings
 from xllm.metrics.metric_logger import MetricLogger, build_mlogger
 from xllm.ft.trainer import FtTrainer, prepare_log_dir as ft_prepare_log_dir
 from xllm.ft.trainer import ignore_requeue_signal as ft_ignore_requeue_signal
+from xllm.ft.trainer import ignore_requeue_signal as ft_ignore_requeue_signal
 from xllm.ft.trainer import memory_restart as ft_memory_restart
 from xllm.ft.trainer import pin_copy_rail as ft_pin_copy_rail
 from xllm.metrics.health_builder import build_health_collector

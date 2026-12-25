@@ -16,7 +16,8 @@ from xllm.distributed.slurm import get_local_rank
 from xllm.ft.node import gpus_per_node
 from xllm.ft.progress import Progress
 from xllm.ft.rail import is_rail, pin_ucx_rail, rail_nic
-from xllm.ft.replica import NO_COMMON_STEP_EXIT, Replica, job_slot_dir, restore
+from xllm.ft.replica import (NO_COMMON_STEP_EXIT, NODE_FAULT_EXIT, PEER_FAULT_EXIT, CopyTransportError, Replica,
+                              job_slot_dir, restore)
 from xllm.ft.sizing import startup_gate
 
 logger = logging.getLogger()
@@ -60,6 +61,16 @@ def ignore_requeue_signal():
     signal.signal(signal.SIGUSR1, signal.SIG_IGN)
 
 
+def exit_now(code: int):
+    """Exits with this code at once, the logs flushed: an interpreter shutdown would tear down the UCC groups, and a
+    UCC thread still waiting on a peer can crash the process (SIGSEGV) and lose the code."""
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 class FtTrainer:
     def __init__(self, cfg, model, optimizer):
         ignore_requeue_signal()  # already done at startup by train.py; also for a trainer built another way
@@ -76,8 +87,15 @@ class FtTrainer:
         # UCC on this node alone is tested by the first local rank of each NIC (the test starts two processes)
         local = get_local_rank()
         first = local == min(i for i in range(gpus_per_node()) if rail_nic(i, cfg.ft.ucx_net_devices) == nic)
-        self.replica = Replica(model, optimizer, cfg.ft.slot_dir, cfg.ft.k, cfg.ft.mtbf_sys, gpus_per_node(),
-                               self.gpu_peak, send_fraction, first)
+        try:
+            self.replica = Replica(model, optimizer, cfg.ft.slot_dir, cfg.ft.k, cfg.ft.mtbf_sys, gpus_per_node(),
+                                   self.gpu_peak, send_fraction, first)
+        except CopyTransportError as e:  # every rank raises it: the node at fault is replaced, like one with a bad GPU
+            logger.error(str(e))
+            if e.faulty_nodes:
+                mine = int(os.environ["RANK"]) // gpus_per_node() in e.faulty_nodes
+                exit_now(NODE_FAULT_EXIT if mine else PEER_FAULT_EXIT)
+            raise
         self.progress = Progress.for_trainer()  # None when ft runs without the agent
 
     def restore(self, cfg) -> Dict[str, Any]:
