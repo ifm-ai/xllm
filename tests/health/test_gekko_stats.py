@@ -15,7 +15,7 @@ STATS = ("mean", "min", "max")
 
 
 def _collector(num_layers=1, **flags):
-    flags.setdefault("enable_gekko_stats", True)
+    flags.setdefault("gekko_stats_layers", list(range(num_layers)))
     collector = HealthMetricCollector(enabled=True, freq=1, num_layers=num_layers, **flags)
     collector.begin_step(1)
     return collector
@@ -52,7 +52,7 @@ def _record_layer(collector, layer_idx=0, ratios=RATIOS, sca=SCA, awk=AWK):
 # Statistics
 
 def test_gekko_stats_turn_query_key_stats_on():
-    assert HealthMetricCollector(True, 1, 1, enable_gekko_stats=True).enable_query_key_stats
+    assert HealthMetricCollector(True, 1, 1, gekko_stats_layers=[0]).enable_query_key_stats
     assert not HealthMetricCollector(True, 1, 1).enable_query_key_stats
 
 
@@ -121,13 +121,25 @@ def test_each_layer_keeps_its_own_gekko_stats():
 
 
 def test_gekko_hooks_only_record_query_key_when_gekko_stats_are_off():
-    collector = _collector(enable_gekko_stats=False, enable_query_key_stats=True)
+    collector = _collector(gekko_stats_layers=None, enable_query_key_stats=True)
     _record_layer(collector)
 
     metrics = _flush(collector)
 
     assert "q_stats/layer_000/mean" in metrics
     assert not any(name.startswith("gekko_stats/") for name in metrics)
+
+
+def test_only_the_listed_layers_owe_gekko_stats():
+    collector = _collector(num_layers=3, gekko_stats_layers=[0, 2])  # layer 1 is a full-attention layer
+    _record_layer(collector, 0)
+    collector.record_query_key_stats(1, Q, K)
+    _record_layer(collector, 2)
+
+    metrics = _flush(collector)
+
+    assert {name.split("/")[1] for name in metrics if name.startswith("gekko_stats/")} == {"layer_000", "layer_002"}
+    assert all(f"q_stats/layer_{i:03d}/mean" in metrics for i in range(3))
 
 
 def test_gekko_records_must_follow_the_hook_order():
@@ -141,6 +153,8 @@ def test_gekko_records_must_follow_the_hook_order():
         collector.record_gekko_query_key_stats(0, Q, K, SQ, sca_key_l2=SK_L2)
     with pytest.raises(RuntimeError, match="Duplicate Gekko branches"):
         collector.record_gekko_branches(0, SCA, AWK, GATE)
+    with pytest.raises(RuntimeError, match="update ratio after the branches"):  # which reduced the ratios
+        collector.record_gekko_update_ratio(0, RATIOS[0])
 
 
 @pytest.mark.parametrize("partial, message", [

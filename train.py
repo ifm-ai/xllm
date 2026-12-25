@@ -62,10 +62,8 @@ from xllm.optim import build_optimizer, rescale_grads, restore_optimizer_config
 from xllm.metrics.monitor import GPUMonitor, Timings
 from xllm.metrics.metric_logger import MetricLogger, build_mlogger
 from xllm.ft.trainer import FtTrainer, prepare_log_dir as ft_prepare_log_dir
-from xllm.metrics.health import HealthMetricCollector, norm_gain_modules
+from xllm.metrics.health_builder import build_health_collector
 from xllm.metrics.data import data_metrics
-from xllm.modules.moe import moe_layer_ids
-from xllm.modules.moe import mova_layer_ids
 from xllm.configuration import cfg_from_cli
 try:
     import wandb
@@ -303,23 +301,7 @@ def main(cfg: TrainerConf):
             cfg.log_dir, k, enable_loggers, enable_wandb, enable_prefix_keys=k != "health"
         ) for k in to_log
     }
-    router_stats_layers = {}
-    if cfg.health.moe_stats:
-        router_stats_layers["moe"] = moe_layer_ids(model)
-    if cfg.health.mova_stats:
-        router_stats_layers["mova"] = mova_layer_ids(model)
-    health_collector = HealthMetricCollector(
-        enabled=enable_health,
-        freq=cfg.health.log_freq,
-        num_layers=cfg.model.num_layers,
-        enable_query_key_stats=cfg.health.query_key_stats,
-        enable_weight_norms=cfg.health.weight_norms,
-        enable_gradient_norms=cfg.health.gradient_norms,
-        enable_logits_stats=cfg.health.logits_stats,
-        enable_gekko_stats=cfg.health.gekko_stats,
-        norm_gains=norm_gain_modules(model) if cfg.health.norm_gains else None,
-        router_stats_layers=router_stats_layers,
-    )
+    health_collector = build_health_collector(cfg.health, model, cfg.model.num_layers, enabled=enable_health)
 
     model.train()
     state = State(step=0, scale=1.0, scale_updates=0, clip_cumulative=0)

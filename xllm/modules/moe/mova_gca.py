@@ -438,18 +438,7 @@ class GatedChunkMoVAttention(GatedChunkAttention):
         else:
             raise ValueError(f"Unknown attention gate function {self.attn_gate_fn}")
 
-        sca_key_l2 = None
-        if health.gekko_stats_enabled():
-            sca_key_l2 = torch.linalg.vector_norm(
-                sk.detach().unflatten(-1, (self.local_kv_heads, self.head_dim)),
-                dim=-1, dtype=torch.float32,
-            )
-        health.record_gekko_query_key_stats(
-            self.layer_id, xq.unflatten(-1, (self.local_heads, self.head_dim)),
-            xk.unflatten(-1, (self.local_kv_heads, self.head_dim)),
-            sq.unflatten(-1, (self.local_heads, self.head_dim)),
-            sca_key_l2=sca_key_l2,
-        )
+        health.record_gekko_mixer_query_key_stats(self.layer_id, xq, xk, sq, sk, self.head_dim)
 
         prev_sv = prev_v
         prev_av = prev_v.transpose(1, 2) if prev_v is not None else None
