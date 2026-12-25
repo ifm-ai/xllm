@@ -37,6 +37,7 @@ from xllm.ft.sizing import GpuPeakRecorder
 
 logger = logging.getLogger()
 
+PROBE_TRIES = 3  # failed probe copies (auto k) before copies are turned off
 COPY_PIECE_BYTES = 128 * 2**20  # the D2H of a copy is queued one piece of this size at a time (about 3.5 ms each)
 COPY_SEND_MIN_RATE = 0.25e9  # B/s: a paced send never goes slower than this
 HOST_GROUP_WARMUP_S = 120.0  # UCC that does not move 8 bytes in this time is broken
@@ -66,6 +67,22 @@ def slot_path(slot_dir: str, kind: str, rank: int, slot: int) -> Path:
 
 def meta_path(path: Path) -> Path:
     return path.with_suffix(".meta")
+
+
+LEASE_MAX_S = 600.0  # a lease older than this was left by a dumper that died: ignored
+
+
+def lease_path(path: Path) -> Path:
+    """Set by the agent's dumper while it reads a slot: the trainer does not overwrite a leased slot."""
+    return path.with_suffix(".lease")
+
+
+def leased(path: Path) -> bool:
+    lease = lease_path(path)
+    try:
+        return time.time() - lease.stat().st_mtime < LEASE_MAX_S
+    except FileNotFoundError:
+        return False
 
 
 def local_tensor(t: torch.Tensor) -> torch.Tensor:
@@ -404,6 +421,7 @@ class Replica:
         self.cost = CopyCost()
         self.in_flight = False  # a copy was in flight at the end of the last call of maybe_copy
         self.probe: Optional[int] = None  # auto k: the step of the first copy, until its cost is known
+        self.probe_failures = 0
 
     # ------------------------------------------------------------------ slots
     def _start_setup(self):
@@ -448,46 +466,61 @@ class Replica:
     def _maybe_copy(self, step: int, training_state: Callable[[], Dict[str, Any]]):
         if self.setup is None:
             self._start_setup()
-        if not self.gpu_peak.copies_allowed:
+        if not self.gpu_peak.copies_allowed or self.k < 0:
             return
-        forced = self.force_copy
-        if forced:
-            self.force_copy = False
-        elif self.auto and self.k == 0:
-            if self.probe is not None:  # the first copy was taken: wait for its cost, then copy every k steps
-                self._set_auto_k()
+        forced = self.force_copy  # pending until the copy starts: the GPU gate, a busy or leased slot only defer it
+        if not forced:
+            if self.auto and self.k == 0:
+                if self.probe is not None:  # the first copy was taken: wait for its cost, then copy every k steps
+                    self._set_auto_k()
+                    return
+            elif self.auto and step - self.last_copy[1] < self.k:
                 return
-        elif self.auto and step - self.last_copy[1] < self.k:
-            return
-        elif not self.auto and step % self.k != 0:
-            return
+            elif not self.auto and step % self.k != 0:
+                return
+        slot = 0 if self.own_newest is None else 1 - self.own_newest
+        if leased(slot_path(self.slot_dir, "own", self.rank, slot)):
+            # the agent is dumping the older copy (a dump can take longer than k steps): overwrite the newer one
+            # meanwhile, so the copies, and the step a memory restore reaches, do not stall for the whole dump
+            slot = 1 - slot
+        dumping = leased(slot_path(self.slot_dir, "own", self.rank, slot))  # both: a stale lease of a dead dumper
         # every rank must take the same branch: the copy, and the auto k from the measured cost, are agreed here
         cost, t = self.cost.cost(), self.cost.step_time()
-        blocked = torch.tensor([float(self.busy), float(not self.ready), -1.0 if cost is None else cost,
+        blocked = torch.tensor([float(self.busy), float(not self.ready), float(dumping), -1.0 if cost is None else cost,
                                 -1.0 if t is None else t], device="cuda", dtype=torch.float64)
         dist.all_reduce(blocked, op=dist.ReduceOp.MAX)
-        busy, unready, cost, t = blocked.tolist()
+        busy, unready, dumping, cost, t = blocked.tolist()
         if self.auto and self.k > 0 and cost >= 0 and t > 0:
             self._update_k(cost, t)
-        if busy or unready:
-            why = "the previous copy is still being sent" if busy else "the slots are not set up"
+        if busy or unready or dumping:
+            why = ("the previous copy is still being sent" if busy else "the slots are not set up" if unready
+                   else "both own slots are leased by the agent's dumps")
             # with a copy after every step, one that takes longer than a step skips the next: expected, not a warning
             (logger.info if busy and self.k == 1 else logger.warning)(f"ft: copy at step {step} skipped, {why}")
-            if forced:
-                self.force_copy = True
             return
+        self.force_copy = False
         if self.auto and self.k == 0:
             self.probe = step  # this copy (also a forced one) gives the first cost
-        self._start_copy(step, training_state())
+        self._start_copy(step, training_state(), slot)
 
     def _set_auto_k(self) -> bool:
         """Auto k, after the first copy: once every rank knows its cost, k* = sqrt(2 C MTBF) / t. False while some
-        rank does not (one all-reduce per step until then)."""
+        rank does not (one all-reduce per step until then). A first copy that failed on some rank is taken again, at
+        most PROBE_TRIES times; then copies are off for the run."""
         cost, t = self.cost.cost(), self.cost.step_time()
-        known = torch.tensor([float(cost is None or t is None), cost or 0.0, t or 0.0], device="cuda",
+        copy = next((c for c in reversed(self.timings) if c["step"] == self.probe), None)
+        failed = copy is not None and not self.busy and not copy.get("published")
+        known = torch.tensor([float(cost is None or t is None), cost or 0.0, t or 0.0, float(failed)], device="cuda",
                              dtype=torch.float64)
         dist.all_reduce(known, op=dist.ReduceOp.MAX)
-        missing, cost, t = known.tolist()
+        missing, cost, t, failed = known.tolist()
+        if failed:
+            self.probe_failures += 1
+            self.probe = None
+            if self.probe_failures >= PROBE_TRIES:
+                self.k = -1
+                logger.error(f"ft: {PROBE_TRIES} copies failed in a row; in-memory copies are off for this run")
+            return False
         if missing:
             return False
         self._update_k(cost, t)
@@ -510,13 +543,12 @@ class Replica:
             copy["stall_s"] = start.elapsed_time(end) / 1e3
         return None if copy["stall_s"] is None else copy["host_s"] + copy["queue_wait_s"] + copy["stall_s"]
 
-    def _start_copy(self, step: int, training_state: Dict[str, Any]):
+    def _start_copy(self, step: int, training_state: Dict[str, Any], slot: int):
         t0 = timer()
         if self.timings and self.rank == 0 and self._hold(self.timings[-1]) is not None:
             last = self.timings[-1]
             logger.info(f"ft: copy of step {last['step']} held the training loop {self._hold(last):.3f} s "
                         f"({last['queue_wait_s'] + last['stall_s']:.3f} s at the optimizer step)")
-        slot = 0 if self.own_newest is None else 1 - self.own_newest
         params, buffers = state_parts(self.model, self.optimizer)
         assert sum(nbytes(t) for t in params + buffers) == self.nbytes, "the training state changed size"
         meta = pickle.dumps({"step": step, "epoch": run_epoch(), "rank": self.rank, "nbytes": self.nbytes,
@@ -619,6 +651,7 @@ class Replica:
                 copied = meta
                 publish(slot_path(self.slot_dir, "own", self.rank, slot), meta)
                 self.own_newest = slot
+                record["published"] = True
         except Exception as e:  # e.g. /dev/shm full: this copy is lost (its meta was removed first), the next one retries
             logger.error(f"ft: own copy of step {record['step']} failed: {e!r}")
         try:
@@ -802,4 +835,51 @@ def restore(replica: Replica) -> Optional[Dict[str, Any]]:
                                           replica.peer_src)
     replica.force_copy = True  # after the first good step, copy at once: fresh copies everywhere
     logger.info(f"ft: restored step {step} from memory{' (state received from its holder)' if node_replaced else ''}")
+    return meta["training_state"]
+
+
+# ---------------------------------------------------------------------- agent dumps on disk
+DUMP_LOAD_EXIT = 77  # loading the chosen agent dump failed: the agent marks it bad and the next candidate is used
+
+
+def dump_files(dump_dir: Path, rank: int) -> Tuple[Path, Path, Path]:
+    """A rank's payload, metadata and completion marker inside an agent dump."""
+    return dump_dir / f"rank{rank:06d}.slot", dump_dir / f"rank{rank:06d}.meta", dump_dir / f"rank{rank:06d}.ok"
+
+
+def restore_from_dump(replica: Replica, dump_dir: Path) -> Dict[str, Any]:
+    """
+    Loads this rank's state from a committed agent dump (the slot payload byte for byte, written by the agent
+    from the in-memory copies) with the same unpack as a memory restore, after checking its size and crc32.
+    Raises on any mismatch; the caller exits with DUMP_LOAD_EXIT.
+    """
+    import json
+    import zlib
+
+    payload_path, meta_file, ok_file = dump_files(dump_dir, replica.rank)
+    ok = json.loads(ok_file.read_text())
+    data = payload_path.read_bytes()
+    if len(data) != ok["bytes"] or zlib.crc32(data) != ok["crc32"]:
+        raise RuntimeError(f"ft dump {payload_path} is damaged (size or crc32 does not match its marker)")
+    meta_bytes = meta_file.read_bytes()
+    if zlib.crc32(meta_bytes) != ok["meta_crc32"]:
+        raise RuntimeError(f"ft dump {meta_file} is damaged (crc32 does not match its marker)")
+    meta = pickle.loads(meta_bytes)
+    if meta["step"] != ok["step"]:
+        raise RuntimeError(f"ft dump {dump_dir}: metadata of step {meta['step']}, marker of step {ok['step']}")
+    init_optimizer_state(replica.model, replica.optimizer)
+    tensors = state_tensors(replica.model, replica.optimizer)
+    nbytes = sum(t.numel() * t.element_size() for t in tensors)
+    if meta["rank"] != replica.rank or meta["nbytes"] != nbytes or len(data) != nbytes:
+        raise RuntimeError(f"ft dump {dump_dir} does not match this run's training state")
+    unpack(tensors, torch.frombuffer(bytearray(data), dtype=torch.uint8))  # tensor by tensor from the host
+    # copies newer than the dump belong to a run that is abandoned now (as after a memory restore)
+    drop_newer(lambda s: slot_path(replica.slot_dir, "own", replica.rank, s), replica.rank, meta["step"])
+    replica.own_newest = newest_slot(lambda s: slot_path(replica.slot_dir, "own", replica.rank, s), replica.rank)
+    if replica.peer_src is not None:
+        path_of = lambda s: slot_path(replica.slot_dir, "peer", replica.peer_src, s)  # noqa: E731
+        drop_newer(path_of, replica.peer_src, meta["step"])
+        replica.peer_newest = newest_slot(path_of, replica.peer_src)
+    replica.force_copy = True
+    logger.info(f"ft: restored step {meta['step']} from the agent dump {dump_dir}")
     return meta["training_state"]

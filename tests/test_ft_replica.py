@@ -118,6 +118,38 @@ def test_the_send_rate_spreads_a_copy_over_a_share_of_the_copy_interval():
     assert send_rate(gib, 0.0, 0.5) is None
 
 
+def test_a_forced_copy_stays_pending_while_the_slot_is_busy(monkeypatch, tmp_path):
+    import types
+
+    import xllm.ft.replica as rep
+
+    replica = rep.Replica.__new__(rep.Replica)
+    replica.gpu_peak = types.SimpleNamespace(copies_allowed=True)
+    replica.k, replica.force_copy, replica.busy, replica.ready, replica.own_newest = 10, True, True, True, 0
+    replica.slot_dir, replica.rank, replica.setup = str(tmp_path), 0, object()
+    replica.auto, replica.cost, replica.in_flight, replica.pending = False, rep.CopyCost(), False, None
+    started = []
+    replica._start_copy = lambda step, state, slot: started.append((step, slot))
+    monkeypatch.setattr(rep.torch, "tensor", lambda v, **kw: types.SimpleNamespace(tolist=lambda: v))
+    monkeypatch.setattr(rep.dist, "all_reduce", lambda t, op=None, group=None: None)
+    replica.maybe_copy(3, dict)
+    assert started == [] and replica.force_copy  # busy: deferred, not dropped
+    replica.busy = False
+    lease = [rep.lease_path(rep.slot_path(str(tmp_path), "own", 0, s)) for s in (0, 1)]
+    lease[0].parent.mkdir(parents=True)
+    lease[0].touch()
+    lease[1].touch()
+    replica.maybe_copy(4, dict)
+    assert started == [] and replica.force_copy  # both slots leased (a stale lease): deferred
+    lease[0].unlink()
+    replica.maybe_copy(5, dict)
+    assert started == [(5, 0)] and not replica.force_copy  # the older slot is being dumped: into the newer one
+    lease[1].unlink()
+    replica.force_copy = True
+    replica.maybe_copy(6, dict)
+    assert started[-1] == (6, 1)  # no dump: into the slot not written last, as usual
+
+
 def run_ranks(candidates):
     """agree_step on every rank at once, with an all-reduce MIN over threads."""
     from xllm.ft.replica import agree_step
@@ -388,7 +420,7 @@ def test_the_copy_holds_the_state_of_the_copy_step_and_publishes_its_metadata_la
     big = torch.randn(4096, 4096, device="cuda")
     for _ in range(20):  # keep the GPU busy, so the copy is still in flight below
         big = big @ big / 4096
-    r._start_copy(5, {"step": 5})
+    r._start_copy(5, {"step": 5}, 0)
     model.bias.add_(1.0)  # the next backward
     r.wait_copy()
     with torch.no_grad():
@@ -398,7 +430,7 @@ def test_the_copy_holds_the_state_of_the_copy_step_and_publishes_its_metadata_la
     name = slot_path(str(tmp_path), "own", 0, 0).name
     assert events == [("invalidate", name), ("publish", name, expected)]
     assert r.own_newest == 0 and r.timings[0]["d2h_s"] is not None
-    r._start_copy(6, {"step": 6})  # the next copy goes to the other slot
+    r._start_copy(6, {"step": 6}, 1)  # the next copy goes to the other slot
     r.wait_copy()
     r.thread.join()
     assert events[-1][1] == slot_path(str(tmp_path), "own", 0, 1).name and r.own_newest == 1
