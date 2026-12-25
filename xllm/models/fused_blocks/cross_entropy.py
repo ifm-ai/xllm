@@ -5,12 +5,14 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from xllm.data import IGNORE_INDEX
 from xllm.distributed import (
     get_model_parallel_group,
     get_model_parallel_rank,
     get_model_parallel_world_size,
 )
 from xllm.distributed.utils import reshape_gathered_tensor_along_specific_dim
+from xllm.metrics.health import LogitsStats
 from .distributed import (
     all_gather,
     all_reduce,
@@ -18,13 +20,6 @@ from .distributed import (
 )
 
 NUM_BLOCKS_PER_CHUNK = 1
-
-
-class LogitsStats(NamedTuple):
-    sum: Tensor
-    count: Tensor
-    minimum: Tensor
-    maximum: Tensor
 
 
 class FusedCrossEntropyOutput(NamedTuple):
@@ -280,7 +275,7 @@ def fused_linear_cross_entropy_fwd(
     target: Tensor,
     mask: Optional[Tensor] = None,
     class_weight: Optional[Tensor] = None,
-    ignore_index: int = -100,
+    ignore_index: int = IGNORE_INDEX,
     label_smoothing: float = 0.0,
     compute_grad: bool = False,
     gather_input: bool = True,
@@ -312,7 +307,7 @@ def fused_linear_cross_entropy_bwd(
     target: Optional[Tensor],
     mask: Optional[Tensor] = None,
     class_weight: Optional[Tensor] = None,
-    ignore_index: int = -100,
+    ignore_index: int = IGNORE_INDEX,
     label_smoothing: float = 0.0,
     gather_input: bool = True,
 ) -> Tuple[Tensor, Tensor]:

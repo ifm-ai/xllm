@@ -17,10 +17,16 @@ from xllm.modules.fused_ops import (
     flash_attention_bwd as flash_bwd,
     xattn_causal_flash_attn_fwd as xattn_fwd,
     xattn_causal_flash_attn_bwd as xattn_bwd,
+    xattn_softdelta_attn_fwd,
+    xattn_softdelta_attn_bwd,
+    cema_coeffs_fwd,
+    cema_coeffs_bwd,
+    cema_scan_fwd,
+    cema_scan_bwd,
     causal_conv1d_fwd as conv1d_fwd,
     causal_conv1d_bwd as conv1d_bwd,
-    sliding_chunk_attention_fwd as sca_fwd,
-    sliding_chunk_attention_bwd as sca_bwd,
+    sliding_chunk_softmax_attention_fwd as sca_fwd,
+    sliding_chunk_softmax_attention_bwd as sca_bwd,
     multi_group_matmul_fwd,
     multi_group_matmul_bwd,
 )
@@ -48,7 +54,7 @@ def timenorm_fwd(
     backend: str,
 ):
     gamma = gamma + 1.0
-    timestep_norm_fwd = xllm_ops.group_timestep_decay_norm_cub_fwd if backend == 'cub' else xllm_ops.group_timestep_decay_norm_fwd
+    timestep_norm_fwd = xllm_ops.group_timestep_decay_norm_cub_fwd if backend == 'cub' else xllm_ops.group_timestep_decay_norm_lookback_fwd
     y, count, mean, var, cummean, cumrstd = timestep_norm_fwd(
         x, bos_mask, prev_count, prev_mean, prev_var, gamma, beta, None, num_groups, beta1, beta2, eps,
     )
@@ -82,7 +88,7 @@ def timenorm_bwd(
             gamma, None, num_groups, beta1, beta2
         )
     else:
-        x_grad, prev_mean_grad, prev_var_grad, gamma_grad, beta_grad = xllm_ops.group_timestep_decay_norm_bwd(
+        x_grad, prev_mean_grad, prev_var_grad, gamma_grad, beta_grad = xllm_ops.group_timestep_decay_norm_lookback_bwd(
             y_grad, mean_grad, var_grad, x_or_y, prev_count, bos_mask, cummean, cumrstd,
             gamma, beta, None, num_groups, beta1, beta2, eps, memory_efficient
         )
@@ -164,48 +170,50 @@ def cema_fwd(
     theta: Tensor,
     gamma: Tensor,
     bos_mask: Optional[Tensor],
-    ndim: int,
     backend: str,
-) -> Tuple[Tensor, Optional[Tensor], Tensor, Tensor]:
+    residual: bool,
+) -> Tuple[Tensor, Optional[Tensor], Optional[Tuple[Tensor, ...]],
+           Tensor, Tensor, Tensor]:
     # calc coeffs
-    p, q, gamma = _cema_coeffs_fwd(alpha, delta, theta, gamma, ndim)
+    p, q, gamma = cema_coeffs_fwd(
+        alpha.float(), delta.float(), theta.float(), gamma.float()
+    )
 
-    cema_scan_fwd = xllm_ops.cema_cub_scan_fwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_fwd
-    # B x D x L
-    residual = x
-    output, h, chunk_decay, chunk_gain = cema_scan_fwd(x, p, q, gamma, bos_mask, hx)
-    # residual
-    output = output + residual
-    return output, h, chunk_decay, chunk_gain
+    # B x L x D
+    output, h, states = cema_scan_fwd(x, hx, p, q, gamma, bos_mask, backend, residual)
+
+    return output, h, states, p, q, gamma
 
 
 def cema_bwd(
     y_grad: Tensor,
     h_grad: Optional[Tensor],
     x: Tensor,
-    chunk_decay: Tensor,
-    chunk_gain: Tensor,
+    hx: Optional[torch.Tensor],
+    states: Optional[Tuple[Tensor, ...]],
+    p: Tensor,
+    q: Tensor,
+    gamma: Tensor,
     bos_mask: Optional[Tensor],
     alpha: Tensor,
     delta: Tensor,
     theta: Tensor,
-    gamma: Tensor,
-    ndim: int,
     backend: str,
+    residual: bool
 ) -> Tuple[Tensor, Optional[Tensor], Tensor, Tensor, Tensor, Tensor]:
-    # re-calc coeffs
-    p, q, gamma = _cema_coeffs_fwd(alpha, delta, theta, gamma, ndim)
-
-    cema_scan_bwd = xllm_ops.cema_cub_scan_bwd if backend == 'cub' else xllm_ops.cema_blelloch_scan_bwd
-    # B x D x L
-    x_grad_residual = y_grad
-    x_grad, p_grad, q_grad, gamma_grad, hx_grad = cema_scan_bwd(
-        y_grad, h_grad, chunk_decay, chunk_gain, x, p, q, gamma, bos_mask
+    # B x L x D
+    x_grad, hx_grad, p_grad, q_grad, gamma_grad = cema_scan_bwd(
+        y_grad, h_grad, x, hx, p, q, gamma, bos_mask, states, backend, residual
     )
-    x_grad = x_grad + x_grad_residual
 
-    alpha_grad, delta_grad, theta_grad, gamma_grad = _cema_coeffs_bwd(p_grad, q_grad, gamma_grad, p, q, theta, delta, ndim)
+    alpha_grad, delta_grad, theta_grad, gamma_grad = cema_coeffs_bwd(
+        p_grad, q_grad, gamma_grad, alpha.float(), delta.float(), theta.float()
+    )
 
+    alpha_grad = alpha_grad.to(x)
+    delta_grad = delta_grad.to(x)
+    theta_grad = theta_grad.to(x)
+    gamma_grad = gamma_grad.to(x)
     return x_grad, hx_grad, alpha_grad, delta_grad, theta_grad, gamma_grad
 
 
@@ -334,15 +342,14 @@ def layer_or_rmsnorm_fwd(
     weight: Optional[Tensor],
     bias: Optional[Tensor],
     num_groups: int,
-    layernorm_eps: float,
-    rmsnorm_eps: float,
+    eps: float,
     apply_rmsnorm: bool,
 ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
     if apply_rmsnorm:
         x_mean = None
-        y, x_invvar = rmsnorm_fwd(x, weight, num_groups, rmsnorm_eps)
+        y, x_invvar = rmsnorm_fwd(x, weight, num_groups, eps)
     else:
-        y, x_mean, x_invvar = layernorm_fwd(x, weight, bias, num_groups, layernorm_eps)
+        y, x_mean, x_invvar = layernorm_fwd(x, weight, bias, num_groups, eps)
 
     return y, x_mean, x_invvar
 
@@ -413,7 +420,7 @@ def normalize_bwd(
     return x_grad, grad_weight, grad_bias
 
 
-def recompute_flash_attention_lse(
+def recompute_flash_attention(
     xq: Tensor,
     xk: Tensor,
     xv: Tensor,
@@ -424,7 +431,7 @@ def recompute_flash_attention_lse(
     rng_state: Optional[Tensor],
     stability_control: int,
     backend: str,
-) -> Tuple[Tensor, Tensor, Tensor, Optional[Tensor]]:
+) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
     if rng_state is not None:
         assert dropout > 0, dropout
         org_rng_state = torch.cuda.get_rng_state()
@@ -432,7 +439,7 @@ def recompute_flash_attention_lse(
     else:
         org_rng_state = None
 
-    y, y_for_bwd, lse, flash_rng_state, _ = flash_attention_fwd(
+    y, lse, flash_rng_state, _ = flash_attention_fwd(
         xq, xk, xv, bos_mask, segments, scale, dropout, stability_control, backend, save_aux=True
     )
     if rng_state is not None:
@@ -440,7 +447,7 @@ def recompute_flash_attention_lse(
         assert org_rng_state is not None
         torch.cuda.set_rng_state(org_rng_state)
 
-    return y, y_for_bwd, lse, flash_rng_state
+    return y, lse, flash_rng_state
 
 
 def flash_attention_fwd(
@@ -454,7 +461,7 @@ def flash_attention_fwd(
     stability_control: int,
     backend: str,
     save_aux: bool
-) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor],
+) -> Tuple[Tensor, Optional[Tensor],
            Optional[Tensor], Optional[Tensor]]:
     rng_state = None if dropout == 0 else torch.cuda.get_rng_state()
     if backend == 'flash':
@@ -468,24 +475,25 @@ def flash_attention_fwd(
         y, lse, flash_rng_state = flash_fwd(
             xq, xk, xv, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scale, dropout, True,
         )
-        y_for_bwd = y if save_aux else None
         lse = lse if save_aux else None
     elif backend == 'xattn':
+        assert dropout == 0, 'xattn causal attn does not support attention drop.'
+        flash_rng_state = None
         if segments is not None:
             segidx, total_seqlen_k = segments
             xk = xk[:, -total_seqlen_k:]
             xv = xv[:, -total_seqlen_k:]
-            bos_mask = bos_mask[:, -total_seqlen_k:]
+            if bos_mask is not None:
+                bos_mask = bos_mask[:, -total_seqlen_k:]
             segidx = segidx[:, -total_seqlen_k:]
         else:
             segidx = None
 
-        y, y_for_bwd, lse = xattn_fwd(xq, xk, xv, scale, bos_mask, segidx, stability_control, requires_grad=save_aux)
-        flash_rng_state = None
+        y, lse = xattn_fwd(xq, xk, xv, scale, bos_mask, segidx, stability_control, requires_grad=save_aux)
     else:
         raise ValueError(f"Unknown causal attention backend: {backend}")
 
-    return y, y_for_bwd, lse, flash_rng_state, rng_state
+    return y, lse, flash_rng_state, rng_state
 
 
 def flash_attention_bwd(
@@ -521,7 +529,8 @@ def flash_attention_bwd(
             segidx, total_seqlen_k = segments
             xk = xk[:, -total_seqlen_k:]
             xv = xv[:, -total_seqlen_k:]
-            bos_mask = bos_mask[:, -total_seqlen_k:]
+            if bos_mask is not None:
+                bos_mask = bos_mask[:, -total_seqlen_k:]
             segidx = segidx[:, -total_seqlen_k:]
         else:
             segidx = None
@@ -531,6 +540,114 @@ def flash_attention_bwd(
         )
     else:
         raise ValueError(f"Unknown causal attention backend: {backend}")
+
+
+def recompute_softdelta_attn(
+    xq: torch.Tensor,
+    kq: torch.Tensor,
+    xk: torch.Tensor,
+    xv: torch.Tensor,
+    g: torch.Tensor,
+    bos_mask: Optional[Tensor],
+    segments: Optional[Any],
+    scale: Optional[float],
+    dropout: float,
+    rng_state: Optional[Tensor],
+    stability_control: int,
+    backend: str,
+) -> Tuple[Tensor, Tensor, Tensor, Optional[Tensor]]:
+    if rng_state is not None:
+        assert dropout > 0, dropout
+        org_rng_state = torch.cuda.get_rng_state()
+        torch.cuda.set_rng_state(rng_state)
+    else:
+        org_rng_state = None
+
+    y, readers, lse, flash_rng_state, _ = softdelta_attn_fwd(
+        xq, kq, xk, xv, g, bos_mask, segments, scale, dropout, stability_control, backend, save_aux=True
+    )
+
+    if rng_state is not None:
+        # reset the original rng state
+        assert org_rng_state is not None
+        torch.cuda.set_rng_state(org_rng_state)
+
+    return y, readers, lse, flash_rng_state
+
+
+def softdelta_attn_fwd(
+    xq: torch.Tensor,
+    kq: torch.Tensor,
+    xk: torch.Tensor,
+    xv: torch.Tensor,
+    g: torch.Tensor,
+    bos_mask: Optional[Tensor],
+    segments: Optional[Any],
+    scale: Optional[float],
+    dropout: float,
+    stability_control: int,
+    backend: str,
+    save_aux: bool
+) -> Tuple[Tensor, Optional[Tensor], Tensor,
+           Optional[Tensor], Optional[Tensor]]:
+    rng_state = None if dropout == 0 else torch.cuda.get_rng_state()
+    if backend == 'xattn':
+        assert dropout == 0, 'xattn softdelta attn does not support attention drop.'
+        flash_rng_state = None
+        if segments is not None:
+            segidx, total_seqlen_k = segments
+            xk = xk[:, -total_seqlen_k:]
+            xv = xv[:, -total_seqlen_k:]
+            if bos_mask is not None:
+                bos_mask = bos_mask[:, -total_seqlen_k:]
+            segidx = segidx[:, -total_seqlen_k:]
+        else:
+            segidx = None
+
+        y, readers, lse = xattn_softdelta_attn_fwd(
+            xq, kq, xk, xv, g, scale, bos_mask, segidx, stability_control, save_aux
+        )
+    else:
+        raise ValueError(f"Unknown softdelta attention backend: {backend}")
+
+    return y, readers, lse, flash_rng_state, rng_state
+
+
+def softdelta_attn_bwd(
+    y_grad: Tensor,
+    y: Tensor,
+    xq: Tensor,
+    kq: Tensor,
+    xk: Tensor,
+    xv: Tensor,
+    g: Tensor,
+    readers: Tensor,
+    lse: Tensor,
+    bos_mask: Optional[Tensor],
+    segments: Optional[Any],
+    scale: float,
+    dropout: float,
+    rng_state: Optional[Tensor],
+    stability_control: int,
+    deterministic: bool,
+    backend: str,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    if backend == 'xattn':
+        if segments is not None:
+            segidx, total_seqlen_k = segments
+            xk = xk[:, -total_seqlen_k:]
+            xv = xv[:, -total_seqlen_k:]
+            if bos_mask is not None:
+                bos_mask = bos_mask[:, -total_seqlen_k:]
+            segidx = segidx[:, -total_seqlen_k:]
+        else:
+            segidx = None
+
+        return xattn_softdelta_attn_bwd(
+            y_grad, xq, kq, xk, xv, g, y, readers, lse, scale, bos_mask, segidx, stability_control, deterministic
+        )
+    else:
+        raise ValueError(f"Unknown softdelta attention backend: {backend}")
 
 
 def recompute_sliding_chunk_attention(
@@ -547,7 +664,7 @@ def recompute_sliding_chunk_attention(
     stability_control: int,
     backend: str,
     rng_state: Optional[Tensor]
-) -> Tuple[Tensor, Optional[Tensor], Tensor]:
+) -> Tuple[Tensor, Tensor]:
     # set rng state to the state in fwd
     if rng_state is not None:
         assert dropout > 0, dropout
@@ -556,7 +673,7 @@ def recompute_sliding_chunk_attention(
     else:
         org_rng_state = None
 
-    y, y_for_bwd, aux = sca_fwd(
+    y, aux = sca_fwd(
         xq, xk, xv, chunk_size, scale, prev_k, prev_v, bos_mask, segment_idx,
         dropout, stability_control, backend, requires_grad=True
     )
@@ -565,7 +682,7 @@ def recompute_sliding_chunk_attention(
         assert org_rng_state is not None
         torch.cuda.set_rng_state(org_rng_state)
 
-    return y, y_for_bwd, aux
+    return y, aux
 
 
 def sliding_chunk_attention_fwd(
@@ -582,13 +699,13 @@ def sliding_chunk_attention_fwd(
     stability_control: int,
     backend: str,
     save_aux: bool
-) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
+) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor]]:
     rng_state = None if dropout == 0 else torch.cuda.get_rng_state()
-    y, y_for_bwd, aux = sca_fwd(
+    y, aux = sca_fwd(
         xq, xk, xv, chunk_size, scale, prev_k, prev_v, bos_mask, segment_idx,
         dropout, stability_control, backend, requires_grad=save_aux
     )
-    return y, y_for_bwd, aux, rng_state
+    return y, aux, rng_state
 
 
 def sliding_chunk_attention_bwd(
@@ -865,7 +982,9 @@ def apply_ropes(xq: Tensor, xk: Tensor, freqs_cis: Tensor, head_dim: int, rope_h
     if rope_head_dim == head_dim:
         xq, xk = apply_rotary_embeddings(xq, xk, freqs_cis=freqs_cis, backward=backward)
     elif rope_head_dim > 0:
-        xq_rope, xk_rope = apply_rotary_embeddings(xq[:, :, :, :rope_head_dim], xk[:, :, :, :rope_head_dim], freqs_cis=freqs_cis, backward=backward)
+        xq_rope, xk_rope = apply_rotary_embeddings(
+            xq[:, :, :, :rope_head_dim], xk[:, :, :, :rope_head_dim], freqs_cis=freqs_cis, backward=backward
+        )
         xq = torch.cat((xq_rope, xq[:, :, :, rope_head_dim:]), dim=-1)
         xk = torch.cat((xk_rope, xk[:, :, :, rope_head_dim:]), dim=-1)
     return xq, xk

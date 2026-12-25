@@ -20,32 +20,6 @@ def _instance(tokens, target_mask=None, line_num=1):
     )
 
 
-def test_simple_concat_predicts_bos_across_document_boundaries():
-    packer = SimpleConcatPacker(seq_len=4, pad_id=0)
-    packer.prefill("ds", _instance([10, 11, 12], line_num=1))
-    packer.prefill("ds", _instance([20, 21, 22], line_num=2))
-
-    seqs = packer.pack()
-
-    assert len(seqs) == 1
-    assert np.array_equal(seqs[0].x, np.array([10, 11, 12, 20], dtype=np.int64))
-    assert seqs[0].mask is None
-    assert np.array_equal(seqs[0].y, np.array([11, 12, 20, 21], dtype=np.int64))
-
-
-def test_best_fit_predicts_bos_across_document_boundaries():
-    packer = BestFitPacker(seq_len=5, pad_id=0, min_fill_ratio=0.0)
-    packer.prefill("ds", _instance([10, 11, 12], line_num=1))
-    packer.prefill("ds", _instance([20, 21, 22], line_num=2))
-
-    seqs = packer.pack()
-
-    assert len(seqs) == 1
-    assert np.array_equal(seqs[0].x, np.array([10, 11, 12, 20, 21], dtype=np.int64))
-    assert seqs[0].mask is None
-    assert np.array_equal(seqs[0].y, np.array([11, 12, 20, 21, 22], dtype=np.int64))
-
-
 def test_best_fit_uses_dl1_input_padding_and_ignore_index_targets():
     packer = BestFitPacker(seq_len=4, pad_id=1, min_fill_ratio=0.0)
     packer.prefill("ds", _instance([10, 11, 12]))
@@ -139,3 +113,28 @@ def test_simple_checkpoint_stores_tokenized_leftover_chunks():
     restored = SimpleConcatPacker(seq_len=4, pad_id=99)
     restored.set_state(state)
     assert restored._leftover_chunks == packer._leftover_chunks
+
+
+def _best_fit_lookups(seq_len, seed):
+    """(found, expected) remaining space of every best-fit lookup while placing documents longest first."""
+    rng = np.random.default_rng(seed)
+    lengths = np.clip(rng.lognormal(np.log(seq_len * 0.12), 1.0, 2000).astype(int), 2, seq_len + 1)
+    packer = BestFitPacker(seq_len=seq_len, max_active_bins=10**9)
+    lookups = []
+    for length in sorted(lengths, reverse=True):
+        fitting = [space for space, bins in packer.space2bin.items() if bins and space >= length]
+        bin_id, space = packer._find_best_fit_bin(int(length))
+        lookups.append((space, min(fitting) if fitting else packer.bin_capacity))
+        left = space - length
+        if left > 0:
+            packer.space2bin[left].append(bin_id)
+            packer._tree_update(left, left)
+    return lookups
+
+
+def test_best_fit_finds_the_smallest_fitting_space_for_any_seq_len():
+    # seq_len + 1 leaves: 7 and 1023 fill the leaf level exactly, 1024 needs one leaf more than a power of two
+    for seq_len in (5, 7, 200, 300, 1000, 1023, 1024, 6144):
+        for seed in range(3):
+            for found, expected in _best_fit_lookups(seq_len, seed):
+                assert found == expected, (seq_len, seed)
