@@ -195,7 +195,7 @@ def save_latest_checkpoint(
     logger.info("All ranks to begin checkpointing...")
 
     rewind = False
-    if cfg.ft.enabled:  # a memory restore can re-reach existing checkpoints: xllm/ft/save_rule.py
+    if getattr(getattr(cfg, "ft", None), "enabled", False):  # a memory restore can re-reach existing checkpoints: xllm/ft/save_rule.py
         from xllm.ft.save_rule import FT_SKIP, ft_save_decision
 
         action, rewind = ft_save_decision(dump_dir_, checkpoint_dir, step, global_rank)
