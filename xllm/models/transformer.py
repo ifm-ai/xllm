@@ -7,8 +7,8 @@ from torch.utils.checkpoint import checkpoint
 
 from xllm.configuration import ConfStore
 from xllm.data.dataset_streamer.tokenizer import Tokenizer
-from xllm.modules.fused_ops import memory_efficient_dropout
 from xllm.modules.rotary_positional_embedding import RotaryEmbedding
+from xllm.modules.residual import build_residual_read, build_residual_write
 from xllm.modules.model_parallel import ParallelEmbedding
 from xllm.modules.context_parallel import gather_from_context_parallel_region
 from xllm.modules.utils import (
@@ -16,7 +16,7 @@ from xllm.modules.utils import (
     get_segment_idx_from_bos_mask,
 )
 from xllm.config import ModelConf
-from xllm.health_metrics import get_active_health_collector
+from xllm.metrics import health
 from xllm.distributed import (
     get_context_parallel_world_size,
     get_context_parallel_rank,
@@ -51,14 +51,15 @@ class Transformer(XLLModel):
         )
         register_role(embed, "weight", "embed")  # xllm/optim/roles.py
         self.embed = wrap(embed)
+        self.embed_stream_write = build_residual_write(
+            'repeat', self.model_dim, self.residual_stream_width, self.residual_heads, eps=None
+        )
 
         assert self.v_head_dim == self.head_dim
         if self.rope_head_dim > 0:
             self.rope = RotaryEmbedding(self.rope_head_dim, cfg.chunk_size * 16, base=cfg.rope_base)
         else:
             self.rope = None
-        self.qknorm = cfg.qknorm
-        self.apply_attn_gate = cfg.apply_attn_gate
 
         self.layers = nn.ModuleList()
         for layer_id in range(self.num_layers):
@@ -67,6 +68,9 @@ class Transformer(XLLModel):
             layer = block_cls(cfg, layer_id)
             self.layers.append(wrap(layer))
 
+        self.out_stream_read = build_residual_read(
+            'pool', self.model_dim, self.residual_stream_width, self.residual_heads, eps=None
+        )
         self.output = wrap(TransformerOutputLayer(cfg))
 
     def forward(
@@ -116,28 +120,26 @@ class Transformer(XLLModel):
 
         # embeddings
         emb = self.embed(tokens)
-        x = memory_efficient_dropout(emb, self.dropout, self.training)
+        streams = self.embed_stream_write(emb, streams=None)
         # rope frequencies
-        freq_cis = None if self.rope is None else self.rope.get_freqs_cis(cache_len, cache_len + seq_len, x.device)
+        freq_cis = None if self.rope is None else self.rope.get_freqs_cis(cache_len, cache_len + seq_len, streams.device)
 
         aux_loss_sum = None
-        health_collector = get_active_health_collector()
         for i, layer in enumerate(self.layers):
             layer_cache = cache[i] if cache is not None else None
             if self.layerwise_ckpt:
-                x, aux_loss, layer_cache = checkpoint(
-                    layer, x, freq_cis, bos_mask, segments, moe_router_load_balancing_type,
+                streams, aux_loss, layer_cache = checkpoint(
+                    layer, streams, freq_cis, bos_mask, segments, moe_router_load_balancing_type,
                     attn_stability_control, deterministic, layer_cache,
                     use_reentrant=False, preserve_rng_state=True
                 )
             else:
-                x, aux_loss, layer_cache = layer(
-                    x, freq_cis, bos_mask, segments, moe_router_load_balancing_type,
+                streams, aux_loss, layer_cache = layer(
+                    streams, freq_cis, bos_mask, segments, moe_router_load_balancing_type,
                     attn_stability_control, deterministic, layer_cache
                 )
 
-            if health_collector is not None:
-                health_collector.record_activation(i, x)
+            health.record_activation(i, streams, "post_ffn")
 
             if aux_loss is not None:
                 aux_loss_sum = aux_loss if aux_loss_sum is None else aux_loss_sum + aux_loss
@@ -145,6 +147,7 @@ class Transformer(XLLModel):
             if cache is not None:
                 cache[i] = layer_cache
 
+        x = self.out_stream_read(streams)
         logits_or_loss = self.output(x, targets, token_mask)
         if targets is not None and self.context_parallel_size > 1:
             logits_or_loss = gather_from_context_parallel_region(logits_or_loss)
@@ -254,21 +257,24 @@ ConfStore["k2-horizon-moe-36B-a4B"] = ModelConf(arch='transformer', num_layers=4
                                                 num_heads=32, num_kv_heads=8, head_dim=128, rope_head_dim=128, rope_base=500000,
                                                 apply_attn_gate=True, attn_gate_func='softplus', ffn_hidden_dim=6144, swiglu=True,
                                                 num_experts=128, num_activated_experts=8, num_shared_experts=1, expert_inter_dim=768,
-                                                moe_router_score_func='sigmoid', moe_router_bias=True, moe_router_bias_update_rate=1e-3,
-                                                moe_router_scaling_factor=2.5, apply_rmsnorm=True, layernorm_num_groups=2, rmsnorm_eps=1e-6)
+                                                moe_router_type="topk", moe_router_score_func='sigmoid', moe_router_bias_update="sign",
+                                                moe_router_bias_update_rate=1e-3, moe_router_scaling_factor=2.5,
+                                                apply_rmsnorm=True, layernorm_num_groups=2, rmsnorm_eps=1e-6)
 
 ConfStore["k2-horizon-mova-36B-a4B"] = ModelConf(arch='transformer', num_layers=48, num_dense_layers=3, model_dim=2560,
                                                  num_heads=32, num_kv_heads=8, head_dim=128, rope_head_dim=128, rope_base=500000,
                                                  apply_attn_gate=True, attn_gate_func='softplus', ffn_hidden_dim=6144, swiglu=True,
-                                                 num_values=64, num_activated_values=4,
-                                                 num_experts=100, num_activated_experts=8, num_shared_experts=1, expert_inter_dim=768,
-                                                 moe_router_score_func='sigmoid', moe_router_bias=True, moe_router_bias_update_rate=1e-3,
-                                                 moe_router_scaling_factor=2.5, apply_rmsnorm=True, layernorm_num_groups=2, rmsnorm_eps=1e-6)
+                                                 num_values=64, num_activated_values=4, num_experts=100, num_activated_experts=8,
+                                                 num_shared_experts=1, expert_inter_dim=768, moe_router_type="topk", mova_router_type="topk",
+                                                 moe_router_score_func='sigmoid', moe_router_scaling_factor=2.5, mova_router_scaling_factor=2.5,
+                                                 moe_router_bias_update="sign", moe_router_bias_update_rate=1e-3,
+                                                 apply_rmsnorm=True, layernorm_num_groups=2, rmsnorm_eps=1e-6)
 
 
 ConfStore["k2-horizon-375B-a23B"] = ModelConf(arch='transformer', num_layers=61, num_dense_layers=3, model_dim=6144,
                                               num_heads=48, num_kv_heads=8, head_dim=128, rope_head_dim=64, rope_base=500000,
                                               apply_attn_gate=False, ffn_hidden_dim=16384, swiglu=True,
                                               num_experts=192, num_activated_experts=8, num_shared_experts=1, expert_inter_dim=1792,
-                                              moe_router_score_func='sigmoid', moe_router_bias=True, moe_router_bias_update_rate=1e-3,
-                                              moe_router_scaling_factor=2.5, apply_rmsnorm=True, layernorm_num_groups=1, rmsnorm_eps=1e-6)
+                                              moe_router_type="topk", moe_router_score_func='sigmoid', moe_router_bias_update="sign",
+                                              moe_router_bias_update_rate=1e-3, moe_router_scaling_factor=2.5,
+                                              apply_rmsnorm=True, layernorm_num_groups=1, rmsnorm_eps=1e-6)

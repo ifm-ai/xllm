@@ -6,7 +6,7 @@ from torch import Tensor
 from torch.autograd.function import FunctionCtx
 import torch.nn.functional as F
 from einops import rearrange, repeat
-from xllm.health_metrics import get_active_health_collector
+from xllm.metrics import health
 
 from xllm_extension.ops import (
     group_rms_norm_fwd,
@@ -123,7 +123,6 @@ def _adaptive_working_memory_fwd(
     eps: float,
     health_layer_id: Optional[int],
 ):
-    health_collector = get_active_health_collector() if health_layer_id is not None else None
     bsz, n_heads, seq_len, qk_head_dim = query.shape
     _, n_kv_heads, _, v_head_dim = value.shape
     assert seq_len % chunk_size == 0
@@ -157,16 +156,20 @@ def _adaptive_working_memory_fwd(
         if prev_segment_idx is not None:
             # B x 1 x 1 x C
             prev_k_mask = rearrange(torch.ne(prev_segment_idx, prev_segment_idx[:, -1:]), 'b c -> b 1 1 c')
-            torch.ne(
-                torch.stack([prev_segment_count, prev_segment_idx[:, -1]], dim=1),
-                torch.stack([prev_segment_idx[:, -1], segment_idx[:, 0, -1]], dim=1),
-                out=memory_mask[:, :2]
-            )
-            torch.ne(
-                segment_idx[:, :2],
-                torch.stack([prev_segment_count.view(bsz, 1), prev_segment_idx[:, -1:]], dim=1),
-                out=out_mask[:, :2]
-            )
+            if nc == 1:
+                torch.ne(prev_segment_count, prev_segment_idx[:, -1], out=memory_mask[:, 0])
+                torch.ne(segment_idx[:, 0], prev_segment_count.view(bsz, 1), out=out_mask[:, 0])
+            else:
+                torch.ne(
+                    torch.stack([prev_segment_count, prev_segment_idx[:, -1]], dim=1),
+                    torch.stack([prev_segment_idx[:, -1], segment_idx[:, 0, -1]], dim=1),
+                    out=memory_mask[:, :2]
+                )
+                torch.ne(
+                    segment_idx[:, :2],
+                    torch.stack([prev_segment_count.view(bsz, 1), prev_segment_idx[:, -1:]], dim=1),
+                    out=out_mask[:, :2]
+                )
     else:
         key_mask = None
         prev_k_mask = None
@@ -211,11 +214,11 @@ def _adaptive_working_memory_fwd(
         if memory is None:
             out[:, :, bos:eos] = 0
             out_mask[:, c] = True
-            memory = torch.zeros(bsz, n_kv_heads, qk_head_dim, v_head_dim, dtype=q.dtype, device=q.device)
+            memory = torch.zeros(bsz, n_kv_heads, qk_head_dim, v_head_dim, dtype=torch.float32, device=q.device)
             log_norm_term = torch.full((bsz, n_kv_heads, qk_head_dim), float("-inf"), device=q.device)
         else:
             # (B x H x C x S) x (B x H x S, V) -> B x H x C x V
-            torch.matmul(q, repeat(memory, 'b k s v -> b (k n) s v', n=n_rep), out=out[:, :, bos:eos])
+            torch.matmul(q, repeat(memory.to(q), 'b k s v -> b (k n) s v', n=n_rep), out=out[:, :, bos:eos])
             out_mask[:, c].masked_fill_(torch.isinf(log_norm_term[:, 0:1, 0]), value=True)
             if memory_mask is not None:
                 mmask = rearrange(memory_mask[:, c], 'b -> b 1 1')
@@ -227,8 +230,7 @@ def _adaptive_working_memory_fwd(
             log_norm_term = torch.logaddexp(log_norm_term_curr, log_norm_term)
             # B x K x S x 1
             ratio = torch.exp(log_norm_term_curr - log_norm_term)[..., None]  # fp32
-            if health_collector is not None:
-                health_collector.record_gekko_update_ratio(health_layer_id, ratio)
+            health.record_gekko_update_ratio(health_layer_id, ratio)
             # (B*K) x C x V
             prev_v = rearrange(prev_v, 'b k c v -> (b k) c v')
             prev_qk = rearrange(prev_qk, 'b k c s -> (b k) c s')
@@ -236,21 +238,21 @@ def _adaptive_working_memory_fwd(
 
             # (B*K x C x S) x (B*K x S x V) -> B*K x C x V
             if ortho:
-                rv = torch.bmm(prev_qk, rearrange(memory, 'b k s v -> (b k) s v'))
+                rv = torch.bmm(prev_qk, rearrange(memory.to(prev_qk), 'b k s v -> (b k) s v'))
                 rv, _ = group_rms_norm_fwd(rv, v_head_dim, 1, eps)
                 vv, _ = rejection_fwd(prev_v, rv)
             else:
                 if prev_g is not None:
                     prev_g = prev_g[..., None]
                     ratio = 1.0 - prev_g + prev_g * ratio
-                    gmemory = prev_g.to(memory) * memory
+                    gmemory = prev_g * memory  # fp32
                 else:
-                    gmemory = memory
-                vv = torch.baddbmm(prev_v, prev_qk, rearrange(gmemory, 'b k s v -> (b k) s v'), alpha=-1.0)
+                    gmemory = memory  # fp32
+                vv = torch.baddbmm(prev_v, prev_qk, rearrange(gmemory.to(prev_qk), 'b k s v -> (b k) s v'), alpha=-1.0)
 
             # (B*K x S x C) x (B*K x C x V) -> B*K x S x V
-            memory_update = rearrange(torch.bmm(prev_kk, vv), '(b k) s v -> b k s v', b=bsz)
-            memory = torch.addcmul(memory, memory_update - memory, ratio.to(memory))
+            memory_update = rearrange(torch.bmm(prev_kk, vv), '(b k) s v -> b k s v', b=bsz).float()  # fp32
+            memory = torch.addcmul(memory, memory_update - memory, ratio)  # fp32
 
         prev_v = value[:, :, bos:eos]
         prev_qk = qkey[:, :, bos:eos]
@@ -310,16 +312,20 @@ def _adaptive_working_memory_accum_fwd(
         if prev_segment_idx is not None:
             # B x 1 x 1 x C
             prev_k_mask = rearrange(torch.ne(prev_segment_idx, prev_segment_idx[:, -1:]), 'b c -> b 1 1 c')
-            torch.ne(
-                torch.stack([prev_segment_count, prev_segment_idx[:, -1]], dim=1),
-                torch.stack([prev_segment_idx[:, -1], segment_idx[:, 0, -1]], dim=1),
-                out=memory_mask[:, :2]
-            )
-            torch.ne(
-                segment_idx[:, :2],
-                torch.stack([prev_segment_count.view(bsz, 1), prev_segment_idx[:, -1:]], dim=1),
-                out=out_mask[:, :2]
-            )
+            if nc == 1:
+                torch.ne(prev_segment_count, prev_segment_idx[:, -1], out=memory_mask[:, 0])
+                torch.ne(segment_idx[:, 0], prev_segment_count.view(bsz, 1), out=out_mask[:, 0])
+            else:
+                torch.ne(
+                    torch.stack([prev_segment_count, prev_segment_idx[:, -1]], dim=1),
+                    torch.stack([prev_segment_idx[:, -1], segment_idx[:, 0, -1]], dim=1),
+                    out=memory_mask[:, :2]
+                )
+                torch.ne(
+                    segment_idx[:, :2],
+                    torch.stack([prev_segment_count.view(bsz, 1), prev_segment_idx[:, -1:]], dim=1),
+                    out=out_mask[:, :2]
+                )
     else:
         key_mask = None
         prev_k_mask = None
@@ -358,7 +364,7 @@ def _adaptive_working_memory_accum_fwd(
         prev_kk_fp32 = None
         curr_log_norm_term[:, :, :, 0] = float("-inf")
 
-    accum_memory = torch.zeros(nc, bsz, n_kv_heads, qk_head_dim, v_head_dim, dtype=key.dtype, device=key.device)
+    accum_memory = torch.zeros(nc, bsz, n_kv_heads, qk_head_dim, v_head_dim, dtype=torch.float32, device=key.device)
     memory_residual = torch.zeros_like(accum_memory)
     # B x H x L x V
     out = torch.empty(bsz, n_heads, seq_len, v_head_dim, dtype=value.dtype, device=value.device) if recompute_out else None
@@ -391,12 +397,12 @@ def _adaptive_working_memory_accum_fwd(
             if recompute_out:
                 out[:, :, bos:eos] = 0
             out_mask[:, c] = True
-            memory = torch.zeros(bsz, n_kv_heads, qk_head_dim, v_head_dim, dtype=q.dtype, device=q.device)
+            memory = torch.zeros(bsz, n_kv_heads, qk_head_dim, v_head_dim, dtype=torch.float32, device=q.device)
             log_norm_term = torch.full((bsz, n_kv_heads, qk_head_dim), float("-inf"), device=q.device)
             accum_log_norm_term[:, :, :, c] = log_norm_term
         else:
             if recompute_out:
-                torch.matmul(q, repeat(memory, 'b k s v -> b (k n) s v', n=n_rep), out=out[:, :, bos:eos])
+                torch.matmul(q, repeat(memory.to(q), 'b k s v -> b (k n) s v', n=n_rep), out=out[:, :, bos:eos])
             out_mask[:, c].masked_fill_(torch.isinf(log_norm_term[:, 0:1, 0]), value=True)
             accum_memory[c] = memory
             accum_log_norm_term[:, :, :, c] = log_norm_term
@@ -414,7 +420,7 @@ def _adaptive_working_memory_accum_fwd(
 
             if ortho:
                 # (B*K x C x S) x (B*K x S x V) -> B*K x C x V
-                rv = torch.bmm(prev_qk, rearrange(memory, 'b k s v -> (b k) s v'))
+                rv = torch.bmm(prev_qk, rearrange(memory.to(prev_qk), 'b k s v -> (b k) s v'))
                 rv, rv_rstd = group_rms_norm_fwd(rv, v_head_dim, 1, eps)
                 vv, avv = rejection_fwd(prev_v, rv)
                 rvalue[:, bos:eos] = rv
@@ -426,17 +432,17 @@ def _adaptive_working_memory_accum_fwd(
                 if prev_g is not None:
                     prev_g = prev_g[..., None]
                     curr_r = 1.0 - prev_g + prev_g * curr_r
-                    gmemory = prev_g.to(memory) * memory
+                    gmemory = prev_g * memory  # fp32
                 else:
-                    gmemory = memory
-                vv = torch.baddbmm(prev_v, prev_qk, rearrange(gmemory, 'b k s v -> (b k) s v'), alpha=-1.0)
+                    gmemory = memory  # fp32
+                vv = torch.baddbmm(prev_v, prev_qk, rearrange(gmemory.to(prev_qk), 'b k s v -> (b k) s v'), alpha=-1.0)
 
             # B*K x C x V
             vvalue[:, bos:eos] = vv
             # (B*K x S x C) x (B*K x C x V) -> B*K x S x V -> B x K x S x V
-            memory_update = rearrange(torch.bmm(prev_kk, vv), '(b k) s v -> b k s v', b=bsz)
+            memory_update = rearrange(torch.bmm(prev_kk, vv), '(b k) s v -> b k s v', b=bsz).float()  # fp32
             memory_residual[c] = memory_update - memory
-            memory = torch.addcmul(memory, memory_residual[c], curr_r.to(memory))
+            memory = torch.addcmul(memory, memory_residual[c], curr_r)
 
         prev_v = value[:, bos:eos]
         prev_qk = qkey[:, bos:eos]
@@ -558,16 +564,31 @@ def _adaptive_working_memory_bwd(
             curr_log_norm_term_grad[:, :, :, c] = 0.
             log_norm_term_grad = torch.zeros_like(log_norm_term)
             # B x K x V x S
-            memory = rearrange(accum_memory[c], 'b k s v -> b k v s')
+            memory = rearrange(accum_memory[c], 'b k s v -> b k v s').to(og)
             memory = repeat(memory, 'b k v s -> b (k n) v s', n=n_rep)
             memory = rearrange(memory, 'b h v s -> (b h) v s')
             query_grad[:, :, bos:eos] = rearrange(torch.bmm(og, memory), '(b h) c s -> b h c s', b=bsz)
             # B x K x S x V
-            memory_grad = rearrange(torch.bmm(q, og), '(b k n) s v -> b k n s v', b=bsz, k=n_kv_heads).sum(dim=2)
+            memory_grad = rearrange(torch.bmm(q, og).float(), '(b k n) s v -> b k n s v', b=bsz, k=n_kv_heads).sum(dim=2)  # fp32
+            if c == 0 and prev_qkey is not None:
+                prev_qkey_grad = torch.zeros(
+                    (bsz, n_kv_heads, chunk_size, qk_head_dim), dtype=qkey.dtype, device=qkey.device
+                )
+                prev_key_grad = torch.zeros(
+                    (bsz, n_kv_heads, chunk_size, qk_head_dim), dtype=qkey.dtype, device=qkey.device
+                )
+                prev_value_grad = torch.zeros(
+                    (bsz, n_kv_heads, chunk_size, v_head_dim), dtype=out_grad.dtype, device=out_grad.device
+                )
+                prev_gate_grad = (
+                    torch.zeros((bsz, n_kv_heads, qk_head_dim), dtype=torch.float32, device=qkey.device)
+                    if (fgate and prev_gate is not None)
+                    else None
+                )
         else:
             log_norm_term_prev = accum_log_norm_term[:, :, :, c]
             curr_memory = accum_memory[c]
-            memory = repeat(curr_memory, 'b k s v -> b (k n) s v', n=n_rep)
+            memory = repeat(curr_memory.to(og), 'b k s v -> b (k n) s v', n=n_rep)
             memory = rearrange(memory, 'b h s v -> (b h) v s')
             query_grad[:, :, bos:eos] = rearrange(torch.bmm(og, memory), '(b h) c s -> b h c s', b=bsz)
 
@@ -579,15 +600,14 @@ def _adaptive_working_memory_bwd(
                 mmask = None
 
             # B x K x S
-            ratio_grad = (memory_grad * memory_residual[c]).sum(dim=3).float()
+            ratio_grad = (memory_grad * memory_residual[c]).sum(dim=3)  # fp32
             # B x K x S x 1
-            curr_r = ratio[c]
+            curr_r = ratio[c]  # fp32
             if prev_g is not None:
                 prev_g_grad = ratio_grad * (ratio[c].squeeze(3) - 1.0)
                 ratio_grad = ratio_grad * prev_g
                 prev_g = prev_g[..., None]
                 curr_r = 1.0 - prev_g + prev_g * curr_r
-                prev_g = prev_g.to(memory)  # bf16
             else:
                 prev_g_grad = None
 
@@ -602,9 +622,8 @@ def _adaptive_working_memory_bwd(
             log_norm_term_grad = tmp_lnt_grad[1]
 
             # B x K x S x V -> B*K x S x V
-            curr_r = curr_r.to(memory)
-            memory_update_grad = rearrange(curr_r * memory_grad, 'b k s v -> (b k) s v')
-            prev_kk_grad = rearrange(torch.bmm(memory_update_grad, vv), '(b k) s c -> b k s c', b=bsz).float()
+            memory_update_grad = rearrange(curr_r * memory_grad, 'b k s v -> (b k) s v').to(prev_kk)
+            prev_kk_grad = rearrange(torch.bmm(memory_update_grad, vv), '(b k) s c -> b k s c', b=bsz)
             # B*K x C x V
             vv_grad = torch.bmm(prev_kk, memory_update_grad)
             if ortho:
@@ -617,20 +636,19 @@ def _adaptive_working_memory_bwd(
             # v grad
             v_grad = rearrange(v_grad, '(b h) c v -> b h c v', b=bsz)
             # update memory grad
-            memory_grad = rearrange((1.0 - curr_r) * memory_grad, 'b k s v -> (b k) s v')
+            memory_grad = rearrange((1.0 - curr_r) * memory_grad, 'b k s v -> (b k) s v')  # fp32
 
             if prev_g is not None:
-                gmemory_grad = torch.bmm(prev_qk, rv_grad)
-                gmemory_grad = rearrange(gmemory_grad, '(b k) s v -> b k s v', b=bsz)
+                gmemory_grad = rearrange(torch.bmm(prev_qk, rv_grad), '(b k) s v -> b k s v', b=bsz).float()  # fp32
                 memory_grad = rearrange(memory_grad, '(b k) s v -> b k s v', b=bsz)
                 memory_grad = torch.add(memory_grad, prev_g * gmemory_grad, out=memory_grad)
-                prev_g_grad = torch.add(prev_g_grad, (gmemory_grad * curr_memory).sum(dim=3).float(), out=prev_g_grad)
-                gmemory = rearrange(prev_g * curr_memory, 'b k s v -> (b k) v s')
+                prev_g_grad = torch.add(prev_g_grad, (gmemory_grad * curr_memory).sum(dim=3), out=prev_g_grad)  # fp32
+                gmemory = rearrange(prev_g * curr_memory, 'b k s v -> (b k) v s').to(rv_grad)
                 prev_qk_grad = rearrange(torch.bmm(rv_grad, gmemory), '(b k) c s -> b k c s', b=bsz)
             else:
-                memory_grad = torch.baddbmm(memory_grad, prev_qk, rv_grad, out=memory_grad)
+                memory_grad = torch.add(memory_grad, torch.bmm(prev_qk, rv_grad).float(), out=memory_grad)  # fp32
                 memory_grad = rearrange(memory_grad, '(b k) s v -> b k s v', b=bsz)
-                curr_memory = rearrange(curr_memory, 'b k s v -> (b k) v s')
+                curr_memory = rearrange(curr_memory, 'b k s v -> (b k) v s').to(rv_grad)
                 prev_qk_grad = rearrange(torch.bmm(rv_grad, curr_memory), '(b k) c s -> b k c s', b=bsz)
 
             if mmask is not None:
@@ -639,20 +657,22 @@ def _adaptive_working_memory_bwd(
 
             log_norm_term = accum_log_norm_term[:, :, :, c]
             # B x K x S x V
-            mem_grad_from_out = rearrange(torch.bmm(q, og), '(b k n) s v -> b k n s v', b=bsz, k=n_kv_heads).sum(dim=2)
+            mem_grad_from_out = rearrange(
+                torch.bmm(q, og), '(b k n) s v -> b k n s v', b=bsz, k=n_kv_heads
+            ).float().sum(dim=2)  # fp32
             memory_grad = torch.add(memory_grad, mem_grad_from_out, out=memory_grad)
 
             if c == 0:
                 prev_value_grad = v_grad
                 prev_key_grad = rearrange(torch.ops.aten._softmax_backward_data(
-                    prev_kk_grad, prev_kk_fp32, -1, torch.float32
+                    prev_kk_grad.float(), prev_kk_fp32, -1, torch.float32
                 ).to(qkey), 'b h s c -> b h c s')
                 prev_qkey_grad = prev_qk_grad
                 prev_gate_grad = prev_g_grad
             else:
                 value_grad[:, :, pbos:bos] = v_grad
                 key_grad[:, :, pbos:bos] = rearrange(torch.ops.aten._softmax_backward_data(
-                    prev_kk_grad, kk_fp32[:, :, :, c - 1], -1, torch.float32
+                    prev_kk_grad.float(), kk_fp32[:, :, :, c - 1], -1, torch.float32
                 ).to(qkey), 'b h s c -> b h c s')
                 qkey_grad[:, :, pbos:bos] = prev_qk_grad
                 if fgate:

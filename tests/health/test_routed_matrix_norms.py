@@ -13,13 +13,21 @@ import torch.distributed as dist
 
 import tests.health.helpers  # noqa: F401  (installs the CPU stubs before any xllm import)
 import xllm.distributed.initialize as parallel_state
+import xllm.metrics.health as health
 from tests.health.helpers import TOKENS, logged_metrics, shard, tiny_transformer
-from xllm.health_metrics import _MATRIX_PARAMETER_PATHS, HealthMetricCollector, _matrix_metric_path
-from xllm.matrix_norms import MatrixSlice, flat_slice_squared_l2, matrix_slices, partitioned_squared_l2
+from xllm.metrics.health import HealthMetricCollector, _matrix_metric_path, _matrix_parameter_paths
+from xllm.metrics.matrix_norms import (
+    MatrixSlice, _partition_offsets, flat_slice_squared_l2, matrix_slices, packed_squared_l2,
+)
 
 
 # --------------------------------------------------------------------------------------------------
 # Packed-slice reductions
+
+def partitioned_squared_l2(local, selections, offsets):
+    """One packed matrix through the reduction the collector runs on all of them together."""
+    boundaries = torch.tensor(_partition_offsets(local, selections, offsets))
+    return packed_squared_l2([local], [selections[0].dim], boundaries)
 
 
 @pytest.mark.parametrize("dim", [0, 1])
@@ -53,18 +61,6 @@ def test_packed_norms_reject_overlapping_or_incomplete_partitions():
             partitioned_squared_l2(matrix, selections, (0, 0))
 
 
-def test_partition_cache_tracks_layout_but_not_tensor_values():
-    partitions = {}
-    selections = [MatrixSlice("a", 0, 0, 3), MatrixSlice("b", 0, 3, 6)]
-    first = partitioned_squared_l2(torch.ones(3, 4), selections, (0, 0), partitions)
-    changed = partitioned_squared_l2(torch.full((3, 4), 2.), selections, (0, 0), partitions)
-    shifted = partitioned_squared_l2(torch.ones(3, 4), selections, (3, 0), partitions)
-    torch.testing.assert_close(first, torch.tensor([12., 0.]))
-    torch.testing.assert_close(changed, first * 4)
-    torch.testing.assert_close(shifted, torch.tensor([0., 12.]))
-    assert len(partitions) == 2
-
-
 @pytest.mark.parametrize("dim", [0, 1])
 def test_flat_fragments_intersect_rows_and_columns(dim):
     matrix = torch.arange(35, dtype=torch.float32).view(5, 7)
@@ -86,7 +82,7 @@ def routed_layer(tp_rank, mova):
     moe = SimpleNamespace(n_experts=4, n_local_experts=2, expert_start_idx=2 * tp_rank, n_shared_experts=2)
     layer = SimpleNamespace(layer_id=0, moe=moe)
     attention_name = "mova" if mova else "attention"
-    setattr(layer, attention_name, SimpleNamespace(wr=object(), n_values=3))
+    setattr(layer, attention_name, SimpleNamespace(wr=object(), **({"n_values": 3} if mova else {})))
     shapes = {f"{attention_name}.w{letter}.weight": (4, 4) for letter in "qko"}
     shapes.update({
         f"{attention_name}.wv.weight": (6, 4) if mova else (4, 4),
@@ -132,8 +128,9 @@ def test_expert_ids_and_norms_survive_fsdp_tp_cp_and_replication(mova):
     actual, expected = {}, {}
     for tp_rank in range(2):
         layer, weights = routed_layer(tp_rank, mova)
+        paths = _matrix_parameter_paths(layer, list(weights))
         for name, weight in weights.items():
-            dense_path = _matrix_metric_path(0, name, _MATRIX_PARAMETER_PATHS)
+            dense_path = _matrix_metric_path(0, name, paths)
             for selection in matrix_slices(layer, 0, name, weight.shape, dense_path):
                 selected = weight if selection.dim is None else weight.narrow(
                     selection.dim, selection.start, selection.stop - selection.start)
@@ -290,3 +287,71 @@ def test_routed_weight_and_gradient_norms_together_log_what_each_logs_alone(back
     # 3 layers: 1 dense (4 attention + gate + 3 MLP), 2 MoVA (3 attention + gate + 4 values + value router
     # + MoE router + 3 x (4 routed + 1 shared) experts).
     assert len(weights) == len(gradients) == 8 + 2 * (3 + 1 + 4 + 1 + 1 + 3 * 5)
+
+
+@pytest.mark.usefixtures("routed_group")
+def test_a_later_step_logs_the_weights_and_gradients_of_that_step():
+    # FSDP2 resolves how its parameters reduce together on the first sampled step, and reuses that afterwards.
+    flags = dict(enable_weight_norms=True, enable_gradient_norms=True)
+    model = shard(tiny_transformer(3, ddp_backend="fsdp2", **CONFIGS["mova_shared_gate"]), "fsdp2")
+    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=3, **flags)
+    first = logged_metrics(model, loss_scale=1.0, collector=collector)
+    with torch.no_grad():
+        for i, p in enumerate(model.parameters()):
+            p.mul_(1.5 + 0.1 * i)
+    model.zero_grad()
+
+    later = logged_metrics(model, loss_scale=3.0, gradient_scale=2.0, collector=collector)
+
+    model.zero_grad()
+    resolved_again = logged_metrics(model, loss_scale=3.0, gradient_scale=2.0, **flags)
+    for family in ("weight_norms", "gradient_norms"):
+        assert only(later, family) == only(resolved_again, family)
+        assert all(later[name] != value for name, value in only(first, family).items() if value > 0)
+
+
+@pytest.mark.usefixtures("routed_group")
+def test_fsdp2_refuses_a_packed_shard_whose_length_changed_after_the_first_sampled_step():
+    model = shard(tiny_transformer(3, ddp_backend="fsdp2", **CONFIGS["mova_shared_gate"]), "fsdp2")
+    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=3, enable_weight_norms=True)
+    logged_metrics(model, loss_scale=1.0, collector=collector)
+    plan = collector.fsdp2_matrix_norms
+    lengths = plan.packed_lengths[:-2] + [plan.packed_lengths[-2] + 1, plan.packed_lengths[-1] - 1]  # same total
+    collector.fsdp2_matrix_norms = plan._replace(packed_lengths=lengths)
+
+    with pytest.raises(RuntimeError, match="FSDP2 shards changed"):
+        logged_metrics(model, loss_scale=1.0, collector=collector)
+
+
+@pytest.mark.usefixtures("routed_group")
+def test_fsdp2_values_that_several_ranks_hold_count_once(monkeypatch):
+    # A mesh dimension that replicates a parameter makes every replica add the same squared l2. One process cannot
+    # build such a mesh, so each DTensor here claims its holders: three if it packs experts or values, else two.
+    def run():
+        model = shard(tiny_transformer(3, ddp_backend="fsdp2", **CONFIGS["mova_shared_gate"]), "fsdp2")
+        return logged_metrics(model, loss_scale=1.0, enable_weight_norms=True, enable_gradient_norms=True)
+
+    counted_once = run()
+    monkeypatch.setattr(health, "_dtensor_replica_count", lambda x, packed: 3 if packed else 2)
+
+    shared = run()
+
+    for family in ("weight_norms", "gradient_norms"):
+        assert only(shared, family) == pytest.approx({
+            name: value / (3 if "/expert_" in name or "/value_" in name else 2) ** 0.5
+            for name, value in only(counted_once, family).items()
+        }, rel=1e-6)
+        assert any(value > 0 for value in only(shared, family).values())
+
+
+def test_replicating_mesh_dimensions_multiply_the_holders_of_a_dtensor():
+    from torch.distributed.tensor import Replicate, Shard
+
+    def dtensor(*placements):
+        return SimpleNamespace(placements=placements, device_mesh=SimpleNamespace(size=lambda dim: (2, 3, 4)[dim]))
+
+    assert health._dtensor_replica_count(dtensor(Shard(0)), packed=True) == 1
+    assert health._dtensor_replica_count(dtensor(Replicate(), Shard(0)), packed=True) == 2
+    assert health._dtensor_replica_count(dtensor(Replicate(), Shard(0), Replicate()), packed=False) == 8
+    with pytest.raises(RuntimeError, match="Unsupported DTensor placement"):
+        health._dtensor_replica_count(dtensor(object()), packed=False)

@@ -21,7 +21,7 @@ for name in (
 
 from xllm.config import ModelConf  # noqa: E402
 from xllm.distributed import FullyShardedDataParallel  # noqa: E402
-from xllm.health_metrics import HealthMetricCollector  # noqa: E402
+from xllm.metrics.health import HealthMetricCollector  # noqa: E402
 from xllm.models.transformer import Transformer  # noqa: E402
 
 TOKENS = torch.tensor([[3, 7, 5, 9], [4, 4, 8, 6]])
@@ -53,10 +53,14 @@ def cpu_rms_norm_forward(self, x):
 
 
 def tiny_transformer(num_layers, **overrides):
-    """A real Transformer small enough for CPU: model_dim 8, 2 heads of 4, SwiGLU FFN of 16."""
+    """A real Transformer small enough for CPU: model_dim 8, 2 heads of 4, SwiGLU FFN of 16.
+
+    MoE and MoVA run on backends that need no CUDA; the defaults call F.grouped_mm and a triton kernel.
+    """
     cfg = dict(
         num_layers=num_layers, model_dim=8, num_heads=2, ffn_hidden_dim=16,
         apply_rmsnorm=True, swiglu=True, vocab_size=11, chunk_size=4,
+        moe_expert_backend="sequential", moe_permutation_backend="torch", mova_backend="sequential",
     )
     cfg.update(overrides)
     torch.manual_seed(0)
@@ -80,13 +84,14 @@ def shard(model, backend):
 
 
 def logged_metrics(model, tokens=TOKENS, targets=None, token_mask=None, train=False,
-                   loss_scale=None, gradient_scale=1.0, load_balancing_type=None, **flags):
+                   loss_scale=None, gradient_scale=1.0, load_balancing_type=None, collector=None, **flags):
     """Run one sampled training step with a real collector and return everything flush logs.
 
+    The collector is the one given, or one built from flags.
     Forward with the collector active; if loss_scale is given, backward on loss_scale * mean(output^2);
     then matrix norms when enabled; then flush.
     """
-    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=len(model.layers), **flags)
+    collector = collector or HealthMetricCollector(enabled=True, freq=1, num_layers=len(model.layers), **flags)
     collector.begin_step(1)
     try:
         with torch.set_grad_enabled(loss_scale is not None):
@@ -98,8 +103,10 @@ def logged_metrics(model, tokens=TOKENS, targets=None, token_mask=None, train=Fa
         collector.end_forward()
     if loss_scale is not None:
         (output.float().square().mean() * loss_scale).backward()
-    if flags.get("enable_weight_norms") or flags.get("enable_gradient_norms"):
+    if collector.enable_weight_norms or collector.enable_gradient_norms:
         collector.record_matrix_norms(model, gradient_scale=gradient_scale)
+    if collector.norm_gains:
+        collector.record_norm_gains()
     logged = {}
     collector.flush(SimpleNamespace(log=lambda metrics, step, **_: logged.update(metrics)), 1)
     return logged
@@ -107,6 +114,12 @@ def logged_metrics(model, tokens=TOKENS, targets=None, token_mask=None, train=Fa
 
 def stats(metrics, prefix, names=("mean", "min", "max")):
     return [metrics[f"{prefix}/{name}"] for name in names]
+
+
+def record_layer(collector, layer_idx, x):
+    """Record x at both activation points of one layer, as its block and the layer loop do."""
+    for point in ("post_attention", "post_ffn"):
+        collector.record_activation(layer_idx, x, point)
 
 
 def make_layers_identity(model):

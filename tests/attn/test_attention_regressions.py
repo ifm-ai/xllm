@@ -48,14 +48,14 @@ def test_packed_xattn_trims_metadata_in_forward_and_backward(with_bos):
     scale = 128 ** -0.5
     expected = utils.xattn_fwd(q, k[:, -128:], v[:, -128:], scale, tail_bos, segments[:, -128:], 0, True)
     actual = utils.flash_attention_fwd(q, k, v, bos, (segments, 128), scale, 0, 0, 'xattn', True)
-    for result, reference in zip(actual[:3], expected):
+    for result, reference in zip(actual[:2], expected):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
     dy = torch.randn_like(actual[0])
-    gradients = utils.flash_attention_bwd(dy, actual[1], q, k, v, actual[2], bos, (segments, 128), scale, 0, None, 0, True, 'xattn')
-    reference = utils.xattn_bwd(dy, q, k[:, -128:], v[:, -128:], expected[1], expected[2], scale, tail_bos, segments[:, -128:], 0, True)
-    attention = CausalSoftmaxAttention(4, 1, 128, 0, scale, 0, 'xattn')
+    gradients = utils.flash_attention_bwd(dy, actual[0], q, k, v, actual[1], bos, (segments, 128), scale, 0, None, 0, True, 'xattn')
+    reference = utils.xattn_bwd(dy, q, k[:, -128:], v[:, -128:], expected[0], expected[1], scale, tail_bos, segments[:, -128:], 0, True)
+    attention = CausalSoftmaxAttention(0, 4, 1, 128, 0, False, scale, 0, 'xattn')
     # Exercise the module with pre-trimmed KV and the original packed metadata.
-    output, _ = attention(q.flatten(2), k[:, -128:].flatten(2), v[:, -128:].flatten(2), None, None, bos, (segments, 128))
+    output, _ = attention(q.flatten(2), k[:, -128:].flatten(2), v[:, -128:].flatten(2), None, bos, (segments, 128))
     torch.testing.assert_close(output, expected[0].flatten(2), rtol=0, atol=0)
     regular = torch.autograd.grad(output, (q, k, v), dy.flatten(2))
     regular = (regular[0], regular[1][:, -128:], regular[2][:, -128:])

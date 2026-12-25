@@ -25,6 +25,7 @@ class XLLModel(nn.Module):
         super().__init__()
 
         self.arch = cfg.arch
+        self.efficient_attention_layer = cfg.efficient_attention_layer
         self.layers = None
         self.output = None
 
@@ -48,6 +49,7 @@ class XLLModel(nn.Module):
 
         self.residual_func = cfg.residual_func
         self.residual_heads = cfg.residual_heads
+        self.residual_stream_width = cfg.residual_stream_width
 
         # hidden dim
         self.ffn_hidden_dim = cfg.ffn_hidden_dim

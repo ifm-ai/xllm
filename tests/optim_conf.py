@@ -8,7 +8,8 @@ from xllm.config import AdamWConf, MuonConf, OptimConf
 
 ADAMW_FIELDS = ("lr", "beta1", "beta2", "epsilon", "weight_decay")
 ADAMW_TEST_DEFAULTS = dict(lr=1e-3, beta1=0.9, beta2=0.98, epsilon=1e-8, weight_decay=0.1)
-MUON_TEST_DEFAULTS = dict(lr=0.01, momentum=0.95, nesterov=True, adjust_lr="spectral_norm", scale_shape="block")
+MUON_TEST_DEFAULTS = dict(lr=0.01, momentum=0.95, nesterov=True, adjust_lr="spectral_norm",
+                          per_head=True, scale_shape="block")
 OPTIM_TEST_DEFAULTS = dict(warmup=2000, scheduler="cosine", lr_end_ratio=0.01)
 
 

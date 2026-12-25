@@ -29,6 +29,7 @@ class CausalConv1dFunc(torch.autograd.Function):
         backend: str = 'triton',
         deterministic: bool = False,
     ) -> Tuple[Tensor, Optional[Tensor]]:
+        deterministic = deterministic
         y, final_state, _ = _causal_conv1d_fwd(
             x, weight, bias, initial_state, bos_mask, output_final_state,
             activation, backend, deterministic
