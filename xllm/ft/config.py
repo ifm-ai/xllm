@@ -12,8 +12,8 @@ from xllm.configuration import Config
 @dataclass
 class FtConf(Config):
     enabled: bool = False  # Whether trainers run under a per-node agent that restarts them inside the allocation from in-memory copies.
-    mtbf_sys: Optional[float] = None  # Expected seconds between failures of the whole job; required when enabled. Sets the auto copy interval.
-    k: int = 0  # Steps between in-memory copies. 0 = auto from the measured copy cost, step time and mtbf_sys.
+    mtbf_sys: Optional[float] = None  # Expected seconds between failures of the whole job; required with the auto copy interval (k = 0), which it sets.
+    k: int = 1  # Steps between in-memory copies. 1 = after every step: a failure loses at most the step in progress (a copy still being sent when the next is due is skipped, not waited for). 0 = auto from the measured copy cost, step time and mtbf_sys.
     hb_deadline: float = 0.0  # Seconds without trainer progress before a hang is declared. 0 = auto from measured step, eval and checkpoint times.
     hb_margin: float = 0.5  # Margin m applied to measured times in the auto deadlines: deadline = (1 + m) * measured.
     hb_interval: float = 0.2  # Seconds between agent heartbeats.
@@ -29,12 +29,16 @@ class FtConf(Config):
     retries: int = 2  # Failed recoveries from memory before falling back to disk.
     slot_dir: str = "/dev/shm/xllm_ft"  # Directory holding the in-memory copies (must be RAM-backed).
     local_log_dir: str = "/tmp/xllm_ft_logs"  # Per-host local directory for logs and metrics when enabled (a job subfolder is used).
+    copy_send_fraction: float = 0.5  # When the neighbour copy goes through the GPU's NCCL rail (no other NIC on the node), it is paced to last this fraction of the interval between copies, not to burst on NCCL's NIC (0 = as fast as the network goes).
+    ucx_net_devices: str = ""  # Comma separated NIC per local rank for the copies (e.g. mlx5_0,mlx5_2,...). Empty = the NIC closest to each GPU, from sysfs.
 
     def __post_init__(self):
         if self.enabled:
-            assert self.mtbf_sys is not None and self.mtbf_sys > 0, "ft.enabled requires ft.mtbf_sys > 0"
+            assert self.k != 0 or (self.mtbf_sys is not None and self.mtbf_sys > 0), "ft.k 0 (auto) requires ft.mtbf_sys > 0"
             assert self.k >= 0 and self.spares >= 0
             assert self.retries >= 0 and self.dump_keep >= 1
             assert self.hb_deadline >= 0 and self.hb_margin >= 0 and self.hb_interval > 0
             assert self.node_deadline > 0 and self.release_timeout >= 0 and self.refill_wait_s >= 0
             assert all(x.isdigit() for x in self.xid_replace.split(",") if x), "ft.xid_replace: comma separated Xids"
+            assert 0 <= self.copy_send_fraction < 1, "ft.copy_send_fraction: in [0, 1)"
+            assert not self.ucx_net_devices or all(self.ucx_net_devices.split(",")), "ft.ucx_net_devices: comma separated NICs"

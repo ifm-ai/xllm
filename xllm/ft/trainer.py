@@ -6,12 +6,25 @@ at fixed points of the run; with ft off none of this is created or called.
 import logging
 import os
 import shutil
+import signal
 import socket
+import sys
 from pathlib import Path
+from typing import Any, Dict
 
+from xllm.distributed.slurm import get_local_rank
+from xllm.ft.node import gpus_per_node
+from xllm.ft.progress import Progress
+from xllm.ft.rail import is_rail, pin_ucx_rail, rail_nic
+from xllm.ft.replica import NO_COMMON_STEP_EXIT, Replica, job_slot_dir, restore
 from xllm.ft.sizing import startup_gate
 
 logger = logging.getLogger()
+
+
+def memory_restart(cfg) -> bool:
+    """An ft restart that restores from the in-memory copies: it must not wait on the shared filesystem."""
+    return cfg.ft.enabled and os.environ.get("FT_RESTORE") == "memory"
 
 
 def prepare_log_dir(cfg):
@@ -24,15 +37,81 @@ def prepare_log_dir(cfg):
     logger.info(f"ft: logs and metrics of this host are in {cfg.log_dir}")
 
 
+def training_state(optimizer, scheduler, state, data_iterator) -> Dict[str, Any]:
+    """The rank's non-tensor training state for an ft copy (the tensors are copied byte for byte)."""
+    return {
+        "scheduler": scheduler.state_dict(),
+        "param_groups": [{k: v for k, v in g.items() if k != "params"} for g in optimizer.param_groups],
+        "step": state.step,
+        "scale": state.scale,
+        "scale_updates": state.scale_updates,
+        "clip_cumulative": state.clip_cumulative,
+        "data_state": data_iterator.get_state(),
+    }
+
+
+def pin_copy_rail(cfg):
+    """Before torch.distributed starts: the copies of this rank go through the NIC closest to its GPU."""
+    pin_ucx_rail(get_local_rank(), cfg.ft.ucx_net_devices)
+
+
+def ignore_requeue_signal():
+    """The sbatch script owns the requeue: xLLM's SIGUSR1 handler (rank 0 requeues and exits) must not run."""
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+
+
 class FtTrainer:
     def __init__(self, cfg, model, optimizer):
+        ignore_requeue_signal()  # already done at startup by train.py; also for a trainer built another way
         # sizing gate: host memory now, GPU memory after the first steps
-        self.gpu_peak = startup_gate(model, optimizer, cfg.ft.slot_dir, cfg.dcp_for_optimizer)
+        self.gpu_peak = startup_gate(model, optimizer, str(job_slot_dir(cfg.ft.slot_dir)), cfg.dcp_for_optimizer)
+        if memory_restart(cfg):
+            # the copies a memory restart restores from passed the GPU check in an earlier generation of this run,
+            # with this model on these GPUs: copy from the first step (the check of the first steps still runs)
+            self.gpu_peak.allowed = True
+        nic = rail_nic(get_local_rank(), cfg.ft.ucx_net_devices)
+        # a send through the GPU's NCCL rail competes with NCCL: pace it; through a NIC NCCL does not use, it goes
+        # as fast as it can (measured: no cost to the training)
+        send_fraction = cfg.ft.copy_send_fraction if is_rail(get_local_rank(), nic) else 0.0
+        # UCC on this node alone is tested by the first local rank of each NIC (the test starts two processes)
+        local = get_local_rank()
+        first = local == min(i for i in range(gpus_per_node()) if rail_nic(i, cfg.ft.ucx_net_devices) == nic)
+        self.replica = Replica(model, optimizer, cfg.ft.slot_dir, cfg.ft.k, cfg.ft.mtbf_sys, gpus_per_node(),
+                               self.gpu_peak, send_fraction, first)
+        self.progress = Progress.for_trainer()  # None when ft runs without the agent
+
+    def restore(self, cfg) -> Dict[str, Any]:
+        """The training state of a memory or agent-dump restart; exits with the code the agent acts on if none."""
+        restored = restore(self.replica)
+        if restored is None:
+            sys.exit(NO_COMMON_STEP_EXIT)  # the agent restarts this generation from disk
+        return restored
 
     def step_start(self, step: int):
         self.gpu_peak.record(step)
+        if self.progress is not None:
+            self.progress.pause(False)  # the save or eval of the previous step is over
+        self.replica.hold_send(False)
+
+    def before_optimizer_step(self):
+        """The optimizer step waits for the in-memory copy still reading the parameters and optimizer state."""
+        self.replica.wait_copy()
+
+    def step_end(self, optimizer, scheduler, state, data_iterator):
+        """After the optimizer and scheduler steps: the in-memory copy every k steps, progress for the agent."""
+        self.replica.maybe_copy(state.step, lambda: training_state(optimizer, scheduler, state, data_iterator))
+        if self.progress is not None:
+            self.progress.step(state.step)
+
+    def pause(self, paused: bool):
+        """A long save, eval or the shutdown is not a hang. The neighbour send waits meanwhile: a save writes through
+        the NIC it uses."""
+        if self.progress is not None:
+            self.progress.pause(paused)
+        self.replica.hold_send(paused)
 
     def close(self, cfg):
+        self.replica.close()
         if os.environ.get("LOCAL_RANK", "0") == "0":
             # bring this host's local logs and metrics back to the shared dump dir (one copy per host, by its local
             # rank 0); a shared-FS problem must not fail the run. One folder per run, so a requeue keeps the old ones.
