@@ -1,24 +1,24 @@
-"""Parameter roles (AdamWConf's role fields, xllm/config.py): per-role AdamW lr / epsilon / weight decay with Muon.
+"""Parameter roles (AdamWConf's role fields, xllm/config.py): per-role AdamW lr / epsilon / weight decay.
 
 A module declares the role of each parameter in its __init__ (register_role). The tag lives on the module, so it
 survives FSDP2 replacing the parameters, as register_muon's specs. Roles are AdamW's: Muon's matrices declare
 themselves with register_muon and carry no role. Any untagged AdamW parameter goes in the default AdamW group
-(no role key, optim.adamw.* values, logged as adamw_lr). param_groups() builds the optimizer's groups: the Muon
+(no role key, optim.adamw.* values). param_groups() builds the optimizer's groups: the Muon
 matrices in one group at optim.muon's values, one AdamW group per non-empty role at optim.adamw's values unless
---optim.adamw.<role>.* replaces them, and one plain AdamW group for any untagged AdamW parameters. No role set:
-the optimizer's two plain groups, as before.
+--optim.adamw.<role>.* replaces them, and one plain AdamW group for any untagged AdamW parameters (with standalone
+AdamW, the matrices too). No role set: the optimizer's plain groups, as before.
 """
 from logging import getLogger
 from typing import Dict, List, Optional
 
 from torch import nn
 
-from xllm.config import OptimConf
+from xllm.config import AdamWRoleConf, OptimConf
 
 logger = getLogger()
 # the roles AdamW steps: exactly AdamWConf's role fields (tests/test_roles.py pins the two together). Muon's
 # matrices are not a role; they declare themselves with register_muon and step at optim.muon's values.
-ROLES = ("embed", "hidden_vector", "final_norm", "readout")
+ROLES = ("embed", "affine_vector", "bias_vector", "hidden_vector", "final_norm", "readout", "router")
 
 
 def register_role(module: nn.Module, name: str, role: str):
@@ -53,13 +53,13 @@ def param_groups(model: nn.Module, cfg: OptimConf, muon_params: List[nn.Paramete
 
     mistagged = {n: role_of[id(p)] for n, p in model.named_parameters() if id(p) in muon_ids and role_of[id(p)] is not None}
     if mistagged:
-        raise ValueError(f"roles: Muon steps these at optim.muon's values, so they must carry no role: {mistagged}")
+        raise ValueError(f"roles: register_muon declares these, so they must carry no role: {mistagged}")
 
     untagged = [n for n, p in model.named_parameters() if role_of[id(p)] is None and id(p) not in muon_ids]
     if untagged:
         logger.warning(f"roles: {len(untagged)} AdamW parameters have no role, so use the default optim.adamw group: {untagged[:5]} ...")
 
-    groups = [muon_group(cfg, muon_params)]
+    groups = [muon_group(cfg, muon_params)] if cfg.optimizer == "muon" else []
     for role in ROLES:
         params = [p for p in adamw_params if role_of[id(p)] == role]
         if params:
@@ -67,6 +67,8 @@ def param_groups(model: nn.Module, cfg: OptimConf, muon_params: List[nn.Paramete
             group = adamw_group(cfg, params, lr=r.lr, eps=r.epsilon, weight_decay=r.weight_decay)
             group["role"] = role
             groups.append(group)
+        elif getattr(cfg.adamw, role) != AdamWRoleConf():
+            logger.warning(f"roles: --optim.adamw.{role}.* is set but no parameter has this role, so it does nothing")
     default_params = [p for p in adamw_params if role_of[id(p)] is None]
     if default_params:
         groups.append(adamw_group(cfg, default_params))

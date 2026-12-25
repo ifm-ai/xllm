@@ -1,8 +1,11 @@
 # coding=utf-8
-from typing import Optional, Tuple
-import logging
 import datetime
+import inspect
+import logging
+from typing import Optional, Tuple
+
 import torch
+import torch.distributed as dist
 
 from .utils import ensure_divisibility
 
@@ -30,6 +33,50 @@ _HYBRID_SHARD_DATA_PARALLEL_GROUP: Optional[torch.distributed.ProcessGroup] = No
 _LOCAL_SYNCHRONIZATION: bool = False
 
 
+def _create_parallel_group(
+    rank_lists: list[list[int]],
+    *,
+    backend: str | None,
+    timeout: datetime.timedelta,
+) -> dist.ProcessGroup | None:
+    """Create this rank's group from the same ordered rank lists on every rank."""
+    rank = dist.get_rank()
+    world_backend = str(dist.get_backend()).lower()
+    group_backend = str(backend or world_backend).lower()
+    try:
+        parameters = inspect.signature(dist.new_group).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+
+    kwargs = {"backend": backend, "timeout": timeout}
+    if group_backend == "nccl" and "device_id" in parameters:
+        kwargs["device_id"] = torch.device("cuda", torch.cuda.current_device())
+
+    # Each rank must participate exactly once. Finish the whole partition before
+    # creating the next axis, whose groups can overlap the current ones.
+    if (
+        len(rank_lists) > 1
+        and "use_local_synchronization" in parameters
+        and "mpi" not in world_backend
+        and "mpi" not in group_backend
+        and all(rank_lists)
+        and sorted(r for ranks in rank_lists for r in ranks) == list(range(dist.get_world_size()))
+    ):
+        members = next(ranks for ranks in rank_lists if rank in ranks)
+        group = dist.new_group(members, use_local_synchronization=True, **kwargs)
+        dist.barrier()
+        return group
+
+    # Keep the original collective order for backends without local sync and
+    # layouts where some ranks would create a different number of groups.
+    local_group = None
+    for ranks in rank_lists:
+        group = dist.new_group(ranks, **kwargs)
+        if rank in ranks:
+            local_group = group
+    return local_group
+
+
 def initialize_model_parallel(
     model_parallel_size: int,
     context_parallel_size: int,
@@ -40,7 +87,7 @@ def initialize_model_parallel(
     local_sync: bool = False,
 ) -> None:
     """
-    Initialize GPU parallel groups.
+    Initialize parallel process groups.
 
     Arguments:
         model_parallel_size: number of GPUs used to parallelize model.
@@ -55,85 +102,65 @@ def initialize_model_parallel(
 
     """
     # Get world size and rank. Ensure some consistencies.
-    assert torch.distributed.is_initialized()
-    world_size = torch.distributed.get_world_size()
+    assert dist.is_initialized()
+    world_size = dist.get_world_size()
     ensure_divisibility(world_size, model_parallel_size)
     ensure_divisibility(world_size, model_parallel_size * context_parallel_size)
-    rank = torch.distributed.get_rank()
+    rank = dist.get_rank()
 
     global _LOCAL_SYNCHRONIZATION
     _LOCAL_SYNCHRONIZATION = local_sync
 
-    data_parallel_size = int(world_size / (model_parallel_size * context_parallel_size))
-    device = torch.device(torch.cuda.current_device())
+    data_parallel_size = world_size // (model_parallel_size * context_parallel_size)
     timeout = datetime.timedelta(seconds=timeout)
 
-    if torch.distributed.get_rank() == 0:
+    if rank == 0:
         logger.info("> initializing data    parallel with size {}".format(data_parallel_size))
         logger.info("> initializing context parallel with size {}".format(context_parallel_size))
         logger.info("> initializing model   parallel with size {}".format(model_parallel_size))
 
-    groups = torch.LongTensor(range(world_size)).reshape(data_parallel_size, context_parallel_size, model_parallel_size)
+    # The last dimension of each view lists the members of a single group.
+    groups = torch.arange(world_size, device="cpu").reshape(
+        data_parallel_size, context_parallel_size, model_parallel_size
+    )
 
-    found = torch.where(groups == rank)
-    assert all(len(x) == 1 for x in found)
-    found = [x.item() for x in found]
-
-    # Build the data parallel groups.
     global _DATA_PARALLEL_GROUP
     assert _DATA_PARALLEL_GROUP is None, "data parallel group is already initialized"
-    for j in range(context_parallel_size):
-        for k in range(model_parallel_size):
-            ranks = groups[:, j, k].tolist()
-            group = torch.distributed.new_group(
-                ranks, timeout=timeout, backend=ddp_backend, device_id=device, use_local_synchronization=local_sync
-            )
-            if j == found[1] and k == found[2]:
-                _DATA_PARALLEL_GROUP = group
+    _DATA_PARALLEL_GROUP = _create_parallel_group(
+        groups.movedim(0, -1).reshape(-1, data_parallel_size).tolist(),
+        timeout=timeout, backend=ddp_backend,
+    )
 
-    # Build the model parallel groups.
     global _MODEL_PARALLEL_GROUP
     assert _MODEL_PARALLEL_GROUP is None, "model parallel group is already initialized"
-    for i in range(data_parallel_size):
-        for j in range(context_parallel_size):
-            ranks = groups[i, j, :].tolist()
-            group = torch.distributed.new_group(
-                ranks, timeout=timeout, backend=model_parallel_backend, device_id=device,
-                use_local_synchronization=local_sync,
-            ) if model_parallel_size > 1 else None
+    if model_parallel_size > 1:
+        _MODEL_PARALLEL_GROUP = _create_parallel_group(
+            groups.reshape(-1, model_parallel_size).tolist(),
+            timeout=timeout, backend=model_parallel_backend,
+        )
 
-            if i == found[0] and j == found[1]:
-                _MODEL_PARALLEL_GROUP = group
-
-    global _CONTEXT_PARALLEL_GROUP
+    global _CONTEXT_PARALLEL_GROUP, _CONTEXT_PARALLEL_RANK
     assert _CONTEXT_PARALLEL_GROUP is None, "context parallel group is already initialized"
     global _PREV_CHUNK_RANK, _NEXT_CHUNK_RANK
     assert _PREV_CHUNK_RANK is None and _NEXT_CHUNK_RANK is None, "chunk parallel group is already initialized"
-    for i in range(data_parallel_size):
-        for k in range(model_parallel_size):
-            ranks = groups[i, :, k].tolist()
-            group = torch.distributed.new_group(
-                ranks, timeout=timeout, backend=context_parallel_backend, device_id=device,
-                use_local_synchronization=local_sync,
-            ) if context_parallel_size > 1 else None
+    _CONTEXT_PARALLEL_RANK = (rank // model_parallel_size) % context_parallel_size
+    if context_parallel_size > 1:
+        _CONTEXT_PARALLEL_GROUP = _create_parallel_group(
+            groups.transpose(1, 2).reshape(-1, context_parallel_size).tolist(),
+            timeout=timeout, backend=context_parallel_backend,
+        )
+        if _CONTEXT_PARALLEL_RANK > 0:
+            _PREV_CHUNK_RANK = rank - model_parallel_size
+        if _CONTEXT_PARALLEL_RANK + 1 < context_parallel_size:
+            _NEXT_CHUNK_RANK = rank + model_parallel_size
 
-            if i == found[0] and k == found[2]:
-                _CONTEXT_PARALLEL_GROUP = group
-                prev = found[1] - 1
-                next = found[1] + 1
-                _PREV_CHUNK_RANK = None if prev < 0 else ranks[prev]
-                _NEXT_CHUNK_RANK = ranks[next] if next < context_parallel_size else None
-
+    # Keep a distinct communicator even when CP=1 gives DP and HSDP identical ranks.
     global _HYBRID_SHARD_DATA_PARALLEL_GROUP
     assert _HYBRID_SHARD_DATA_PARALLEL_GROUP is None, "hsdp group is already initialized"
-    groups = torch.LongTensor(range(world_size)).reshape(-1, model_parallel_size)
-    for k in range(model_parallel_size):
-        ranks = groups[:, k].tolist()
-        group = torch.distributed.new_group(
-            ranks, timeout=timeout, backend=ddp_backend, device_id=device, use_local_synchronization=local_sync
-        )
-        if k == found[2]:
-            _HYBRID_SHARD_DATA_PARALLEL_GROUP = group
+    _HYBRID_SHARD_DATA_PARALLEL_GROUP = _create_parallel_group(
+        groups.reshape(-1, model_parallel_size).t().tolist(),
+        timeout=timeout, backend=ddp_backend,
+    )
 
 
 def get_local_synchronization() -> bool:
@@ -215,7 +242,7 @@ def get_context_parallel_rank() -> int:
 
 
 def get_context_parallel_prev_rank() -> Optional[int]:
-    """Return the next rank for the context parallel group."""
+    """Return the previous rank for the context parallel group."""
     assert _CONTEXT_PARALLEL_RANK is not None, "context parallel group is not initialized"
     return _PREV_CHUNK_RANK
 
@@ -290,8 +317,9 @@ def destroy_model_parallel() -> None:
     global _NEXT_CHUNK_RANK
     _NEXT_CHUNK_RANK = None
 
-    global _HYBRID_SHARD_DATA_PARALLEL_GROUP
+    global _HYBRID_SHARD_DATA_PARALLEL_GROUP, _HYBRID_SHARD_DATA_PARALLEL_WORLD_SIZE
     _HYBRID_SHARD_DATA_PARALLEL_GROUP = None
+    _HYBRID_SHARD_DATA_PARALLEL_WORLD_SIZE = None
 
     global _LOCAL_SYNCHRONIZATION
     _LOCAL_SYNCHRONIZATION = False
