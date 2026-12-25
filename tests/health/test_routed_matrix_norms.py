@@ -167,6 +167,17 @@ def test_expert_ids_and_norms_survive_fsdp_tp_cp_and_replication(mova):
     assert len(actual) == 2 * len(expected)
 
 
+def test_a_parameter_is_logged_only_under_its_whole_name():
+    # A name that only ends like a logged one is another parameter: a second weight, a norm inside the embedding.
+    paths = (("weight", "embedding"),)
+    assert [_matrix_metric_path("embed", fqn, paths) for fqn in ("weight", "pos_weight", "norm.weight")] == [
+        "embedding", None, None,
+    ]
+    layer, gate = SimpleNamespace(attention=SimpleNamespace()), ("attention.wr.weight", "attention/output_gate")
+    assert gate in _matrix_parameter_paths(layer, ["attention.wr.weight"])
+    assert gate not in _matrix_parameter_paths(layer, ["cross_attention.wr.weight"])
+
+
 # --------------------------------------------------------------------------------------------------
 # Real tiny MoE / MoVA Transformers, sharded with FSDP1 and FSDP2
 

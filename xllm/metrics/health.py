@@ -160,14 +160,14 @@ def _matrix_parameter_paths(layer: Any, fqns: list[str]) -> _MatrixParameterPath
         (f"{channel}.norm.weight", f"{channel_path}/norm/weight"),
         (f"{channel}.norm.bias", f"{channel_path}/norm/bias"),
     ] if name in ("gca", "mega") else [(f"{name}.wr.weight", "attention/output_gate")]
-    return (*paths, *(path for path in optional if any(fqn.endswith(path[0]) for fqn in fqns)))
+    return (*paths, *(path for path in optional if path[0] in fqns))
 
 
 def _matrix_metric_path(
     layer_idx: int, fqn: str, paths: _MatrixParameterPaths,
 ) -> Optional[str]:
-    for suffix, matrix_path in paths:
-        if fqn.endswith(suffix):
+    for name, matrix_path in paths:
+        if fqn == name:
             return matrix_path if layer_idx in _MODEL_MATRICES else f"layer_{layer_idx:03d}/{matrix_path}"
     return None
 
