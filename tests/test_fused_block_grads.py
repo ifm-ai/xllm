@@ -34,7 +34,7 @@ CASES = {  # name: (model overrides, load balancing type)
     "moe no aux loss": (MOE, None),
     "mova dot": (MOVA, "dot"),
     "mova no aux loss": (MOVA, None),
-    "gekko": (dict(arch="gekko", init_mode="he", init_std=None, sca_backend="swift"), None),
+    "gekko": (dict(arch="hybrid", efficient_attention_layer="gekko", init_mode="he", init_std=None, sca_backend="swift"), None),
 }
 # The fused blocks add the residuals plainly and ignore residual_func="ortho"; drop this once they apply it.
 KNOWN_MISMATCH = {"dense ortho residual": "fused blocks ignore residual_func='ortho'"}
@@ -52,8 +52,8 @@ def one_rank():
 
 def build(overrides, fused):
     kw = BASE | overrides | dict(fused_block=fused)
-    if kw.get("arch") == "gekko":
-        from xllm.models.gekko import Gekko as cls
+    if kw.get("arch") == "hybrid":
+        from xllm.models.hybrid import HybridModel as cls
     else:
         from xllm.models.transformer import Transformer as cls
     torch.manual_seed(0)

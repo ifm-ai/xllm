@@ -20,10 +20,11 @@ from xllm.modules.fused_ops import memory_efficient_dropout
 from xllm.modules.layer_norm import GroupLayerNorm
 from xllm.modules.rms_norm import GroupRMSNorm
 from xllm.modules.residual import build_residual
-from xllm.health_metrics import get_active_health_collector
+from xllm.metrics import health
 from xllm.utils import get_init_fn
 from xllm.optim.muon_spec import register_muon
-from .router import TopKRouter
+from xllm.optim.roles import register_role
+from .router import build_router
 from .expert import Expert
 from .permute import fused_permute_y
 
@@ -39,10 +40,14 @@ class NormalizedMoE(nn.Module):
         num_shared_experts: int,
         expert_backend: str = 'sequential',
         permutation_backend: str = 'torch',
+        router_type: str = "topk",
         router_score_func: str = 'sigmoid',
-        router_bias: bool = False,
+        router_bias_update: str = 'sign',
         router_bias_update_rate: Optional[float] = None,
         router_scaling_factor: Optional[float] = None,
+        smebu_scaling_factor: Optional[float] = None,
+        smebu_momentum: Optional[float] = None,
+        router_init_std: Optional[float] = None,
         dropout: float = 0.0,
         hidden_dropout: float = 0.0,
         norm_num_groups: int = 1,
@@ -53,6 +58,7 @@ class NormalizedMoE(nn.Module):
         memory_efficient_norm: bool = False,
         apply_rmsnorm: bool = False,
         residual_func: str = 'base',
+        residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
         init_mode: str = 'gaussian',
         init_std: Optional[float] = None,
@@ -89,15 +95,18 @@ class NormalizedMoE(nn.Module):
         )
         init_fn = get_init_fn(init_mode, dim=model_dim, std=init_std)
         # router
-        self.router = TopKRouter(
+        self.router = build_router(
+            router_type,
             model_dim,
             self.n_experts,
             self.topk,
-            bias=router_bias,
-            bias_update_rate=router_bias_update_rate,
             score_func=router_score_func,
             scaling_factor=router_scaling_factor,
-            init_method=init_fn
+            bias_update=router_bias_update,
+            bias_update_rate=router_bias_update_rate,
+            smebu_scaling_factor=smebu_scaling_factor,
+            smebu_momentum=smebu_momentum,
+            init_std=router_init_std
         )
         # routed experts
         self.experts = Expert(
@@ -139,22 +148,34 @@ class NormalizedMoE(nn.Module):
             init_method=init_fn
         ) if ffn_hidden_dim > 0 else None
 
+        self.res_read, self.res_write = build_residual(
+            residual_func, model_dim, residual_stream_width, residual_heads, rmsnorm_eps * stream_eps_scale
+        )
+
+        # Muon (xllm/optim/muon.py): one Newton-Schulz block per expert, named as forward rearranges them
+        # (experts are split over the tensor-parallel group along dim 0)
         for fc, tp_dim in ((self.fc1, 1), (self.fc2, 0), (self.fc3, 1)):  # row, column, row parallel
             if fc is not None:
                 register_muon(fc, tp_dim=tp_dim)  # Muon, shared experts as whole matrices (xllm/optim/muon.py)
-        self.residual = build_residual(
-            residual_func, 2 * layer_id + 2, model_dim, num_heads=residual_heads,
-            num_features=model_dim, eps=rmsnorm_eps * stream_eps_scale, init_std=init_std
-        )
+
+        register_muon(self.experts, "weight1", "(n s) d", fan_out="s", fan_in="d", s=self.inter_dim, tp_dim=0)
+        register_muon(self.experts, "weight3", "(n s) d", fan_out="s", fan_in="d", s=self.inter_dim, tp_dim=0)
+        register_muon(self.experts, "weight2", "(n s) d", fan_out="s", fan_in="d", s=self.model_dim, tp_dim=0)  # s = model dim here
+
+        # roles (xllm/optim/roles.py): the matrices are Muon's and carry no role (optim.muon's values)
+        register_role(self.norm, "weight", "affine_vector")
+        register_role(self.norm, "bias", "bias_vector")
+        register_role(self.router, "weight", "router")
 
     def forward(
         self,
-        x: Tensor,
+        streams: Tensor,
         load_balancing_type: Optional[str] = None
     ) -> Tuple[Tensor, Optional[Tensor]]:
+        # read from residual streams
+        x = self.res_read(streams)
         bsz, slen, _ = x.shape
-        # B x L x D/TP
-        residual = x
+
         x = self.norm(x)
         if self.norm.gather_input:
             x = scatter_to_model_parallel_region(x)
@@ -172,11 +193,7 @@ class NormalizedMoE(nn.Module):
         world_size = get_model_parallel_world_size()
         # B x L x K
         routing_scores, routing_indices, tokens_per_expert, aux_loss = self.router(x, load_balancing_type)
-        health_collector = get_active_health_collector()
-        if health_collector is not None:
-            health_collector.record_router_stats(
-                "moe", self.layer_id, tokens_per_expert, routing_scores, self.router.bias, aux_loss,
-            )
+        health.record_router_stats("moe", self.layer_id, tokens_per_expert, routing_scores, self.router.bias, aux_loss)
         # B*L x D/TP
         x = x.view(bsz * slen, -1)
         # B*L*K
@@ -195,12 +212,9 @@ class NormalizedMoE(nn.Module):
         permuted_x = torch.index_select(x, 0, permute_indices)
         x = all_to_all_expert_parallel_region(permuted_x, input_splits, output_splits)
         # B' x D
-        if curr_bsz > 0:
-            x = rearrange(x, '(w b) d -> b (w d)', w=world_size)
-            y2 = self.experts(x, group_sizes)
-            y2 = rearrange(y2, 'b (w d) -> (w b) d', w=world_size)
-        else:
-            y2 = x
+        x = rearrange(x, '(w b) d -> b (w d)', w=world_size)
+        y2 = self.experts(x, group_sizes)
+        y2 = rearrange(y2, 'b (w d) -> (w b) d', w=world_size)
         y2 = all_to_all_expert_parallel_region(y2, output_splits, input_splits)
         # permute y2
         y2 = fused_permute_y(sorted_indices, y2, routing_scores, bsz, slen, self.topk, self.permutation_backend)
@@ -208,17 +222,13 @@ class NormalizedMoE(nn.Module):
         # combine shared expert
         y = y1 + y2 if y1 is not None else y2
         y = memory_efficient_dropout(y, self.dropout, self.training)
-        # residual
-        out = self.residual(y, residual, c=y)
-        return out, aux_loss
+
+        # write to residual streams
+        streams = self.res_write(y, streams)
+        return streams, aux_loss
 
     def extra_repr(self) -> str:
         return 'mdim={}, edim={}, experts={} ({}, {}), init={} ({})'.format(
             self.model_dim, self.inter_dim, self.n_experts, self.topk,
             self.n_shared_experts, self.init_mode, self.init_std
         )
-
-
-def moe_layer_ids(model: nn.Module) -> list[int]:
-    """Decoder layers that hold an MoE, read from the built (possibly FSDP-wrapped) model."""
-    return sorted(module.layer_id for module in model.modules() if isinstance(module, NormalizedMoE))

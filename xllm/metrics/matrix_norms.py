@@ -1,0 +1,170 @@
+"""Logical matrix slices inside xLLM's packed expert and value parameters."""
+
+from typing import NamedTuple, Optional
+
+import torch
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+
+class MatrixSlice(NamedTuple):
+    path: str
+    dim: Optional[int] = None
+    start: int = 0
+    stop: int = 0
+
+
+MIXERS = ("attention", "mova", "gca", "mega")  # the attribute a decoder block keeps its mixer under
+
+
+def mixer_of(layer):
+    """(attribute, module) of the mixer a decoder block holds; a MoVA mixer has ``n_values``."""
+    name = next((name for name in MIXERS if hasattr(layer, name)), None)
+    if name is None:
+        raise ValueError(f"{type(layer).__name__} holds no mixer that matrix norms know: {', '.join(MIXERS)}")
+    return name, getattr(layer, name)
+
+
+def matrix_slices(layer, layer_idx, fqn, shape, dense_path):
+    """Logical matrices in one parameter: its ``dense_path`` if it has one, else one per packed value or expert."""
+    prefix = f"layer_{layer_idx:03d}"
+    if dense_path is not None:
+        return [MatrixSlice(dense_path)]
+    name, mixer = mixer_of(layer)
+    values = fqn == f"{name}.wv.weight" and hasattr(mixer, "n_values")
+    packed = values or fqn.startswith("moe.experts.weight") or fqn in (
+        "moe.fc1.weight", "moe.fc2.weight", "moe.fc3.weight",
+    )
+    if packed and (shape is None or len(shape) != 2):
+        raise RuntimeError(f"Missing 2D parameter shape for {prefix}/{fqn}: {shape}")
+    if values:
+        return _equal_slices(prefix, "mova/values", "v_proj", mixer.n_values, shape, 0)
+    if fqn.startswith("moe.experts.weight"):
+        projection = {"weight1": "gate_proj", "weight2": "down_proj", "weight3": "up_proj"}.get(fqn.split(".")[-1])
+        if projection is None:
+            return []
+        moe = layer.moe
+        rows = _slice_width(shape[0], moe.n_local_experts)
+        slices = []
+        for expert_idx in range(moe.n_experts):
+            local_idx = expert_idx - moe.expert_start_idx
+            start = local_idx * rows if 0 <= local_idx < moe.n_local_experts else 0
+            stop = start + rows if 0 <= local_idx < moe.n_local_experts else 0
+            slices.append(MatrixSlice(
+                f"{prefix}/moe/experts/expert_{expert_idx:03d}/{projection}", 0, start, stop
+            ))
+        return slices
+    if fqn in ("moe.fc1.weight", "moe.fc2.weight", "moe.fc3.weight"):
+        projection = {"fc1": "gate_proj", "fc2": "down_proj", "fc3": "up_proj"}[fqn.split(".")[1]]
+        return _equal_slices(
+            prefix, "moe/shared_experts", projection, layer.moe.n_shared_experts,
+            shape, 1 if projection == "down_proj" else 0,
+        )
+    return []
+
+
+def _slice_width(size, count):
+    if count <= 0 or size % count:
+        raise RuntimeError(f"Cannot split dimension {size} into {count} matrices")
+    return size // count
+
+
+def _equal_slices(prefix, family, projection, count, shape, dim):
+    width = _slice_width(shape[dim], count)
+    name = "value" if family == "mova/values" else "expert"
+    return [MatrixSlice(
+        f"{prefix}/{family}/{name}_{index:03d}/{projection}",
+        dim, index * width, (index + 1) * width,
+    ) for index in range(count)]
+
+
+def matrix_counts(layer, num_dense):
+    """(parameters, logical matrices) a layer logs: its ``num_dense`` one-matrix parameters plus the packed ones."""
+    values = getattr(mixer_of(layer)[1], "n_values", 0)
+    parameters, matrices = num_dense + bool(values), num_dense + values
+    moe = getattr(layer, "moe", None)
+    if moe is not None:
+        shared = moe.n_shared_experts
+        parameters += 3 + (3 if shared else 0)
+        matrices += 3 * (moe.n_experts + shared)
+    return parameters, matrices
+
+
+def squared_l2(x):
+    return torch.linalg.vector_norm(x.detach().reshape(-1), dtype=torch.float32).square()
+
+
+def each_squared_l2(tensors):
+    """squared_l2 of every tensor as one vector: one batched reduction, not one launched per tensor."""
+    return torch.stack(torch._foreach_norm(tensors, 2, dtype=torch.float32)).square()
+
+
+def flat_slice_squared_l2(local_values, param_offset, shape, selection):
+    """Intersect a contiguous FSDP1 parameter fragment with a logical matrix."""
+    if selection.dim is None:
+        return squared_l2(local_values)
+    if len(shape) != 2:
+        raise RuntimeError(f"Packed matrix must be 2D, got {shape}")
+    rows, columns = shape
+    if param_offset < 0 or param_offset + local_values.numel() > rows * columns:
+        raise RuntimeError("FSDP1 fragment is outside its original parameter")
+    if selection.dim == 0:
+        start = max(selection.start * columns - param_offset, 0)
+        stop = min(selection.stop * columns - param_offset, local_values.numel())
+        return squared_l2(local_values[start:max(start, stop)])
+
+    # A column slice has full interior rows and at most two partial boundary rows.
+    end = param_offset + local_values.numel()
+    first_full = (param_offset + columns - 1) // columns
+    last_full = end // columns
+    result = local_values.new_zeros((), dtype=torch.float32)
+    if last_full > first_full:
+        middle = local_values[first_full * columns - param_offset:last_full * columns - param_offset]
+        result = squared_l2(middle.view(-1, columns)[:, selection.start:selection.stop])
+    for row in {param_offset // columns, (end - 1) // columns}:
+        if first_full <= row < last_full or end == param_offset:
+            continue
+        start = max(row * columns + selection.start, param_offset)
+        stop = min(row * columns + selection.stop, end)
+        if stop > start:
+            result = result + squared_l2(local_values[start - param_offset:stop - param_offset])
+    return result
+
+
+def _partition_offsets(local, selections, offsets):
+    dim = selections[0].dim
+    boundaries = [0]
+    covered = 0
+    for selection in selections:
+        if selection.dim != dim:
+            raise RuntimeError("Packed matrix slices must share a dimension")
+        start = min(max(selection.start - offsets[dim], 0), local.shape[dim])
+        stop = min(max(selection.stop - offsets[dim], 0), local.shape[dim])
+        if stop < start or (stop > start and start != covered):
+            raise RuntimeError("Packed matrix slices must form a disjoint partition")
+        boundaries.append(boundaries[-1] + stop - start)
+        if stop > start:
+            covered = stop
+    if covered != local.shape[dim]:
+        raise RuntimeError("Packed matrix slices do not cover the local shard")
+    return boundaries
+
+
+def packed_squared_l2(locals_, dims, boundaries):
+    """Squared l2 of every slice of several packed local matrices, reduced together.
+
+    boundaries chains the matrices' partition offsets: where each slice starts along its matrix's dim, then the end.
+    """
+    axis_norms = torch.cat([
+        torch.linalg.vector_norm(local.detach(), dim=1 - dim, dtype=torch.float32) for local, dim in zip(locals_, dims)
+    ])
+    # The host-side partition check makes GPU validation/synchronization unnecessary.
+    return torch.segment_reduce(axis_norms.square(), "sum", offsets=boundaries, unsafe=True)
+
+
+def dtensor_partition_offsets(x, selections):
+    """Where each slice of a packed DTensor starts in this rank's shard, then the shard's length; fixed for a run."""
+    local = x.to_local()
+    local_shape, offsets = compute_local_shape_and_global_offset(x.shape, x.device_mesh, x.placements)
+    if tuple(local.shape) != local_shape:
+        raise RuntimeError("DTensor local shape does not match its shard metadata")
+    return _partition_offsets(local, selections, offsets)

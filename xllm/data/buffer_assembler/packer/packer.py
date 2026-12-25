@@ -2,6 +2,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from abc import abstractmethod
 from collections import defaultdict, deque
 from copy import deepcopy
+from dataclasses import replace
 import numpy as np
 
 from xllm.data.data_types import Instance, PackedSeq, SourceInfo
@@ -27,6 +28,9 @@ def _chunk_from_instance(ds: str, inst: Instance) -> _Chunk:
         filename=inst.filename,
         line_num=inst.line_num,
         is_truncation=False,
+        repetition=inst.repetition,
+        token_start=inst.token_start,
+        token_end=inst.token_start + len(inst.tokens),
     )
     mask = None if inst.target_mask is None else list(inst.target_mask)
     return list(inst.tokens), mask, info
@@ -46,9 +50,41 @@ def _slice_chunk(
         filename=info.filename,
         line_num=info.line_num,
         is_truncation=info.is_truncation if is_truncation is None else is_truncation,
+        repetition=info.repetition,
+        token_start=info.token_start + start,
+        token_end=info.token_start + end,
     )
     new_mask = None if mask is None else list(mask[start:end])
     return list(tokens[start:end]), new_mask, new_info
+
+
+def untrained_spans(start: int, end: int, trained: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Split tokens [start, end) of a line into the spans left to train, given its trained spans.
+
+    A span [a, b) trains the b - a - 1 next-token pairs inside it, so neighbouring spans share one token:
+    with [0, 5) of a 9-token line trained, [4, 9) is left.
+    """
+    left = []
+    cursor = start
+    for a, b in sorted(trained):
+        if a >= end - 1 or b <= start + 1:
+            continue
+        if a > cursor:
+            left.append((cursor, a + 1))
+        cursor = max(cursor, b - 1)
+    if cursor < end - 1:
+        left.append((cursor, end))
+    return left
+
+
+def untrained_chunks(chunk: _Chunk, trained: List[Tuple[int, int]]) -> List[_Chunk]:
+    """The parts of a pending chunk left to train, given the trained spans of its line."""
+    tokens, _, info = chunk
+    offset = info.token_start
+    return [
+        _slice_chunk(chunk, a - offset, b - offset)
+        for a, b in untrained_spans(offset, offset + len(tokens), trained)
+    ]
 
 
 def _flatten_chunks(
@@ -91,12 +127,19 @@ def _src_infos_for_window(
     token_end: int,
 ) -> List[SourceInfo]:
     return [
-        info for (start, end, info) in spans
+        replace(
+            info,
+            token_start=info.token_start + max(token_start - start, 0),
+            token_end=info.token_start + min(token_end, end) - start,
+        )
+        for (start, end, info) in spans
         if start < token_end and end > token_start
     ]
 
 
 class Packer:
+    skipped_long_docs: int = 0  # documents dropped by skip_long_docs, counted from construction
+
     @abstractmethod
     def prefill(self, ds: str, ex: Instance) -> None:
         raise NotImplementedError
@@ -114,6 +157,10 @@ class Packer:
     @abstractmethod
     def set_state(self, state: Dict[str, Any]) -> None:
         pass
+
+    def pending_lengths(self) -> List[int]:
+        """Tokens of each chunk read but not packed yet, carried into the next pack."""
+        return []
 
 
 class SimpleConcatPacker(Packer):
@@ -175,6 +222,9 @@ class SimpleConcatPacker(Packer):
         self.prefill_buffer = []
         return seqs
 
+    def pending_lengths(self) -> List[int]:
+        return [len(chunk[0]) for chunk in self._leftover_chunks]
+
     def get_state(self) -> Dict[str, Any]:
         return {
             "leftover_chunks": deepcopy(self._leftover_chunks),
@@ -217,7 +267,8 @@ class BestFitPacker(Packer):
 
     def _reset_tree(self) -> None:
         self.next_bin_id = 0
-        self.tree: List[int] = [0] * (self.bin_capacity * 2)
+        # leaves 1..bin_capacity in order: the leaf count is a power of two so all leaves are on one level
+        self.tree: List[int] = [0] * (2 << (self.bin_capacity - 1).bit_length())
         self.space2bin: Dict[int, deque] = defaultdict(deque)
 
     def _tree_update(self, k: int, target: int) -> None:
@@ -264,6 +315,7 @@ class BestFitPacker(Packer):
             if n > self.bin_capacity:
                 source_format = self.source_formats.get(ds, "text")
                 if self.skip_long_docs and source_format not in {"text", "content"}:
+                    self.skipped_long_docs += 1
                     continue
                 for start in range(0, n - 1, self.seq_len):
                     end = min(start + self.bin_capacity, n)
@@ -341,6 +393,9 @@ class BestFitPacker(Packer):
         self.pending_chunks.extend(recycled)
 
         return seqs
+
+    def pending_lengths(self) -> List[int]:
+        return [len(chunk[0]) for chunk in self.pending_chunks]
 
     def get_state(self) -> Dict[str, Any]:
         return {

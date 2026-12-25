@@ -73,7 +73,7 @@ def manual_cema(
     return torch.cat(y, dim=2), h
 
 
-def scan_test(B: int, D: int, N: int, L: int, dtype: torch.dtype, multi_segment: bool, cub=True):
+def scan_test(B: int, D: int, N: int, L: int, dtype: torch.dtype, multi_segment: bool):
     print(f"Testing B={B}, D={D}, N={N}, L={L}, dtype={dtype}, multi_segment={multi_segment}")
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -134,33 +134,17 @@ def scan_test(B: int, D: int, N: int, L: int, dtype: torch.dtype, multi_segment:
             # gamma_grad_kernel = _c2r(gamma_grad_kernel)
             # hx_grad_kernel = _c2r(hx_grad_kernel)
 
-            if not cub:
-                # if True:
-                y_kernel_1, h_kernel_1, chunk_decay_1, chunk_gain_1 = xllm_ops.cema_blelloch_scan_fwd(x[:, :, :L1], p, q, gamma,
-                                                                                                      bos_mask[:, :L1] if multi_segment else None, hx)
-                y_kernel_2, h_kernel_2, chunk_decay_2, chunk_gain_2 = xllm_ops.cema_blelloch_scan_fwd(x[:, :, L1:], p, q, gamma,
-                                                                                                      bos_mask[:, L1:] if multi_segment else None,
-                                                                                                      h_kernel_1)
-            else:
-                y_kernel_1, h_kernel_1, chunk_decay_1, chunk_gain_1 = xllm_ops.cema_cub_scan_fwd(x[:, :, :L1], p, q, gamma,
-                                                                                                 bos_mask[:, :L1] if multi_segment else None, hx)
-                y_kernel_2, h_kernel_2, chunk_decay_2, chunk_gain_2 = xllm_ops.cema_cub_scan_fwd(x[:, :, L1:], p, q, gamma,
-                                                                                                 bos_mask[:, L1:] if multi_segment else None,
-                                                                                                 h_kernel_1)
+            y_kernel_1, h_kernel_1, chunk_decay_1, chunk_gain_1 = xllm_ops.cema_cub_scan_fwd(x[:, :, :L1], p, q, gamma,
+                                                                                             bos_mask[:, :L1] if multi_segment else None, hx)
+            y_kernel_2, h_kernel_2, chunk_decay_2, chunk_gain_2 = xllm_ops.cema_cub_scan_fwd(x[:, :, L1:], p, q, gamma,
+                                                                                             bos_mask[:, L1:] if multi_segment else None,
+                                                                                             h_kernel_1)
 
-            if not cub:
-                # if True:
-                x_grad_kernel_2, p_grad_kernel_2, q_grad_kernel_2, gamma_grad_kernel_2, hx_grad_kernel_2 = xllm_ops.cema_blelloch_scan_bwd(
-                    y_grad[:, :, L1:], h_grad, chunk_decay_2, chunk_gain_2, x[:, :, L1:], p, q, gamma, bos_mask[:, L1:] if multi_segment else None)
-                x_grad_kernel_1, p_grad_kernel_1, q_grad_kernel_1, gamma_grad_kernel_1, hx_grad_kernel_1 = xllm_ops.cema_blelloch_scan_bwd(
-                    y_grad[:, :, :L1], hx_grad_kernel_2, chunk_decay_1, chunk_gain_1, x[:, :, :L1], p, q, gamma,
-                    bos_mask[:, :L1] if multi_segment else None)
-            else:
-                x_grad_kernel_2, p_grad_kernel_2, q_grad_kernel_2, gamma_grad_kernel_2, hx_grad_kernel_2 = xllm_ops.cema_cub_scan_bwd(
-                    y_grad[:, :, L1:], h_grad, chunk_decay_2, chunk_gain_2, x[:, :, L1:], p, q, gamma, bos_mask[:, L1:] if multi_segment else None)
-                x_grad_kernel_1, p_grad_kernel_1, q_grad_kernel_1, gamma_grad_kernel_1, hx_grad_kernel_1 = xllm_ops.cema_cub_scan_bwd(
-                    y_grad[:, :, :L1], hx_grad_kernel_2, chunk_decay_1, chunk_gain_1, x[:, :, :L1], p, q, gamma,
-                    bos_mask[:, :L1] if multi_segment else None)
+            x_grad_kernel_2, p_grad_kernel_2, q_grad_kernel_2, gamma_grad_kernel_2, hx_grad_kernel_2 = xllm_ops.cema_cub_scan_bwd(
+                y_grad[:, :, L1:], h_grad, chunk_decay_2, chunk_gain_2, x[:, :, L1:], p, q, gamma, bos_mask[:, L1:] if multi_segment else None)
+            x_grad_kernel_1, p_grad_kernel_1, q_grad_kernel_1, gamma_grad_kernel_1, hx_grad_kernel_1 = xllm_ops.cema_cub_scan_bwd(
+                y_grad[:, :, :L1], hx_grad_kernel_2, chunk_decay_1, chunk_gain_1, x[:, :, :L1], p, q, gamma,
+                bos_mask[:, :L1] if multi_segment else None)
 
             h_kernel = h_kernel_2
             y_kernel = torch.cat([y_kernel_1, y_kernel_2], dim=2)
@@ -208,7 +192,7 @@ def main(seed: int):
                                 continue
                             if B * D * N * L > 16384 and dtype == torch.bfloat16:
                                 continue
-                            scan_test(B, D, N, L, dtype, multi_segment, cub=True)
+                            scan_test(B, D, N, L, dtype, multi_segment)
 
 
 if __name__ == "__main__":
