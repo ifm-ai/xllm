@@ -178,6 +178,25 @@ def test_a_parameter_is_logged_only_under_its_whole_name():
     assert gate not in _matrix_parameter_paths(layer, ["cross_attention.wr.weight"])
 
 
+@pytest.mark.parametrize("name", ["embed", "output"])
+@pytest.mark.parametrize("unit", [None, SimpleNamespace(), SimpleNamespace(_handle=None)],
+                         ids=["no such attribute", "not wrapped", "wrapped without parameters"])
+def test_fsdp1_refuses_an_embedding_or_lm_head_that_is_not_a_unit_of_its_own(name, unit):
+    model = SimpleNamespace(
+        _all_handles=[], embed=SimpleNamespace(_handle=object()), output=SimpleNamespace(_handle=object()),
+        world_size=1, data_parallel_world_size=1, context_parallel_world_size=1,
+    )
+    if unit is None:
+        delattr(model, name)
+    else:
+        setattr(model, name, unit)
+    collector = HealthMetricCollector(True, 1, 1, enable_weight_norms=True)
+    collector.begin_step(1)
+
+    with pytest.raises(RuntimeError, match=f"FSDP1 handle of model.{name} is unavailable for matrix norms"):
+        collector.record_matrix_norms(model)
+
+
 # --------------------------------------------------------------------------------------------------
 # Real tiny MoE / MoVA Transformers, sharded with FSDP1 and FSDP2
 

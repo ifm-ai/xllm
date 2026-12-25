@@ -797,7 +797,12 @@ class HealthMetricCollector:
         gradient_squared_l2_divisor = replica_count * gradient_scale ** 2
         num_matrices = 0
         seen_layers = set()
-        model_handles = {id(getattr(model, name)._handle): name for name in _MODEL_MATRICES}
+        model_handles = {}
+        for name in _MODEL_MATRICES:
+            handle = getattr(getattr(model, name, None), "_handle", None)
+            if handle is None:  # not an FSDP1 unit of its own
+                raise RuntimeError(f"FSDP1 handle of model.{name} is unavailable for matrix norms")
+            model_handles[id(handle)] = name
         for handle in handles:
             module = getattr(handle, "_fully_sharded_module", None)
             layer_idx = model_handles.get(id(handle), getattr(module, "layer_id", None))
