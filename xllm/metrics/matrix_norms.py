@@ -13,26 +13,31 @@ class MatrixSlice(NamedTuple):
     stop: int = 0
 
 
+MIXERS = ("attention", "mova", "gca", "mega")  # the attribute a decoder block keeps its mixer under
+
+
+def mixer_of(layer):
+    """(attribute, module) of the mixer a decoder block holds; a MoVA mixer has ``n_values``."""
+    name = next((name for name in MIXERS if hasattr(layer, name)), None)
+    if name is None:
+        raise ValueError(f"{type(layer).__name__} holds no mixer that matrix norms know: {', '.join(MIXERS)}")
+    return name, getattr(layer, name)
+
+
 def matrix_slices(layer, layer_idx, fqn, shape, dense_path):
+    """Logical matrices in one parameter: its ``dense_path`` if it has one, else one per packed value or expert."""
     prefix = f"layer_{layer_idx:03d}"
     if dense_path is not None:
         return [MatrixSlice(dense_path)]
-    if fqn in ("attention.wr.weight", "mova.wr.weight"):
-        return [MatrixSlice(f"{prefix}/attention/output_gate")]
-    if fqn in ("moe.router.weight", "mova.router.weight"):
-        family = fqn.split(".")[0]
-        return [MatrixSlice(f"{prefix}/{family}/router")]
-    if fqn in ("mova.wq.weight", "mova.wk.weight", "mova.wo.weight"):
-        projection = {"wq": "q_proj", "wk": "k_proj", "wo": "o_proj"}[fqn.split(".")[1]]
-        return [MatrixSlice(f"{prefix}/attention/{projection}")]
-    packed = fqn == "mova.wv.weight" or fqn.startswith("moe.experts.weight") or fqn in (
+    name, mixer = mixer_of(layer)
+    values = fqn == f"{name}.wv.weight" and hasattr(mixer, "n_values")
+    packed = values or fqn.startswith("moe.experts.weight") or fqn in (
         "moe.fc1.weight", "moe.fc2.weight", "moe.fc3.weight",
     )
     if packed and (shape is None or len(shape) != 2):
         raise RuntimeError(f"Missing 2D parameter shape for {prefix}/{fqn}: {shape}")
-    if fqn == "mova.wv.weight":
-        count = layer.mova.n_values
-        return _equal_slices(prefix, "mova/values", "v_proj", count, shape, 0)
+    if values:
+        return _equal_slices(prefix, "mova/values", "v_proj", mixer.n_values, shape, 0)
     if fqn.startswith("moe.experts.weight"):
         projection = {"weight1": "gate_proj", "weight2": "down_proj", "weight3": "up_proj"}.get(fqn.split(".")[-1])
         if projection is None:
@@ -72,24 +77,25 @@ def _equal_slices(prefix, family, projection, count, shape, dim):
     ) for index in range(count)]
 
 
-def matrix_counts(layer, dense_count):
-    """Expected packed parameters and logical matrices, including optional gates."""
-    attention = getattr(layer, "mova", getattr(layer, "attention", None))
-    gate = int(getattr(attention, "wr", None) is not None)
+def matrix_counts(layer, num_dense):
+    """(parameters, logical matrices) a layer logs: its ``num_dense`` one-matrix parameters plus the packed ones."""
+    values = getattr(mixer_of(layer)[1], "n_values", 0)
+    parameters, matrices = num_dense + bool(values), num_dense + values
     moe = getattr(layer, "moe", None)
-    if moe is None:
-        return dense_count + gate, dense_count + gate
-    values = getattr(getattr(layer, "mova", None), "n_values", 0)
-    attention_parameters = 5 if values else 4
-    shared = moe.n_shared_experts
-    parameters = attention_parameters + gate + 4 + (3 if shared else 0)
-    attention_matrices = 4 + values if values else 4
-    matrices = attention_matrices + gate + 1 + 3 * (moe.n_experts + shared)
+    if moe is not None:
+        shared = moe.n_shared_experts
+        parameters += 3 + (3 if shared else 0)
+        matrices += 3 * (moe.n_experts + shared)
     return parameters, matrices
 
 
 def squared_l2(x):
     return torch.linalg.vector_norm(x.detach().reshape(-1), dtype=torch.float32).square()
+
+
+def each_squared_l2(tensors):
+    """squared_l2 of every tensor as one vector: one batched reduction, not one launched per tensor."""
+    return torch.stack(torch._foreach_norm(tensors, 2, dtype=torch.float32)).square()
 
 
 def flat_slice_squared_l2(local_values, param_offset, shape, selection):
@@ -140,32 +146,25 @@ def _partition_offsets(local, selections, offsets):
             covered = stop
     if covered != local.shape[dim]:
         raise RuntimeError("Packed matrix slices do not cover the local shard")
-    return torch.tensor(boundaries, device=local.device, dtype=torch.int64)
+    return boundaries
 
 
-def partitioned_squared_l2(local, selections, offsets, partitions=None):
-    """Reduce a packed local matrix once, including partial and unowned slices."""
-    dim = selections[0].dim
-    key = (local.device, tuple(local.shape), offsets[dim],
-           tuple((s.dim, s.start, s.stop) for s in selections))
-    boundaries = None if partitions is None else partitions.get(key)
-    if boundaries is None:
-        boundaries = _partition_offsets(local, selections, offsets)
-        if partitions is not None:
-            partitions[key] = boundaries
-    if local.numel() == 0:
-        return local.new_zeros(len(selections), dtype=torch.float32)
+def packed_squared_l2(locals_, dims, boundaries):
+    """Squared l2 of every slice of several packed local matrices, reduced together.
 
-    axis_squares = torch.linalg.vector_norm(local.detach(), dim=1 - dim, dtype=torch.float32).square()
+    boundaries chains the matrices' partition offsets: where each slice starts along its matrix's dim, then the end.
+    """
+    axis_norms = torch.cat([
+        torch.linalg.vector_norm(local.detach(), dim=1 - dim, dtype=torch.float32) for local, dim in zip(locals_, dims)
+    ])
     # The host-side partition check makes GPU validation/synchronization unnecessary.
-    return torch.segment_reduce(axis_squares, "sum", offsets=boundaries, unsafe=True)
+    return torch.segment_reduce(axis_norms.square(), "sum", offsets=boundaries, unsafe=True)
 
 
-def dtensor_squared_l2(x, selections, partitions):
+def dtensor_partition_offsets(x, selections):
+    """Where each slice of a packed DTensor starts in this rank's shard, then the shard's length; fixed for a run."""
     local = x.to_local()
-    if len(selections) == 1 and selections[0].dim is None:
-        return squared_l2(local).reshape(1)
     local_shape, offsets = compute_local_shape_and_global_offset(x.shape, x.device_mesh, x.placements)
     if tuple(local.shape) != local_shape:
         raise RuntimeError("DTensor local shape does not match its shard metadata")
-    return partitioned_squared_l2(local, selections, offsets, partitions)
+    return _partition_offsets(local, selections, offsets)

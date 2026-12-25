@@ -84,13 +84,14 @@ def shard(model, backend):
 
 
 def logged_metrics(model, tokens=TOKENS, targets=None, token_mask=None, train=False,
-                   loss_scale=None, gradient_scale=1.0, load_balancing_type=None, **flags):
+                   loss_scale=None, gradient_scale=1.0, load_balancing_type=None, collector=None, **flags):
     """Run one sampled training step with a real collector and return everything flush logs.
 
+    The collector is the one given, or one built from flags.
     Forward with the collector active; if loss_scale is given, backward on loss_scale * mean(output^2);
     then matrix norms when enabled; then flush.
     """
-    collector = HealthMetricCollector(enabled=True, freq=1, num_layers=len(model.layers), **flags)
+    collector = collector or HealthMetricCollector(enabled=True, freq=1, num_layers=len(model.layers), **flags)
     collector.begin_step(1)
     try:
         with torch.set_grad_enabled(loss_scale is not None):
@@ -102,9 +103,9 @@ def logged_metrics(model, tokens=TOKENS, targets=None, token_mask=None, train=Fa
         collector.end_forward()
     if loss_scale is not None:
         (output.float().square().mean() * loss_scale).backward()
-    if flags.get("enable_weight_norms") or flags.get("enable_gradient_norms"):
+    if collector.enable_weight_norms or collector.enable_gradient_norms:
         collector.record_matrix_norms(model, gradient_scale=gradient_scale)
-    if flags.get("norm_gains"):
+    if collector.norm_gains:
         collector.record_norm_gains()
     logged = {}
     collector.flush(SimpleNamespace(log=lambda metrics, step, **_: logged.update(metrics)), 1)
