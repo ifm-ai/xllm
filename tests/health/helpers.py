@@ -39,6 +39,9 @@ MATRICES = {
     "mlp/down_proj": "nffn.fc2.weight",
 }
 
+# The two logged matrices outside the decoder layers: metric path -> parameter inside the model.
+MODEL_MATRICES = {"embedding": "embed.weight", "lm_head": "output.output.weight"}
+
 
 def grouped_rms_norm(x, weight, num_groups, eps):
     """Plain-torch group RMSNorm with the kernels' convention that the stored weight is an offset from 1."""

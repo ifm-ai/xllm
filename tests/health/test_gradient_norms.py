@@ -2,7 +2,7 @@ import copy
 
 import pytest
 
-from tests.health.helpers import MATRICES, TOKENS, logged_metrics, shard, tiny_transformer
+from tests.health.helpers import MATRICES, MODEL_MATRICES, TOKENS, logged_metrics, shard, tiny_transformer
 
 pytestmark = pytest.mark.usefixtures("single_process_group")
 
@@ -25,6 +25,8 @@ def _full_matrix_gradient_norms(model):
     return {
         _metric(i, path): layer.get_parameter(fqn).grad.norm().item()
         for i, layer in enumerate(model.layers) for path, fqn in MATRICES.items()
+    } | {
+        f"gradient_norms/{path}/l2": model.get_parameter(fqn).grad.norm().item() for path, fqn in MODEL_MATRICES.items()
     }
 
 
@@ -60,4 +62,6 @@ def test_zero_loss_logs_zero_gradient_norms(backend, num_layers):
 
     logged = _gradient_norms(shard(model, backend), loss_scale=0.0, gradient_scale=1.0)
 
-    assert logged == {_metric(i, path): 0.0 for i in range(num_layers) for path in MATRICES}
+    assert logged == {_metric(i, path): 0.0 for i in range(num_layers) for path in MATRICES} | {
+        f"gradient_norms/{path}/l2": 0.0 for path in MODEL_MATRICES
+    }
