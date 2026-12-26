@@ -69,11 +69,15 @@ def build_model_fsdp1(
 
     data_parallel_size = get_data_parallel_world_size()
     context_parallel_size = get_context_parallel_world_size()
+    ranks_per_tp = data_parallel_size * context_parallel_size
     fully_sharded_size = data_parallel_size if fully_sharded_size is None else fully_sharded_size
-    assert data_parallel_size % fully_sharded_size == 0
+    assert ranks_per_tp % fully_sharded_size == 0, (
+        f"DP*CP ({data_parallel_size}*{context_parallel_size}={ranks_per_tp}) "
+        f"must be divisible by fully_sharded_size ({fully_sharded_size})"
+    )
     assert fully_sharded_size > 1 or context_parallel_size == 1
 
-    replicated_size = data_parallel_size // fully_sharded_size * context_parallel_size
+    replicated_size = ranks_per_tp // fully_sharded_size
     if replicated_size == 1:
         sharding_strategy = ShardingStrategy.FULL_SHARD if reshard_after_forward else ShardingStrategy.SHARD_GRAD_OP
     else:
@@ -122,11 +126,15 @@ def build_model_fsdp2(
 
     data_parallel_size = get_data_parallel_world_size()
     context_parallel_size = get_context_parallel_world_size()
+    ranks_per_tp = data_parallel_size * context_parallel_size
     fully_sharded_size = data_parallel_size if fully_sharded_size is None else fully_sharded_size
-    assert data_parallel_size % fully_sharded_size == 0
+    assert ranks_per_tp % fully_sharded_size == 0, (
+        f"DP*CP ({data_parallel_size}*{context_parallel_size}={ranks_per_tp}) "
+        f"must be divisible by fully_sharded_size ({fully_sharded_size})"
+    )
     assert fully_sharded_size > 1 or context_parallel_size == 1
 
-    replicated_size = data_parallel_size // fully_sharded_size * context_parallel_size
+    replicated_size = ranks_per_tp // fully_sharded_size
 
     device_mesh = get_device_mesh(fully_sharded_size, replicated_size, get_model_parallel_world_size())
     compute_dtype = get_torch_dtype(dtype)
