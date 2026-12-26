@@ -152,7 +152,7 @@ class Transformer(XLLModel):
         if targets is not None and self.context_parallel_size > 1:
             logits_or_loss = gather_from_context_parallel_region(logits_or_loss)
 
-        return logits_or_loss, aux_loss_sum, cache
+        return materialize_non_view((logits_or_loss, aux_loss_sum, cache))
 
     def support_multi_segments_with_cache(self) -> bool:
         # TODO: causal attn w. xattn backend supports it.
