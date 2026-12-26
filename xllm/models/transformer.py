@@ -1,4 +1,4 @@
-from typing import Optional, Tuple, List, Any
+from typing import Optional, Tuple, List, Any, Callable
 import torch
 from torch import Tensor
 from torch import nn
@@ -29,6 +29,7 @@ from xllm.models.blocks import (
     TransformerOutputLayer
 )
 from xllm.utils import get_init_fn
+from xllm.modules.mtp import MultiTokenPrediction
 from xllm.optim.roles import register_role
 
 
@@ -72,6 +73,10 @@ class Transformer(XLLModel):
             'pool', self.model_dim, self.residual_stream_width, self.residual_heads, eps=None
         )
         self.output = wrap(TransformerOutputLayer(cfg))
+
+        # multi-token prediction (xllm/modules/mtp.py): a block of the last layer's kind per module, training only.
+        # Built last, so that the main model's weights are initialized as without it.
+        self.mtp = MultiTokenPrediction(cfg, block_cls, wrap) if cfg.mtp_depth > 0 else None
 
     def forward(
         self,
@@ -148,7 +153,14 @@ class Transformer(XLLModel):
                 cache[i] = layer_cache
 
         x = self.out_stream_read(streams)
-        logits_or_loss = self.output(x, targets, token_mask)
+        if self.mtp is not None and self.training and targets is not None:
+            # multi-token prediction: its losses are kept for self.mtp.take_outputs()
+            block_args = (freq_cis, bos_mask, segments, moe_router_load_balancing_type, attn_stability_control,
+                          deterministic)
+            logits_or_loss = self.mtp(self.output, x, emb, targets, token_mask, self.eos_id, block_args,
+                                      self.layerwise_ckpt)
+        else:
+            logits_or_loss = self.output(x, targets, token_mask)
         if targets is not None and self.context_parallel_size > 1:
             logits_or_loss = gather_from_context_parallel_region(logits_or_loss)
 
@@ -211,6 +223,11 @@ class Transformer(XLLModel):
             seg_mask = torch.ne(q_segment_idx.unsqueeze(2), k_segment_idx.unsqueeze(1))
             return seg_mask
 
+    def num_parameters(self):
+        return super().num_parameters() if self.mtp is None else self.mtp.num_parameters(self)
+
+    def tflops_per_token(self, seq_len: int):
+        return super().tflops_per_token(seq_len) if self.mtp is None else self.mtp.tflops_per_token(self, seq_len)
 
 # register some models configurations
 # fmt: off
