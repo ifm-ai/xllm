@@ -106,7 +106,7 @@ def group_hparams(cfg: OptimConf, algorithm: str) -> dict:
     if algorithm == "muon":
         m = cfg.muon
         return {"lr": m.lr, "momentum": m.momentum, "nesterov": m.nesterov, "adjust_lr": m.adjust_lr,
-                "scale_shape": m.scale_shape, "weight_decay": m.weight_decay}
+                "scale_shape": m.scale_shape, "weight_decay": m.weight_decay, "normed_lr": m.normed_lr}
     a = cfg.adamw
     return {"lr": a.lr, "betas": (a.beta1, a.beta2), "weight_decay": a.weight_decay}
 
@@ -133,7 +133,13 @@ class Muon(Optimizer):
     """Muon for FSDP2 parameters sharded on dim 0, with AdamW for the rest. Each step: momentum on every shard into
     bf16 update directions u; an all-to-all sends the remote blocks' slices to their owners while the local blocks
     are orthogonalized (one buffer per shape at a time); the owners orthogonalize the remote blocks and an
-    all-to-all sends the slices back into u; each rank applies its update."""
+    all-to-all sends the slices back into u; each rank applies its update.
+
+    Size-free step (optim.muon.normed_lr > 0), for the weights registered with normed=True. Their output goes straight
+    into a norm, so the loss cannot see the size of a block and only the direction of its output matters. Per block:
+    the part of the direction along the block's own weight is dropped (it only rescales), the update is
+    lr * (the block's RMS singular value) * U V^T, which turns a typical output by lr radians whatever the block's
+    size, and the block is put back at the size it had. No weight decay. Two all-reduces of one number per block."""
 
     def __init__(self, muon_params: list[nn.Parameter], specs: list[MuonSpec], adamw_params: list[nn.Parameter],
                  mesh: DeviceMesh, cfg: OptimConf, tp_group: dist.ProcessGroup | None = None,
@@ -202,6 +208,18 @@ class Muon(Optimizer):
             load[b.owner] += b.cost
             b.local = len(held) == 1
         self.has_remote = not all(b.local for b in self.blocks)  # then every rank joins the all-to-alls
+        # normed weights: (param, the normed block of each of my rows, singular values per block), blocks numbered over them all
+        self.normed, self.n_normed = [], 0
+        for i, spec in enumerate(specs):
+            if not spec.normed:
+                continue
+            mine, rows = regions[i][self.rank], torch.empty(self.w[i].shape[0], dtype=torch.long, device="cuda")
+            for b in (b for b in self.blocks if b.param == i):
+                assert (b.c0, b.c1) == (0, shapes[i][1]), f"normed weight {i}: {spec} splits its columns into blocks"
+                if box := b.overlap(mine):
+                    rows[box[0] - mine[0]:box[1] - mine[0]] = self.n_normed
+                self.n_normed += 1
+            self.normed.append((i, rows, min(self.fans["block"][i])))
         local = [b for b in self.blocks if b.owner == self.rank and b.local]  # each one slice: the whole block, in my region
         self.local_packed, self.local = _pack([b.shape for b in local])
         self.local_views = [self.u[b.param][box_index(b.box, regions[b.param][self.rank])] for b in local]
@@ -238,6 +256,12 @@ class Muon(Optimizer):
         eps = NS_EPS
         live = [i for i, p in enumerate(group["params"]) if p.grad is not None]
         self._momentum(group, live)
+        normed = [n for n in self.normed if n[0] in live] if group["normed_lr"] > 0 else []
+        if normed:  # drop each block's direction along its own weight
+            sizes = self._block_sums(normed, self.w, self.w)
+            along = self._block_sums(normed, self.u, self.w) / sizes.clamp_min(1e-30)
+            for i, rows, _ in normed:
+                self.u[i].sub_((along[rows, None] * self.w[i]).to(self.u[i].dtype))
         gather = None
         if self.has_remote:  # my slices of the remote blocks go to their owners while the local blocks are done
             xllm_ops.batched_copy_(self.mine_packed, self.mine)
@@ -255,7 +279,22 @@ class Muon(Optimizer):
             xllm_ops.batched_copy_(self.theirs_packed, self.theirs)  # and back the way they came
             dist.all_to_all_single(self.mine_buf, self.theirs_buf, self.mine_sizes, self.theirs_sizes, group=self.group)
             xllm_ops.batched_copy_(self.mine, self.mine_packed)
-        self._update(group, live)
+        self._update(group, [i for i in live if all(i != n[0] for n in normed)])
+        if normed:
+            lr = group["normed_lr"] * (group["lr"] / group["initial_lr"] if group.get("initial_lr") else 1.0)  # the schedule's factor
+            for i, rows, rank in normed:
+                self.w[i].sub_((sizes[rows, None] / rank).sqrt() * self.u[i].float(), alpha=lr)
+            keep = (sizes / self._block_sums(normed, self.w, self.w).clamp_min(1e-30)).sqrt()
+            for i, rows, _ in normed:
+                self.w[i].mul_(keep[rows, None])
+
+    def _block_sums(self, normed: list, a: list[Tensor], b: list[Tensor]) -> Tensor:
+        """sum(a * b) over each normed block, over all ranks (blocks without a live weight: 0)."""
+        out = torch.zeros(self.n_normed, device="cuda")
+        for i, rows, _ in normed:
+            out.index_add_(0, rows, (a[i].float() * b[i].float()).sum(1))
+        dist.all_reduce(out, group=self.group)
+        return out
 
     def _momentum(self, group: dict, live: list[int]):
         """m <- mu m + g on the shards (fp32); the bf16 directions (Nesterov: g + mu m) into u, for the params with a

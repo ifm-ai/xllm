@@ -142,11 +142,12 @@ class MuonConf(Config):
     per_head: bool = True  # orthogonalize attention weights per head; false applies each spec's fan_out_override
     scale_shape: str = "block"  # shape whose fans give adjust_lr's scale: block (each Newton-Schulz block, e.g. one head) or whole (the whole weight)
     weight_decay: float = 0.1  # decoupled weight decay
+    normed_lr: float = 0.0  # > 0: weights whose output goes straight into a norm (wq, wk under QK-norm) take the size-free step at this lr: how far a typical output turns per update, in radians. No decay; each block keeps its size. 0: plain Muon for them too
 
     def __post_init__(self):
         assert self.adjust_lr in ["spectral_norm", "rms_norm", "none"]
         assert self.scale_shape in ["block", "whole"]
-        assert self.lr >= 0 and self.weight_decay >= 0
+        assert self.lr >= 0 and self.weight_decay >= 0 and self.normed_lr >= 0
 
 
 @dataclass
