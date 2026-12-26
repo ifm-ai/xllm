@@ -49,6 +49,7 @@ class DataLoaderConfig(Config):
     skip_long_docs: bool = False  # True skips overlong non-text docs; otherwise they are split into seq_len chunks
     max_consecutive_skips: int = 10000  # Fail a source that repeatedly produces no tokenized sample
     drop_datasets: str = ""  # Comma-separated dataset paths, as written in the checkpoint's --data, to discard on resume
+    save_active_seqs: bool = False  # Save remaining packed active-slot sequences in checkpoints for fast resume; False rebuilds on resume
 
 
 @dataclass

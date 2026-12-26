@@ -28,7 +28,7 @@ from xllm.checkpointing import (
     make_checkpointer,
 )
 from xllm.data.build import build_data_loader
-from xllm.data.dataloader import MultiSourceDataLoader
+from xllm.data.replica import ReplicaBatchIterator, is_replica_reader
 from xllm.data.dataset_streamer.tokenizer import build_tokenizer
 from xllm.distributed import (
     init_signal_handler,
@@ -157,7 +157,7 @@ def get_optim_state(
     dcp,
     scheduler,
     state: State,
-    data_iterator: MultiSourceDataLoader,
+    data_iterator: ReplicaBatchIterator,
     timings: Timings
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     optim_state_dict = get_sharded_optimizer_state(model, optimizer, dcp)
@@ -177,7 +177,7 @@ def set_optim_state(
     scheduler,
     reloaded_training_state_dict,
     state: State,
-    data_iterator: MultiSourceDataLoader,
+    data_iterator: ReplicaBatchIterator,
     timings: Timings,
     opt_cfg: OptimConf
 ):
@@ -239,7 +239,10 @@ def main(cfg: TrainerConf):
 
     # tokenizer / data iterator
     tokenizer = build_tokenizer(cfg.tokenizer)
-    data_iterator: MultiSourceDataLoader = build_data_loader(tokenizer, cfg)
+    # one reader per data-parallel replica: its TP and CP ranks train on the same batches
+    data_iterator = ReplicaBatchIterator(
+        build_data_loader(tokenizer, cfg) if is_replica_reader() else None, cfg.batch_size, cfg.seq_len
+    )
 
     # only process 0 prints
     if cfg.slurm.global_rank > 0 and cfg.disable_workers_print:
@@ -395,11 +398,7 @@ def main(cfg: TrainerConf):
     losses: List[float] = []
     aux_losses: List[float] = [] if cfg.moe_router_load_balancing_type is not None else None
     grad_norms: List[float] = []
-    padding_ratios: List[float] = []
-    truncation_ratios: List[float] = []
-    attn_works: List[float] = []  # this rank's, one per step
-    cp_imbalances: List[float] = []
-    segments: List[int] = []
+    batch_metrics: List[torch.Tensor] = []  # (padding_ratio, truncation_ratio, attn_work, cp_imbalance, segments) on GPU
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -407,16 +406,9 @@ def main(cfg: TrainerConf):
         torch.cuda.reset_peak_memory_stats()
         # data loading
         t1 = timer()
-        batch = next(batch_iterator)
-        x = torch.from_numpy(batch.x).cuda()
-        y = torch.from_numpy(batch.y).cuda()
-        mask = None if batch.mask is None else torch.from_numpy(batch.mask).cuda()
-        if cfg.dataloader.packing_type == "bestfit":
-            padding_ratios.append(batch.padding_ratio)
-            truncation_ratios.append(batch.truncation_ratio)
-        attn_works.append(batch.attn_work)
-        cp_imbalances.append(batch.cp_imbalance)
-        segments.append(batch.segments)
+        x, y, mask, step_metrics = next(batch_iterator)
+        # kept on the GPU and read once at logging
+        batch_metrics.append(step_metrics)
 
         if cfg.sync_check_freq > 0 and state.step % cfg.sync_check_freq == 0:
             logger.info("Checking batch randomness at step: {}, ...".format(state.step))
@@ -606,9 +598,13 @@ def main(cfg: TrainerConf):
                 f"{global_aux_info}"
                 f"mem_retries: {int(agg_gpu_info['gpus/num_alloc_retries_MAX'])}"
             )
+            step_stats = torch.stack(batch_metrics).tolist()
+            attn_works = [s[2] for s in step_stats]
+            cp_imbalances = [s[3] for s in step_stats]
+            segments = [int(s[4]) for s in step_stats]
             if cfg.dataloader.packing_type == "bestfit":
-                padding_ratio = reduce_scalar(np.mean(padding_ratios).item(), op='mean')
-                truncation_ratio = reduce_scalar(np.mean(truncation_ratios).item(), op='mean')
+                padding_ratio = reduce_scalar(np.mean([s[0] for s in step_stats]).item(), op='mean')
+                truncation_ratio = reduce_scalar(np.mean([s[1] for s in step_stats]).item(), op='mean')
                 logging_info += (
                     f", padding ratio: {padding_ratio * 100:.3f}% ({cfg.seq_len}), "
                     f"truncation ratio: {truncation_ratio * 100:.3f}% ({cfg.global_batch_size})"
@@ -649,11 +645,7 @@ def main(cfg: TrainerConf):
             if aux_losses is not None:
                 aux_losses.clear()
             grad_norms.clear()
-            padding_ratios.clear()
-            truncation_ratios.clear()
-            attn_works.clear()
-            cp_imbalances.clear()
-            segments.clear()
+            batch_metrics.clear()
             t0 = timer()
 
         # checkpoint
