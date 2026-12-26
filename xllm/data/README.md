@@ -27,8 +27,9 @@ Separate sources with commas; positive weights are normalized automatically.
 DATA="/data/web:0.7:text:text,/data/chat:0.3:conversation:chat_assistant"
 ```
 
-The directory must contain uncompressed chunk files such as
-`web.chunk0.jsonl` and `web.chunk1.jsonl`. Training accepts directories,
+The directory must contain chunk files such as `web.chunk0.jsonl` and
+`web.chunk1.jsonl`, or their compressed versions (`web.chunk0.jsonl.zst`, see
+[Compressed Data](#compressed-data)). Training accepts directories,
 not direct file paths; files named simply `train.jsonl` are not selected.
 
 Each JSONL line is one complete JSON object. `json_key` selects the field.
@@ -56,6 +57,42 @@ needed for these examples are shown.
 
 Chat requires a compatible HF tokenizer with the selected template and
 assistant-mask support. Text fields must be strings, not token-ID arrays.
+
+### Compressed Data
+
+Chunk files can be zstd-compressed, and compressed and uncompressed files can be
+mixed. xLLM only reads compressed files. They must meet these requirements:
+
+- **Format:** the [zstd seekable format](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md),
+  which ends with a table of the frames, so that a resume can start in the middle
+  of a file. The plain `zstd` and `pzstd` commands do not write this table.
+- **Frame size:** 4 MB of uncompressed data is recommended, 64 MB is the maximum.
+  A resume decompresses up to one frame per source; larger frames barely improve
+  compression at level 3.
+- **Checksums:** enable frame checksums, so that damaged data is detected.
+- **Name:** `<name>.chunk<N>.jsonl.zst`. A directory must not contain both the
+  `.jsonl` and the `.jsonl.zst` version of a chunk.
+
+For example, with `pyzstd` (its default frame size of 1 GB is too large):
+
+```python
+from pyzstd import CParameter, SeekableZstdFile
+
+options = {CParameter.compressionLevel: 3, CParameter.checksumFlag: 1}
+with open("web.chunk0.jsonl", "rb") as src, SeekableZstdFile(
+    "web.chunk0.jsonl.zst", "w", level_or_option=options, max_frame_content_size=4 << 20
+) as dst:
+    while data := src.read(1 << 20):
+        dst.write(data)
+```
+
+The loader checks these requirements at startup and fails if a file does not meet
+them (checksums are only looked up in the first frame of each file). Damaged data
+inside a file is only found when it is read, so check files with `zstd -t` before
+training.
+
+When several ranks share a file, each of them decompresses all of it (about 1 GB/s
+per core), so split very large files into more chunks.
 
 ## Training Arguments
 
