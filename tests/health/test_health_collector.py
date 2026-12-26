@@ -277,6 +277,7 @@ def test_flush_uses_one_agreement_and_three_packed_reductions(monkeypatch):
 
     entries = 2 * 8  # per layer: two activation points and the squares of each, q, q head-L2, k, k head-L2
     norms = 2 * 2 * len(MATRICES)  # weight and gradient norms
+    norms += 2 * len(helpers.MODEL_MATRICES)  # and the same two for the embedding and the LM head
     assert [(name, op) for name, op, _ in calls] == [
         ("all_reduce", dist.ReduceOp.MAX), ("reduce", dist.ReduceOp.SUM), ("reduce", dist.ReduceOp.MIN), ("reduce", dist.ReduceOp.MAX),
     ]
@@ -291,6 +292,7 @@ def test_everything_enabled_logs_the_documented_metric_names_as_floats():
     metrics = logged_metrics(model, TOKENS, TARGETS, MASK, loss_scale=1.0, **ALL_FLAGS)
 
     expected = {f"logits_stats/{s}" for s in STATS}
+    expected |= {f"{family}/{path}/l2" for family in ("weight_norms", "gradient_norms") for path in helpers.MODEL_MATRICES}
     for layer in ("layer_000", "layer_001"):
         expected |= {f"activation_stats/{layer}/{point}/{s}" for point in POINTS for s in ACTIVATION_STATS}
         expected |= {f"{qk}_stats/{layer}/{s}" for qk in ("q", "k") for s in (*STATS, "vector_l2_mean", "vector_l2_min", "vector_l2_max")}
@@ -362,6 +364,8 @@ def _rank(rank, world_size, rendezvous, out_dir):
             ([3, 1, 0, 4], [[0.75, 0.25], [0.5, 0.5]], 0.3),
             ([1, 1, 0, 0], [[1.0, 0.0]], 0.5),
         )
+        for path, fqn in helpers.MODEL_MATRICES.items():  # gathered whole from both ranks
+            result["full_norms"][f"weight_norms/{path}/l2"] = model.get_parameter(fqn).full_tensor().norm().item()
         for step in (1, 2, 3):
             collector.begin_step(step)
             if activations[step][rank] is not None:  # rank 1 drops its record at step 2

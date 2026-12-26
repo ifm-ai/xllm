@@ -7,10 +7,9 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from tests.health.helpers import MASK, TARGETS, TOKENS, logged_metrics, record_layer, shard, stats
+from tests.health.helpers import MASK, MODEL_MATRICES, TARGETS, TOKENS, logged_metrics, record_layer, shard, stats
 from tests.health.test_decoder_activations import BLOCK_CONF, BLOCKS
 from xllm.config import HealthConf, ModelConf
-from xllm.distributed import FullyShardedDataParallel
 from xllm.metrics.health import HealthMetricCollector
 from xllm.metrics.health_builder import build_health_collector, gekko_stats_layer_ids
 from xllm.metrics.matrix_norms import mixer_of
@@ -109,6 +108,12 @@ def test_a_hybrid_step_logs_every_family_for_the_layers_that_have_it(efficient, 
     assert layers_logging(metrics, "gekko_stats") == EFFICIENT
     assert layers_logging(metrics, "moe_utilization_stats") == routed_layers
     assert layers_logging(metrics, "mova_value_utilization") == (routed_layers if routed == "mova" else [])
+    for path, fqn in MODEL_MATRICES.items():  # the embedding and the LM head, outside the layers
+        matrix = model.get_parameter(fqn)
+        weight, gradient = matrix.full_tensor().norm().item(), matrix.grad.full_tensor().norm().item()
+        assert weight > 0 and gradient > 0
+        assert metrics[f"weight_norms/{path}/l2"] == pytest.approx(weight, rel=1e-6)
+        assert metrics[f"gradient_norms/{path}/l2"] == pytest.approx(gradient, rel=1e-6)
 
 
 @pytest.mark.usefixtures("single_process_group")
@@ -278,17 +283,28 @@ def block_of(name, **overrides):
     return getattr(blocks, name)(ModelConf(**{**BLOCKS[name][0], **BLOCK_CONF, **overrides}), layer_id=0)
 
 
-def _shard_block(block, backend, monkeypatch):
-    """Shard one decoder layer. FSDP1 builds its handles on the first forward, so run an identity one."""
+class OneBlockModel(torch.nn.Module):
+    """What matrix norms read off a model: its decoder layers, its embedding (l2 of 2) and its LM head (l2 of 4)."""
+
+    def __init__(self, block):
+        super().__init__()
+        self.layers = torch.nn.ModuleList([block])
+        self.embed = torch.nn.Embedding(2, 2)
+        self.output = torch.nn.Sequential()  # the output layer keeps the LM head under its own "output"
+        self.output.output = torch.nn.Linear(2, 2, bias=False)
+        torch.nn.init.constant_(self.embed.weight, 1.0)
+        torch.nn.init.constant_(self.output.output.weight, 2.0)
+
+    def forward(self, x):
+        return x
+
+
+def _shard_block(block, backend):
+    """Shard a model of one decoder layer. FSDP1 builds its handles on the first forward."""
+    model = shard(OneBlockModel(block), backend)
     if backend == "fsdp1":
-        wrapped = FullyShardedDataParallel(block, device_id=torch.device("cpu"))
-        monkeypatch.setattr(type(block), "forward", lambda self, x, *args, **kwargs: (x, None, None))
-        wrapped(torch.zeros(1, 4, 8))
-        return wrapped
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.fsdp import fully_shard
-    fully_shard(block, mesh=init_device_mesh("cpu", (1,)))
-    return SimpleNamespace(layers=[block])  # the FSDP2 path reads decoder layers off the model
+        model(torch.zeros(1))
+    return model
 
 
 def _weight_norms(model):
@@ -299,7 +315,9 @@ def _weight_norms(model):
     collector.record_matrix_norms(model)
     logged = {}
     collector.flush(SimpleNamespace(log=lambda metrics, step, **_: logged.update(metrics)), 1)
-    return {name: value for name, value in logged.items() if name.startswith("weight_norms/")}
+    norms = {name: value for name, value in logged.items() if name.startswith("weight_norms/")}
+    assert (norms.pop("weight_norms/embedding/l2"), norms.pop("weight_norms/lm_head/l2")) == (2.0, 4.0)
+    return norms
 
 
 def expected_weight_norms(block, mixer, channel):
@@ -326,7 +344,7 @@ def expected_weight_norms(block, mixer, channel):
 @pytest.mark.parametrize("backend", ["fsdp1", "fsdp2"])
 @pytest.mark.parametrize("options", OPTIONS)
 @pytest.mark.parametrize("name", sorted(BLOCKS))
-def test_weight_norms_cover_every_parameter_of_every_block(monkeypatch, name, options, backend):
+def test_weight_norms_cover_every_parameter_of_every_block(name, options, backend):
     _, mixer, _, channel, _ = BLOCKS[name]
     block = block_of(name, **OPTIONS[options])
     with torch.no_grad():
@@ -334,7 +352,7 @@ def test_weight_norms_cover_every_parameter_of_every_block(monkeypatch, name, op
             parameter.normal_()
     expected, unlogged = expected_weight_norms(block, mixer, channel)
 
-    logged = _weight_norms(_shard_block(block, backend, monkeypatch))
+    logged = _weight_norms(_shard_block(block, backend))
 
     # A Transformer layer leaves its two norms to the norm_gains family; Gekko and Hare layers log everything.
     norms = set() if mixer in ("gca", "mega") else {f"{mixer}.norm", f"{channel}.norm"}
@@ -343,12 +361,12 @@ def test_weight_norms_cover_every_parameter_of_every_block(monkeypatch, name, op
 
 
 @pytest.mark.usefixtures("single_process_group")
-def test_a_missing_required_gekko_parameter_is_an_error(monkeypatch):
+def test_a_missing_required_gekko_parameter_is_an_error():
     block = block_of("GekkoBlock")
     block.gca.q_conv.register_parameter("weight", None)
 
     with pytest.raises(RuntimeError, match="Expected 16 matrix parameters for layer 0, found 15"):
-        _weight_norms(_shard_block(block, "fsdp2", monkeypatch))
+        _weight_norms(_shard_block(block, "fsdp2"))
 
 
 # What the config accepts

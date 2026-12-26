@@ -1,6 +1,6 @@
 import math
 from logging import getLogger
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
 
 import torch
 import torch.distributed as dist
@@ -27,6 +27,13 @@ logger = getLogger()
 
 _ACTIVE_COLLECTOR: Optional["HealthMetricCollector"] = None
 _LocalStats = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
+
+# The matrices outside the decoder layers, by the model attribute that holds them. Each attribute is walked like a
+# decoder layer whose index is its name. It holds one-matrix parameters only, logged without a layer prefix.
+_MODEL_MATRICES = {
+    "embed": (("weight", "embedding"),),
+    "output": (("output.weight", "lm_head"),),
+}
 
 # What each mixer logs, by parameter name inside it. Every mixer logs its projections; the Gekko (gca)
 # and Hare (mega) mixers log every other parameter they hold as well.
@@ -153,15 +160,15 @@ def _matrix_parameter_paths(layer: Any, fqns: list[str]) -> _MatrixParameterPath
         (f"{channel}.norm.weight", f"{channel_path}/norm/weight"),
         (f"{channel}.norm.bias", f"{channel_path}/norm/bias"),
     ] if name in ("gca", "mega") else [(f"{name}.wr.weight", "attention/output_gate")]
-    return (*paths, *(path for path in optional if any(fqn.endswith(path[0]) for fqn in fqns)))
+    return (*paths, *(path for path in optional if path[0] in fqns))
 
 
 def _matrix_metric_path(
-    layer_idx: int, fqn: str, paths: _MatrixParameterPaths,
+    layer_idx: Union[int, str], fqn: str, paths: _MatrixParameterPaths,
 ) -> Optional[str]:
-    for suffix, matrix_path in paths:
-        if fqn.endswith(suffix):
-            return f"layer_{layer_idx:03d}/{matrix_path}"
+    for name, matrix_path in paths:
+        if fqn == name:
+            return matrix_path if layer_idx in _MODEL_MATRICES else f"layer_{layer_idx:03d}/{matrix_path}"
     return None
 
 
@@ -199,6 +206,17 @@ def _dtensor_replica_count(x: DTensor, packed: bool) -> int:
                 f"Unsupported DTensor placement for matrix norms: {placement}"
             )
     return replica_count
+
+
+def _logged_matrices(
+    layer: Any, layer_idx: Union[int, str], fqns: list[str],
+) -> Tuple[_MatrixParameterPaths, int, int]:
+    """(one-matrix paths, parameters, logical matrices) that a decoder layer, the embedding or the LM head logs."""
+    if layer_idx in _MODEL_MATRICES:  # no mixer or channel to ask: what the table names is all there is
+        paths = _MODEL_MATRICES[layer_idx]
+        return paths, len(paths), len(paths)
+    paths = _matrix_parameter_paths(layer, fqns)
+    return (paths, *matrix_counts(layer, len(paths)))
 
 
 def record_activation(layer_idx: int, x: torch.Tensor, point: str = "post_ffn") -> None:
@@ -371,7 +389,7 @@ class HealthMetricCollector:
         # One block per parameter: (metric names, squared l2 of each logical matrix in it, dashboard prefix).
         self.matrix_norm_blocks: List[_MatrixNormBlock] = []
         self.expected_matrix_norm_records: Optional[int] = None
-        self.matrix_norm_layouts: Dict[Tuple[int, str], _MatrixNormLayout] = {}
+        self.matrix_norm_layouts: Dict[Tuple[Union[int, str], str], _MatrixNormLayout] = {}
         self.fsdp2_matrix_norms: Optional[_FSDP2MatrixNorms] = None
         self.matrix_norm_names_checked = False
         self.logits_stats_record: Optional[Tuple[
@@ -511,10 +529,11 @@ class HealthMetricCollector:
 
         dense, packed, packed_offsets, packed_lengths = [], [], [0], []  # dense, packed: plus (layout, replica count)
         num_matrices = 0
-        for layer_idx, layer in enumerate(layers):
+        for layer_idx, layer in [*enumerate(layers), *((name, getattr(model, name)) for name in _MODEL_MATRICES)]:
             named_parameters = list(layer.named_parameters())
-            paths = _matrix_parameter_paths(layer, [fqn for fqn, _ in named_parameters])
-            num_parameters, num_logical_matrices = matrix_counts(layer, len(paths))
+            paths, num_parameters, num_logical_matrices = _logged_matrices(
+                layer, layer_idx, [fqn for fqn, _ in named_parameters],
+            )
             num_matrices += num_logical_matrices
             num_layer_matrices = 0
             for fqn, weight in named_parameters:
@@ -603,11 +622,15 @@ class HealthMetricCollector:
         self._check_matrix_norm_records(plan.num_matrices)
 
     def _matrix_norm_layout(
-        self, layer: Any, layer_idx: int, fqn: str, shape: Any, paths: _MatrixParameterPaths,
+        self, layer: Any, layer_idx: Union[int, str], fqn: str, shape: Any, paths: _MatrixParameterPaths,
     ) -> _MatrixNormLayout:
         key = (layer_idx, fqn)
         if key not in self.matrix_norm_layouts:
-            selections = matrix_slices(layer, layer_idx, fqn, shape, _matrix_metric_path(layer_idx, fqn, paths))
+            dense_path = _matrix_metric_path(layer_idx, fqn, paths)
+            if layer_idx in _MODEL_MATRICES:
+                selections = [] if dense_path is None else [MatrixSlice(dense_path)]
+            else:
+                selections = matrix_slices(layer, layer_idx, fqn, shape, dense_path)
             parts = selections[0].path.split("/") if selections else []
             # Dashboards get statistics over the routed experts or MoVA values, not one curve each.
             routed = len(selections) > 1 and parts[-3] in ("experts", "values")
@@ -776,12 +799,17 @@ class HealthMetricCollector:
         gradient_squared_l2_divisor = replica_count * gradient_scale ** 2
         num_matrices = 0
         seen_layers = set()
+        model_handles = {}
+        for name in _MODEL_MATRICES:
+            handle = getattr(getattr(model, name, None), "_handle", None)
+            if handle is None:  # not an FSDP1 unit of its own
+                raise RuntimeError(f"FSDP1 handle of model.{name} is unavailable for matrix norms")
+            model_handles[id(handle)] = name
         for handle in handles:
             module = getattr(handle, "_fully_sharded_module", None)
-            layer_idx = getattr(module, "layer_id", None)
+            layer_idx = model_handles.get(id(handle), getattr(module, "layer_id", None))
             if layer_idx is None:
                 continue
-            layer_idx = int(layer_idx)
             if layer_idx in seen_layers:
                 raise RuntimeError(f"Duplicate FSDP1 decoder layer {layer_idx}")
             seen_layers.add(layer_idx)
@@ -793,8 +821,7 @@ class HealthMetricCollector:
                 raise RuntimeError(
                     f"FSDP1 parameter shard metadata is unavailable for layer {layer_idx}"
                 )
-            paths = _matrix_parameter_paths(module, list(fqns))
-            num_parameters, num_logical_matrices = matrix_counts(module, len(paths))
+            paths, num_parameters, num_logical_matrices = _logged_matrices(module, layer_idx, list(fqns))
             num_matrices += num_logical_matrices
             shapes = getattr(flat_param, "_shapes", None)
             if shapes is None or len(shapes) != len(fqns):
@@ -874,10 +901,10 @@ class HealthMetricCollector:
                     f"{layer_idx}, found {num_layer_matrices}"
                 )
 
-        if seen_layers != set(range(self.num_layers)):
+        if seen_layers != {*range(self.num_layers), *_MODEL_MATRICES}:
             raise RuntimeError(
-                f"Expected FSDP1 decoder layers 0..{self.num_layers - 1}, "
-                f"found {sorted(seen_layers)}"
+                f"Expected FSDP1 decoder layers 0..{self.num_layers - 1}, {' and '.join(_MODEL_MATRICES)}, "
+                f"found {sorted(seen_layers, key=str)}"
             )
         self._check_matrix_norm_records(num_matrices)
 

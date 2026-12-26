@@ -14,7 +14,7 @@ import torch.distributed as dist
 import tests.health.helpers  # noqa: F401  (installs the CPU stubs before any xllm import)
 import xllm.distributed.initialize as parallel_state
 import xllm.metrics.health as health
-from tests.health.helpers import TOKENS, logged_metrics, shard, tiny_transformer
+from tests.health.helpers import MODEL_MATRICES, TOKENS, logged_metrics, shard, tiny_transformer
 from xllm.metrics.health import HealthMetricCollector, _matrix_metric_path, _matrix_parameter_paths
 from xllm.metrics.matrix_norms import (
     MatrixSlice, _partition_offsets, flat_slice_squared_l2, matrix_slices, packed_squared_l2,
@@ -135,10 +135,18 @@ def test_expert_ids_and_norms_survive_fsdp_tp_cp_and_replication(mova):
                 selected = weight if selection.dim is None else weight.narrow(
                     selection.dim, selection.start, selection.stop - selection.start)
                 expected[selection.path] = expected.get(selection.path, 0) + selected.square().sum()
+        # The LM head shares its flat parameter with the final norm gain, which is not logged.
+        embedding = {"weight": torch.arange(1., 23.).reshape(11, 2) + tp_rank}
+        head = {"final_norm.weight": torch.ones(14), "output.weight": torch.arange(1., 25.).reshape(6, 4) - 3 * tp_rank}
+        for path, matrix in (("embedding", embedding["weight"]), ("lm_head", head["output.weight"])):
+            expected[path] = expected.get(path, 0) + matrix.square().sum()
         for shard_rank in range(3):
             for replica in range(4):
+                units = ((None, embedding), (layer, weights), (None, head))
+                handles = [flat_handle(module, matrices, shard_rank, 3) for module, matrices in units]
                 model = SimpleNamespace(
-                    _all_handles=[flat_handle(layer, weights, shard_rank, 3)],
+                    _all_handles=handles,
+                    embed=SimpleNamespace(_handle=handles[0]), output=SimpleNamespace(_handle=handles[2]),
                     world_size=3, data_parallel_world_size=6, context_parallel_world_size=2,
                 )
                 collector = HealthMetricCollector(True, 1, 1, enable_weight_norms=True, enable_gradient_norms=True)
@@ -157,6 +165,36 @@ def test_expert_ids_and_norms_survive_fsdp_tp_cp_and_replication(mova):
             tp1_weights["moe.experts.weight1"][:3].square().sum(),
         )
     assert len(actual) == 2 * len(expected)
+
+
+def test_a_parameter_is_logged_only_under_its_whole_name():
+    # A name that only ends like a logged one is another parameter: a second weight, a norm inside the embedding.
+    paths = (("weight", "embedding"),)
+    assert [_matrix_metric_path("embed", fqn, paths) for fqn in ("weight", "pos_weight", "norm.weight")] == [
+        "embedding", None, None,
+    ]
+    layer, gate = SimpleNamespace(attention=SimpleNamespace()), ("attention.wr.weight", "attention/output_gate")
+    assert gate in _matrix_parameter_paths(layer, ["attention.wr.weight"])
+    assert gate not in _matrix_parameter_paths(layer, ["cross_attention.wr.weight"])
+
+
+@pytest.mark.parametrize("name", ["embed", "output"])
+@pytest.mark.parametrize("unit", [None, SimpleNamespace(), SimpleNamespace(_handle=None)],
+                         ids=["no such attribute", "not wrapped", "wrapped without parameters"])
+def test_fsdp1_refuses_an_embedding_or_lm_head_that_is_not_a_unit_of_its_own(name, unit):
+    model = SimpleNamespace(
+        _all_handles=[], embed=SimpleNamespace(_handle=object()), output=SimpleNamespace(_handle=object()),
+        world_size=1, data_parallel_world_size=1, context_parallel_world_size=1,
+    )
+    if unit is None:
+        delattr(model, name)
+    else:
+        setattr(model, name, unit)
+    collector = HealthMetricCollector(True, 1, 1, enable_weight_norms=True)
+    collector.begin_step(1)
+
+    with pytest.raises(RuntimeError, match=f"FSDP1 handle of model.{name} is unavailable for matrix norms"):
+        collector.record_matrix_norms(model)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -219,6 +257,9 @@ def expected_norms(model, family, use_grad, scale=1.0):
         f"{family}/{path}/l2": matrix.float().norm().item() * scale
         for i, layer in enumerate(model.layers)
         for path, matrix in reference_matrices(layer, i, use_grad).items()
+    } | {
+        f"{family}/{path}/l2": (matrix.grad if use_grad else matrix.detach()).norm().item() * scale
+        for path, matrix in ((path, model.get_parameter(fqn)) for path, fqn in MODEL_MATRICES.items())
     }
 
 
@@ -239,7 +280,7 @@ def test_routed_weight_norms_match_unsharded_matrices(backend, config):
 
     logged = only(logged_metrics(shard(model, backend), enable_weight_norms=True), "weight_norms")
 
-    # approx on a dict also requires the same keys: exactly the decoder-layer matrices, no embedding or LM head.
+    # approx on a dict also requires the same keys: exactly the embedding, the LM head and the decoder-layer matrices.
     assert logged == pytest.approx(expected, rel=1e-5)
 
 
@@ -284,9 +325,9 @@ def test_routed_weight_and_gradient_norms_together_log_what_each_logs_alone(back
 
     assert only(both, "weight_norms") == pytest.approx(weights, rel=1e-6)
     assert only(both, "gradient_norms") == pytest.approx(gradients, rel=1e-6)
-    # 3 layers: 1 dense (4 attention + gate + 3 MLP), 2 MoVA (3 attention + gate + 4 values + value router
-    # + MoE router + 3 x (4 routed + 1 shared) experts).
-    assert len(weights) == len(gradients) == 8 + 2 * (3 + 1 + 4 + 1 + 1 + 3 * 5)
+    # The embedding and the LM head, then 3 layers: 1 dense (4 attention + gate + 3 MLP), 2 MoVA (3 attention + gate
+    # + 4 values + value router + MoE router + 3 x (4 routed + 1 shared) experts).
+    assert len(weights) == len(gradients) == 2 + 8 + 2 * (3 + 1 + 4 + 1 + 1 + 3 * 5)
 
 
 @pytest.mark.usefixtures("routed_group")
