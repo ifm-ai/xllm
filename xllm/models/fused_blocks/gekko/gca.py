@@ -1094,6 +1094,7 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
         timenorm_local_groups: int,
         timenorm_beta1: Optional[float],
         timenorm_beta2: Optional[float],
+        timenorm_sgc: Optional[float],
         timenorm_backend: str,
         wo: torch.Tensor,  # (voc/MP, d)
         eps: float,
@@ -1119,9 +1120,10 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
 
         # Final Timestep Normalization
         # B x L x D
-        out_tsn, tsn_count, tsn_mean, tsn_var, _, _ = timenorm_fwd(
+        out_tsn, tsn_count, tsn_mean, tsn_var, _, _, _ = timenorm_fwd(
             x, bos_mask, prev_count, prev_mean, prev_var, timenorm_w, timenorm_b,
-            timenorm_local_groups, timenorm_beta1, timenorm_beta2, eps, timenorm_backend
+            timenorm_local_groups, timenorm_beta1, timenorm_beta2,
+            timenorm_sgc, eps, timenorm_backend
         )
 
         if send_to_next:
@@ -1163,6 +1165,7 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
         ctx.timenorm_local_groups = timenorm_local_groups
         ctx.timenorm_beta1 = timenorm_beta1
         ctx.timenorm_beta2 = timenorm_beta2
+        ctx.timenorm_sgc = timenorm_sgc
         ctx.timenorm_backend = timenorm_backend
         ctx.eps = eps
 
@@ -1192,14 +1195,16 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
         timenorm_local_groups = ctx.timenorm_local_groups
         timenorm_beta1 = ctx.timenorm_beta1
         timenorm_beta2 = ctx.timenorm_beta2
+        timenorm_sgc = ctx.timenorm_sgc
         timenorm_backend = ctx.timenorm_backend
         eps = ctx.eps
 
         # recompute tsn
         # B x L x D
-        out_tsn, tsn_count, tsn_mean, tsn_var, cummean, cumrstd = timenorm_fwd(
+        out_tsn, tsn_count, tsn_mean, tsn_var, cummean, cumrstd, cumscale = timenorm_fwd(
             x, bos_mask, prev_count, prev_mean, prev_var, timenorm_w, timenorm_b,
-            timenorm_local_groups, timenorm_beta1, timenorm_beta2, eps, timenorm_backend
+            timenorm_local_groups, timenorm_beta1, timenorm_beta2,
+            timenorm_sgc, eps, timenorm_backend
         )
 
         if send_to_next:
@@ -1217,8 +1222,9 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
             tsn_mean_grad = tsn_var_grad = torch.zeros_like(prev_mean)
 
         x_grad, prev_mean_grad, prev_var_grad, timenorm_w_grad, timenorm_b_grad = timenorm_bwd(
-            tsn_grad, tsn_mean_grad, tsn_var_grad, x, bos_mask, prev_count, prev_mean, cummean, cumrstd,
-            timenorm_w, timenorm_b, timenorm_local_groups, timenorm_beta1, timenorm_beta2, eps, False, timenorm_backend
+            tsn_grad, tsn_mean_grad, tsn_var_grad, x, bos_mask, prev_count, prev_mean, cummean, cumrstd, cumscale,
+            timenorm_w, timenorm_b, timenorm_local_groups, timenorm_beta1, timenorm_beta2, timenorm_sgc,
+            eps, False, timenorm_backend
         )
 
         if recv_from_prev:
@@ -1242,6 +1248,7 @@ class GekkoOutputLayerFunction(torch.autograd.Function):
             None,  # tsn local groups
             None,  # tsn beta1
             None,  # tsn beta2
+            None,  # tsn sgc
             None,  # tsn backend
             wo_grad,
             None,  # eps

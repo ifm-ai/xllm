@@ -197,6 +197,7 @@ class GekkoOutputLayer(nn.Module):
                 self.final_norm.groups_per_partition,
                 self.final_norm.beta1,
                 self.final_norm.beta2,
+                self.final_norm.surprise_gain_control,
                 self.final_norm.backend,
                 self.output.weight,
                 self.final_norm.eps,

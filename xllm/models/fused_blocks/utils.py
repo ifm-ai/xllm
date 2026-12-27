@@ -50,15 +50,27 @@ def timenorm_fwd(
     num_groups: int,
     beta1: float,
     beta2: float,
+    sgc: Optional[float],
     eps: float,
     backend: str,
 ):
     gamma = gamma + 1.0
-    timestep_norm_fwd = xllm_ops.group_timestep_decay_norm_cub_fwd if backend == 'cub' else xllm_ops.group_timestep_decay_norm_lookback_fwd
-    y, count, mean, var, cummean, cumrstd = timestep_norm_fwd(
-        x, bos_mask, prev_count, prev_mean, prev_var, gamma, beta, None, num_groups, beta1, beta2, eps,
-    )
-    return y, count, mean, var, cummean, cumrstd
+    if sgc is None:
+        timestep_norm_fwd = (
+            xllm_ops.group_timestep_decay_norm_cub_fwd if backend == 'cub'
+            else xllm_ops.group_timestep_decay_norm_lookback_fwd
+        )
+        y, count, mean, var, cummean, cumrstd = timestep_norm_fwd(
+            x, bos_mask, prev_count, prev_mean, prev_var, gamma, beta,
+            None, num_groups, beta1, beta2, eps,
+        )
+        return y, count, mean, var, cummean, cumrstd, None
+    else:
+        y, count, mean, log_rms, cummean, cumscale, cumrstd = xllm_ops.group_timestep_decay_norm_surprise_fwd(
+            x, bos_mask, prev_count, prev_mean, prev_var, gamma, beta,
+            None, num_groups, beta1, beta2, sgc, eps,
+        )
+        return count, mean, log_rms, cummean, cumrstd, cumscale
 
 
 def timenorm_bwd(
@@ -71,27 +83,38 @@ def timenorm_bwd(
     prev_mean: Tensor,
     cummean: Tensor,
     cumrstd: Tensor,
+    cumscale: Optional[Tensor],
     gamma: Tensor,
     beta: Tensor,
     num_groups: int,
     beta1: float,
     beta2: float,
+    sgc: Optional[float],
     eps: float,
     memory_efficient: bool,
     backend: str,
 ):
     gamma = gamma + 1.0
-    if backend == 'cub':
-        assert not memory_efficient
-        x_grad, prev_mean_grad, prev_var_grad, gamma_grad, beta_grad = xllm_ops.group_timestep_decay_norm_cub_bwd(
-            y_grad, mean_grad, var_grad, x_or_y, prev_count, bos_mask, cummean, cumrstd,
-            gamma, None, num_groups, beta1, beta2
-        )
+    if sgc is None:
+        assert cumscale is None
+        if backend == 'cub':
+            assert not memory_efficient
+            x_grad, prev_mean_grad, prev_var_grad, gamma_grad, beta_grad = xllm_ops.group_timestep_decay_norm_cub_bwd(
+                y_grad, mean_grad, var_grad, x_or_y, prev_count, bos_mask, cummean, cumrstd,
+                gamma, None, num_groups, beta1, beta2
+            )
+        else:
+            x_grad, prev_mean_grad, prev_var_grad, gamma_grad, beta_grad = xllm_ops.group_timestep_decay_norm_lookback_bwd(
+                y_grad, mean_grad, var_grad, x_or_y, prev_count, bos_mask, cummean, cumrstd,
+                gamma, beta, None, num_groups, beta1, beta2, eps, memory_efficient
+            )
     else:
-        x_grad, prev_mean_grad, prev_var_grad, gamma_grad, beta_grad = xllm_ops.group_timestep_decay_norm_lookback_bwd(
-            y_grad, mean_grad, var_grad, x_or_y, prev_count, bos_mask, cummean, cumrstd,
-            gamma, beta, None, num_groups, beta1, beta2, eps, memory_efficient
+        x_grad, prev_mean_grad, gamma_grad, beta_grad = xllm_ops.group_timestep_decay_norm_surprise_bwd(
+            y_grad, mean_grad, x_or_y, prev_count, bos_mask, cummean, cumscale, cumrstd,
+            gamma, beta, None, num_groups, beta1, eps, memory_efficient
         )
+        prev_var_grad = torch.zeros_like(prev_mean_grad)
+
     return x_grad, prev_mean_grad, prev_var_grad, gamma_grad, beta_grad
 
 
