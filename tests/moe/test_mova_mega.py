@@ -1,4 +1,4 @@
-"""Gekko blocks with mixture-of-value Mega attention and an MoE (GekkoMoVABlock).
+"""Hare blocks with mixture-of-value Mega attention and an MoE (HareMoVABlock).
 
 The CPU tests check block selection, parameter counting and the Muon blocks of the routed value projection.
 The GPU tests run the Mega kernels (timestep norm, CEMA, SCA, AWM), which need CUDA: the routed value
@@ -16,16 +16,16 @@ import torch.nn.functional as F
 
 import tests.health.helpers  # noqa: F401  installs the CPU stubs before any xllm import
 from xllm.config import ModelConf
-from xllm.models.blocks import GekkoBlock, GekkoMoEBlock, GekkoMoVABlock, TransformerMoVABlock
-from xllm.models.gekko import Gekko
+from xllm.models.blocks import HareBlock, HareMoEBlock, HareMoVABlock, TransformerMoVABlock
 from xllm.models.hybrid import HybridModel
 from xllm.modules.moe import mova_layer_ids
 from xllm.modules.rotary_positional_embedding import RotaryEmbedding
 
 TOKENIZER = SimpleNamespace(bos_id=1, eos_id=2, pad_id=0)
-GEKKO = dict(
-    arch="gekko", num_layers=3, model_dim=16, num_heads=2, num_kv_heads=1, head_dim=8, cema_ndim=2,
-    ffn_hidden_dim=32, apply_rmsnorm=True, swiglu=True, vocab_size=11, chunk_size=4, timenorm_num_groups=2,
+HARE = dict(
+    arch="hybrid", efficient_attention_layer="hare", num_layers=3, model_dim=16, num_heads=2, num_kv_heads=1,
+    head_dim=8, cema_ndim=2, ffn_hidden_dim=32, apply_rmsnorm=True, swiglu=True, vocab_size=11, chunk_size=4,
+    timenorm_num_groups=2,
 )
 # torch backends so the MoE and the routed values run on CPU; MoVA requires MoE
 MOVA = dict(
@@ -38,7 +38,7 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="Mega kernels ne
 
 
 def conf(**overrides):
-    return ModelConf(**(GEKKO | MOVA | overrides))
+    return ModelConf(**(HARE | MOVA | overrides))
 
 
 def numel(module):
@@ -56,30 +56,30 @@ def cpu_cema_init(monkeypatch):
 
 # Which block each layer gets
 
-def test_gekko_layers_after_the_dense_ones_get_mova():
-    model = Gekko(conf(), TOKENIZER)
-    assert [type(layer) for layer in model.layers] == [GekkoBlock, GekkoMoVABlock, GekkoMoVABlock]
+def test_hare_layers_after_the_dense_ones_get_mova():
+    model = HybridModel(conf(), TOKENIZER)
+    assert [type(layer) for layer in model.layers] == [HareBlock, HareMoVABlock, HareMoVABlock]
     assert mova_layer_ids(model) == [1, 2]
 
 
-def test_gekko_without_values_gets_moe():
-    model = Gekko(conf(num_values=0), TOKENIZER)
-    assert [type(layer) for layer in model.layers] == [GekkoBlock, GekkoMoEBlock, GekkoMoEBlock]
+def test_hare_without_values_gets_moe():
+    model = HybridModel(conf(num_values=0), TOKENIZER)
+    assert [type(layer) for layer in model.layers] == [HareBlock, HareMoEBlock, HareMoEBlock]
     assert mova_layer_ids(model) == []
 
 
-def test_hybrid_gekko_layers_get_mova_like_its_attention_layers():
-    model = HybridModel(conf(arch="hybrid", num_layers=4, full_attn_layer_list="1,3"), TOKENIZER)
+def test_hybrid_hare_layers_get_mova_like_its_attention_layers():
+    model = HybridModel(conf(num_layers=4, full_attn_layer_list="1,3"), TOKENIZER)
     assert [type(layer) for layer in model.layers] == [
-        GekkoBlock, TransformerMoVABlock, GekkoMoVABlock, TransformerMoVABlock
+        HareBlock, TransformerMoVABlock, HareMoVABlock, TransformerMoVABlock
     ]
     assert mova_layer_ids(model) == [1, 2, 3]
 
 
-def test_fused_block_is_rejected_for_gekko_mova_in_training():
-    block = GekkoMoVABlock(conf(fused_block=True), layer_id=1).train()
+def test_fused_block_is_rejected_for_hare_mova_in_training():
+    block = HareMoVABlock(conf(fused_block=True, causal_attn_backend="flash"), layer_id=1).train()
     with pytest.raises(NotImplementedError):
-        block(torch.randn(2, 8, GEKKO["model_dim"]), None)
+        block(torch.randn(2, 8, HARE["model_dim"]), None)
 
 
 # Parameter counting
@@ -89,7 +89,6 @@ COUNT_CASES = {
     "softdelta": dict(attn_act_func="softdelta"),
     "bias_term": dict(apply_bias_term=True),
     "awm_gate": dict(apply_awm_gate=True),
-    "conv": dict(apply_conv_in_sca=True),
     "v_head_dim": dict(v_head_dim=4),
     "kv_heads": dict(num_kv_heads=2),
     "shared_expert": dict(num_shared_experts=1),
@@ -99,8 +98,8 @@ COUNT_CASES = {
 
 
 @pytest.mark.parametrize("overrides", COUNT_CASES.values(), ids=COUNT_CASES.keys())
-def test_gekko_mova_counts_every_parameter(overrides):
-    block = GekkoMoVABlock(conf(**overrides), layer_id=1)
+def test_hare_mova_counts_every_parameter(overrides):
+    block = HareMoVABlock(conf(**overrides), layer_id=1)
     total, activated = block.num_parameters()
     assert total == numel(block)
     mega, moe = block.mega, block.moe
@@ -110,18 +109,16 @@ def test_gekko_mova_counts_every_parameter(overrides):
 
 
 @pytest.mark.parametrize("overrides", COUNT_CASES.values(), ids=COUNT_CASES.keys())
-def test_gekko_moe_still_counts_every_parameter(overrides):
-    block = GekkoMoEBlock(conf(**(overrides | dict(num_values=0))), layer_id=1)
+def test_hare_moe_still_counts_every_parameter(overrides):
+    block = HareMoEBlock(conf(**(overrides | dict(num_values=0))), layer_id=1)
     assert block.num_parameters()[0] == numel(block)
 
 
 def test_value_projection_is_routed():
-    mega = GekkoMoVABlock(conf(apply_conv_in_sca=True), layer_id=1).mega
+    mega = HareMoVABlock(conf(), layer_id=1).mega
     names = {name for name, _ in mega.named_parameters()}
     assert {"wv.weight", "router.weight"} <= names and "wv.bias" not in names
     assert mega.wv.weight.shape == (MOVA["num_values"] * mega.num_kv_heads * mega.v_head_dim, mega.mdim)
-    # silu once per value projection, so the value conv is linear (the dense Mega one ends in a silu)
-    assert mega.v_conv.activation is None
 
 
 # Muon: one Newton-Schulz block per value projection and kv head
@@ -129,7 +126,7 @@ def test_value_projection_is_routed():
 @pytest.mark.parametrize("overrides", [{}, dict(v_head_dim=4), dict(num_kv_heads=2, v_head_dim=4)],
                          ids=["same_dims", "v_head_dim", "kv_heads_v_head_dim"])
 def test_routed_value_muon_blocks(overrides):
-    mega = GekkoMoVABlock(conf(**overrides), layer_id=1).mega
+    mega = HareMoVABlock(conf(**overrides), layer_id=1).mega
     blocks = mega.wv.muon_specs["weight"].blocks(tuple(mega.wv.weight.shape))
     assert len(blocks) == mega.n_values * mega.num_kv_heads
     assert {b.shape for b in blocks} == {(mega.v_head_dim, mega.mdim)}
@@ -171,22 +168,23 @@ def rel_err(got, want):
 @pytest.mark.parametrize("load_balancing_type", [None, "dot"])
 def test_routed_value_is_the_score_weighted_sum_of_the_chosen_projections(overrides, load_balancing_type):
     torch.manual_seed(0)
-    mega = to_gpu(GekkoMoVABlock(gpu_conf(**overrides), layer_id=1)).train().mega
-    assert not mega.causal_conv
+    mega = to_gpu(HareMoVABlock(gpu_conf(**overrides), layer_id=1)).train().mega
     x = torch.randn(2, 2 * GPU["chunk_size"], GPU["model_dim"], device="cuda", dtype=DTYPE, requires_grad=True)
 
     # the hooks must return None: a pre-hook's return value replaces the module's inputs
     seen = {}
     hooks = [
         mega.router.register_forward_pre_hook(lambda m, args: seen.update(sx=args[0])),
-        mega.sliding_chunk_attention.register_forward_pre_hook(lambda m, args: seen.update(v=args[2])),
+        mega.cema.register_forward_pre_hook(lambda m, args: seen.update(kv=args[0])),
     ]
     try:
         _, aux_loss, _ = mega(x, gpu_freqs_cis(x.shape[1]), load_balancing_type=load_balancing_type)
     finally:
         for hook in hooks:
             hook.remove()
-    sx, v = seen["sx"], seen["v"]
+    sx = seen["sx"]
+    kv = seen["kv"].view(x.shape[0], x.shape[1], mega.num_kv_heads, mega.head_dim + mega.v_head_dim)
+    v = kv[..., mega.head_dim:].flatten(2)
 
     # reference: the router's own choice, then each chosen projection's silu output weighted by its score.
     # In fp32: in bf16 the backward of w[indices] scatter-adds every token's wv gradient in bf16 (~1.3% error).
@@ -211,10 +209,10 @@ def test_routed_value_is_the_score_weighted_sum_of_the_chosen_projections(overri
 
 @cuda
 @pytest.mark.parametrize("load_balancing_type", [None, "dot", "entropy"])
-@pytest.mark.parametrize("overrides", [{}, dict(apply_conv_in_sca=True, apply_awm_gate=True)], ids=["plain", "conv_gate"])
-def test_gekko_mova_block_trains(load_balancing_type, overrides):
+@pytest.mark.parametrize("overrides", [{}, dict(apply_awm_gate=True)], ids=["plain", "awm_gate"])
+def test_hare_mova_block_trains(load_balancing_type, overrides):
     torch.manual_seed(0)
-    block = to_gpu(GekkoMoVABlock(gpu_conf(num_shared_experts=1, **overrides), layer_id=1)).train()
+    block = to_gpu(HareMoVABlock(gpu_conf(num_shared_experts=1, **overrides), layer_id=1)).train()
     x = torch.randn(2, 2 * GPU["chunk_size"], GPU["model_dim"], device="cuda", dtype=DTYPE, requires_grad=True)
     freqs_cis = gpu_freqs_cis(x.shape[1])
     out, aux_loss, cache = block(x, freqs_cis, moe_router_load_balancing_type=load_balancing_type)
@@ -228,14 +226,14 @@ def test_gekko_mova_block_trains(load_balancing_type, overrides):
 
 
 @cuda
-@pytest.mark.parametrize("overrides", [{}, dict(apply_conv_in_sca=True, apply_awm_gate=True)], ids=["plain", "conv_gate"])
-def test_gekko_mova_inference_with_cache_matches_one_pass(overrides):
+@pytest.mark.parametrize("overrides", [{}, dict(apply_awm_gate=True)], ids=["plain", "awm_gate"])
+def test_hare_mova_inference_with_cache_matches_one_pass(overrides):
     from xllm.models.build import init_cache
 
     torch.manual_seed(0)
-    model = to_gpu(Gekko(gpu_conf(**overrides), TOKENIZER)).eval()
+    model = to_gpu(HybridModel(gpu_conf(**overrides), TOKENIZER)).eval()
     chunk = GPU["chunk_size"]
-    tokens = torch.randint(3, GEKKO["vocab_size"], (2, 2 * chunk), device="cuda")
+    tokens = torch.randint(3, HARE["vocab_size"], (2, 2 * chunk), device="cuda")
 
     with torch.no_grad():
         full, _, _ = model(tokens, multi_segments=False, cache=init_cache(model))

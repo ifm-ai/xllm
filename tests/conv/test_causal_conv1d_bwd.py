@@ -465,7 +465,7 @@ def test_triton_deterministic_option_reaches_kernel(
     expected_mode = deterministic is True or global_deterministic
     x = _bf16_tensor(2, 513, 65).requires_grad_()
     layer = CausalConv1d(
-        65, 4, bias=True, activation="silu", **options,
+        65, 4, bias=True, activation="silu",
     ).to(device="cuda", dtype=torch.bfloat16)
     grad = _bf16_tensor(*x.shape)
     previous = torch.are_deterministic_algorithms_enabled()
@@ -473,7 +473,7 @@ def test_triton_deterministic_option_reaches_kernel(
     try:
         torch.use_deterministic_algorithms(global_deterministic)
         for _ in range(3):
-            out, _ = layer(x)
+            out, _ = layer(x, **options)
             actual = torch.autograd.grad(out, (x, layer.weight, layer.bias), grad)
             if expected_mode:
                 if len(selected_modes) > 1:

@@ -98,9 +98,9 @@ def test_logit_stats_are_not_collected_when_disabled():
 
 # Fused output layer (training path): the real TransformerOutputLayerFunction with a CPU final norm
 
-def _torch_layer_or_rmsnorm_fwd(x, weight, bias, groups, layernorm_eps, rmsnorm_eps, apply_rmsnorm):
+def _torch_layer_or_rmsnorm_fwd(x, weight, bias, groups, eps, apply_rmsnorm):
     # Stand-in for the CUDA final-norm kernel, matching the CPU GroupRMSNorm used on the unfused path.
-    return F.rms_norm(x, x.shape[-1:], weight + 1.0, rmsnorm_eps), None, None
+    return F.rms_norm(x, x.shape[-1:], weight + 1.0, eps), None, None
 
 
 @pytest.mark.parametrize("recompute_logits", [False, True])

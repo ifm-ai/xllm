@@ -69,6 +69,7 @@ class GatedChunkAttention(nn.Module):
         timenorm_num_groups: Optional[int] = None,
         timenorm_beta1: float = 0.999,
         timenorm_beta2: float = 0.9999,
+        timenorm_sgc: Optional[float] = None,
         timenorm_backend: str = 'lookback',
         timenorm_eps: float = 1e-5,
         rmsnorm_eps: float = 1e-6,
@@ -123,7 +124,7 @@ class GatedChunkAttention(nn.Module):
         self.timenorm = TimestepDecayNorm(
             mdim, timenorm_num_groups, timenorm_beta1, timenorm_beta2,
             eps=timenorm_eps * stream_eps_scale, backend=timenorm_backend,
-            memory_efficient=memory_efficient_norm
+            memory_efficient=memory_efficient_norm, surprise_gain_control=timenorm_sgc
         )
 
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
@@ -308,11 +309,10 @@ class GatedChunkAttention(nn.Module):
 
     def _receive_prev_tensors(self, x):
         bsz, seq_len, _ = x.size()
-        nk = {"softmax": 1, "softdelta": 2}[self.attn_act_func]
         n_groups = self.timenorm.groups_per_partition
         csize = self.chunk_size
         width = self.q_conv.kernel_size - 1
-        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim * nk + self.v_head_dim)
+        cdim = self.local_heads * self.head_dim + self.local_kv_heads * (self.head_dim + self.v_head_dim)
         sdim = self.local_kv_heads * (self.head_dim * 3 + self.v_head_dim)
         adim = self.local_kv_heads * (self.head_dim * self.v_head_dim + self.head_dim + (self.head_dim if self.awm_forget_gate else 0))
         prev_tensor = torch.empty(
@@ -346,7 +346,6 @@ class GatedChunkAttention(nn.Module):
 
     def _unpack_prev_tensors(self, x, prev_tensor):
         bsz = x.size(0)
-        nk = {"softmax": 1, "softdelta": 2}[self.attn_act_func]
         n_groups = self.timenorm.groups_per_partition
         csize = self.chunk_size
         width = self.q_conv.kernel_size - 1
@@ -355,7 +354,7 @@ class GatedChunkAttention(nn.Module):
         kdim = self.head_dim
         vdim = self.v_head_dim
         conv_q_size = width * n_heads * kdim
-        conv_k_size = width * n_kv_heads * kdim * nk
+        conv_k_size = width * n_kv_heads * kdim
         conv_v_size = width * n_kv_heads * vdim
         ksize = csize * n_kv_heads * kdim
         vsize = csize * n_kv_heads * vdim
@@ -368,7 +367,7 @@ class GatedChunkAttention(nn.Module):
             dim=-1
         )
         conv_q = conv_q.view(bsz, width, n_heads * kdim).to(x)
-        conv_k = conv_k.view(bsz, width, n_kv_heads * kdim * nk).to(x)
+        conv_k = conv_k.view(bsz, width, n_kv_heads * kdim).to(x)
         conv_v = conv_v.view(bsz, width, n_kv_heads * vdim).to(x)
         prev_sk = prev_sk.view(bsz, csize, n_kv_heads, kdim).to(x)
         prev_aqk = prev_aqk.view(bsz, n_kv_heads, csize, kdim).to(x)

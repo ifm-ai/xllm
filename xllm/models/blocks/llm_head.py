@@ -128,7 +128,7 @@ class GekkoOutputLayer(nn.Module):
         self.final_norm = TimestepDecayNorm(
             self.model_dim, cfg.timenorm_num_groups, cfg.timenorm_beta1, cfg.timenorm_beta2,
             eps=cfg.timenorm_eps * cfg.stream_eps_scale, backend=cfg.timenorm_backend,
-            memory_efficient=cfg.memory_efficient_norm
+            memory_efficient=cfg.memory_efficient_norm, surprise_gain_control=cfg.timenorm_sgc
         )
 
         init_fn = get_init_fn('gaussian', dim=self.model_dim, std=cfg.init_logits_std)
@@ -197,6 +197,7 @@ class GekkoOutputLayer(nn.Module):
                 self.final_norm.groups_per_partition,
                 self.final_norm.beta1,
                 self.final_norm.beta2,
+                self.final_norm.surprise_gain_control,
                 self.final_norm.backend,
                 self.output.weight,
                 self.final_norm.eps,

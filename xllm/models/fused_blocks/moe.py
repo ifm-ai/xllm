@@ -12,7 +12,7 @@ from xllm.modules.fused_ops import (
     memory_efficient_dropout_fwd,
     memory_efficient_dropout_bwd,
 )
-from xllm.modules.moe.router import calc_probs
+from xllm.modules.moe.router.utils import calc_probs
 from .utils import (
     fused_permute_y_fwd,
     fused_permute_y_bwd_y_grad,
