@@ -167,6 +167,8 @@ class TimestepDecayNorm(nn.Module):
         assert surprise_gain_control is None or math.isfinite(surprise_gain_control), surprise_gain_control
         if backend == 'cub' and surprise_gain_control is None:
             assert not memory_efficient, 'timestep decay norm cub backend does not support memory efficient backward'
+        if surprise_gain_control is not None:
+            assert backend == "lookback", 'timestep decay norm with sgc requires lookback backend'
 
         # Divide the weight matrix along the last dimension.
         world_size = get_model_parallel_world_size()
