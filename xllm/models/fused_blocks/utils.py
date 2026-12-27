@@ -70,7 +70,7 @@ def timenorm_fwd(
             x, bos_mask, prev_count, prev_mean, prev_var, gamma, beta,
             None, num_groups, beta1, beta2, sgc, eps,
         )
-        return count, mean, log_rms, cummean, cumrstd, cumscale
+        return y, count, mean, log_rms, cummean, cumrstd, cumscale
 
 
 def timenorm_bwd(
