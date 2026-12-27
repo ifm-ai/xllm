@@ -2,14 +2,14 @@ from typing import Optional, Tuple, Any
 from torch import Tensor
 from torch import nn
 
-from xllm.modules import (
-    GatedChunkAttention,
-    NormalizedFeedForwardNetwork,
-)
+from xllm.modules import GatedChunkAttention
 from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
 from xllm.models.fused_blocks import GCABlockFunction
-from xllm.models.blocks.mha_ffn import ffn_num_params
+from xllm.models.blocks.mha_ffn import (
+    ffn_num_params,
+    build_ffn_layer
+)
 
 
 class GekkoBlock(nn.Module):
@@ -52,6 +52,7 @@ class GekkoBlock(nn.Module):
             timenorm_num_groups=cfg.timenorm_num_groups,
             timenorm_beta1=cfg.timenorm_beta1,
             timenorm_beta2=cfg.timenorm_beta2,
+            timenorm_sgc=cfg.timenorm_sgc,
             timenorm_backend=cfg.timenorm_backend,
             timenorm_eps=cfg.timenorm_eps,
             rmsnorm_eps=cfg.rmsnorm_eps,
@@ -65,26 +66,7 @@ class GekkoBlock(nn.Module):
             init_std=cfg.init_std,
         )
 
-        self.nffn = NormalizedFeedForwardNetwork(
-            layer_id=layer_id,
-            model_dim=cfg.model_dim,
-            ffn_hidden_dim=cfg.ffn_hidden_dim,
-            swiglu=cfg.swiglu,
-            dropout=cfg.dropout,
-            hidden_dropout=cfg.hidden_dropout,
-            norm_num_groups=cfg.layernorm_num_groups,
-            norm_affine=cfg.norm_affine,
-            layernorm_eps=cfg.layernorm_eps,
-            rmsnorm_eps=cfg.rmsnorm_eps,
-            stream_eps_scale=cfg.stream_eps_scale,
-            apply_rmsnorm=cfg.apply_rmsnorm,
-            memory_efficient_norm=cfg.memory_efficient_norm,
-            residual_func=cfg.residual_func,
-            residual_stream_width=cfg.residual_stream_width,
-            residual_heads=cfg.residual_heads,
-            init_mode=cfg.init_mode,
-            init_std=cfg.init_std,
-        )
+        self.nffn = build_ffn_layer(layer_id, cfg)
 
     def forward(
         self,

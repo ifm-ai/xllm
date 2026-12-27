@@ -32,7 +32,7 @@ from xllm.modules.sliding_chunk_attention import (
 from xllm.modules.adaptive_working_memory import AdaptiveWorkingMemory
 from xllm.modules.gates import ForgetGate
 from xllm.modules.residual import build_residual
-from xllm.modules.moe.router import TopKRouter
+from xllm.modules.moe.router import build_router
 from xllm.modules.moe.permute.permute_ops import fused_permute_y
 from xllm.modules.moving_average_gated_attention import MovingAverageGatedAttention
 from xllm.modules.fused_ops import memory_efficient_dropout
@@ -74,16 +74,21 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         timenorm_num_groups: Optional[int] = None,
         timenorm_beta1: float = 0.999,
         timenorm_beta2: float = 0.9999,
+        timenorm_sgc: Optional[float] = None,
         timenorm_backend: str = 'lookback',
         timenorm_eps: float = 1e-5,
         rmsnorm_eps: float = 1e-6,
         stream_eps_scale: float = 1.0,
         apply_bias_term: bool = False,
         memory_efficient_norm: bool = False,
+        router_type: str = "topk",
         router_score_func: str = 'sigmoid',
-        router_bias: bool = False,
+        router_bias_update: str = 'sign',
         router_bias_update_rate: Optional[float] = None,
         router_scaling_factor: Optional[float] = None,
+        smebu_scaling_factor: Optional[float] = None,
+        smebu_momentum: Optional[float] = None,
+        router_init_std: Optional[float] = None,
         residual_func: str = 'base',
         residual_stream_width: int = 1,
         residual_heads: Optional[int] = None,
@@ -138,7 +143,7 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
         self.timenorm = TimestepDecayNorm(
             mdim, timenorm_num_groups, timenorm_beta1, timenorm_beta2,
             eps=timenorm_eps * stream_eps_scale, backend=timenorm_backend,
-            memory_efficient=memory_efficient_norm
+            memory_efficient=memory_efficient_norm, surprise_gain_control=timenorm_sgc
         )
 
         self.cema = MultiHeadComplexEMA(
@@ -154,15 +159,18 @@ class MovingAverageGatedMoVAttention(MovingAverageGatedAttention):
 
         init_fn = get_init_fn(init_mode, dim=mdim, std=init_std)
         # router
-        self.router = TopKRouter(
+        self.router = build_router(
+            router_type,
             mdim,
             self.n_values,
             self.topk,
-            bias=router_bias,
-            bias_update_rate=router_bias_update_rate,
             score_func=router_score_func,
             scaling_factor=router_scaling_factor,
-            init_method=init_fn
+            bias_update=router_bias_update,
+            bias_update_rate=router_bias_update_rate,
+            smebu_scaling_factor=smebu_scaling_factor,
+            smebu_momentum=smebu_momentum,
+            init_std=router_init_std
         )
 
         # query project

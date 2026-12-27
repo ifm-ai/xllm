@@ -138,6 +138,8 @@ def _src_infos_for_window(
 
 
 class Packer:
+    skipped_long_docs: int = 0  # documents dropped by skip_long_docs, counted from construction
+
     @abstractmethod
     def prefill(self, ds: str, ex: Instance) -> None:
         raise NotImplementedError
@@ -155,6 +157,10 @@ class Packer:
     @abstractmethod
     def set_state(self, state: Dict[str, Any]) -> None:
         pass
+
+    def pending_lengths(self) -> List[int]:
+        """Tokens of each chunk read but not packed yet, carried into the next pack."""
+        return []
 
 
 class SimpleConcatPacker(Packer):
@@ -216,6 +222,9 @@ class SimpleConcatPacker(Packer):
         self.prefill_buffer = []
         return seqs
 
+    def pending_lengths(self) -> List[int]:
+        return [len(chunk[0]) for chunk in self._leftover_chunks]
+
     def get_state(self) -> Dict[str, Any]:
         return {
             "leftover_chunks": deepcopy(self._leftover_chunks),
@@ -258,7 +267,8 @@ class BestFitPacker(Packer):
 
     def _reset_tree(self) -> None:
         self.next_bin_id = 0
-        self.tree: List[int] = [0] * (self.bin_capacity * 2)
+        # leaves 1..bin_capacity in order: the leaf count is a power of two so all leaves are on one level
+        self.tree: List[int] = [0] * (2 << (self.bin_capacity - 1).bit_length())
         self.space2bin: Dict[int, deque] = defaultdict(deque)
 
     def _tree_update(self, k: int, target: int) -> None:
@@ -305,6 +315,7 @@ class BestFitPacker(Packer):
             if n > self.bin_capacity:
                 source_format = self.source_formats.get(ds, "text")
                 if self.skip_long_docs and source_format not in {"text", "content"}:
+                    self.skipped_long_docs += 1
                     continue
                 for start in range(0, n - 1, self.seq_len):
                     end = min(start + self.bin_capacity, n)
@@ -382,6 +393,9 @@ class BestFitPacker(Packer):
         self.pending_chunks.extend(recycled)
 
         return seqs
+
+    def pending_lengths(self) -> List[int]:
+        return [len(chunk[0]) for chunk in self.pending_chunks]
 
     def get_state(self) -> Dict[str, Any]:
         return {

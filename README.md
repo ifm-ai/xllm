@@ -24,6 +24,12 @@ xLLM is a PyTorch-based framework for long-context language modeling, with
 distributed training, online data preparation, evaluation, and model export
 in one repository.
 
+xLLM is the training framework behind [K2 Horizon](https://ifm.ai/k2/), the family of six open models from the Institute of Foundation Models (IFM) at MBZUAI.
+
+[Models](https://huggingface.co/collections/IFM/k2-horizon) | [Technical report (arXiv 2611.21003)](https://arxiv.org/abs/2611.21003) | [Docs](https://docs.ifm.ai) | [Post-training: RL360](https://github.com/ifm-ai/RL360) | [Evaluation: Eval360](https://github.com/ifm-ai/Eval360) | [Data: DATA_NAVIGATOR](https://github.com/ifm-ai/DATA_NAVIGATOR)
+
+K2 Horizon is not related to Kimi K2 from Moonshot AI.
+
 ## Highlights
 
 | Area                       | Capabilities                                                                                                                                                                                                                          |
@@ -203,6 +209,33 @@ tests/            Tests and validation utilities
 Bug reports and focused pull requests are welcome. For runtime issues, include
 the relevant configuration, package versions, hardware, and a minimal reproducer.
 Include tests for behavior changes.
+
+## Citation
+
+If you use xLLM or K2 Horizon, please cite the technical report:
+
+```bibtex
+@misc{k2horizon2026,
+  title         = {K2-Horizon: A Frontier Fleet of Open Source Language Models},
+  author        = {{K2 Team} and Zhengzhong Liu and Haonan Li and Xuezhe Ma and Alexander Moreno and Subham Sekhar Sahoo and Rupesh Kumar Srivastava and Mikhail Yurochkin and
+                   Hadi Abdine and Yash Akhauri and Adharsh Babu and David Bellamy and Jalaj Bhandari and Dani Bouch and Wail Bouhedja and Weili Cao and
+                   Ahmad Chamma and Po-Chun Chang and Junlin Chen and Lingjie Chen and Zhoujun Cheng and Kyle Chickering and Ryandito Diandaru and Evan Dufraisse and
+                   Chaitanya Dwivedi and Bilal El Bouardi and Desai Fan and Richard Fan and Chengqian Gao and Rifo Ahmad Genadi and Jonathan Geuter and Charles Guille-Escuret and
+                   Willis Guo and Dhawal Gupta and Seungwook Han and Tingxu Han and Shibo Hao and Besher Hassan and Guowei He and Ming Shan Hee and
+                   Joel Hestness and Yu Huang and Yuan Huang and Haolong Jia and Linghao Jin and Junu Kim and Lingjing Kong and Nurkhan Laiyk and
+                   Andrej Leban and Liqun Ma and John Maggs and Amr Mohamed and Mukhesh Narra and Omkar Pangarkar and Aldo Pareja and Khiem Pham and
+                   Varad Pimpalkhute and Nikhil Ranjan and Elizaveta Rebrova and Hector Ren and Shaurya Rohatgi and Guokan Shang and Jianshu She and Chufan Shi and
+                   Aaryamonvikram Singh and Daria Soboleva and Kartik Sreenivasan and Suqi Sun and Yuekai Sun and Bowen Tan and Liping Tang and Shengkun Tang and
+                   Muzi Tao and Mallikarjuna Tupakula and Micah Villmow and Hongyi Wang and Huijuan Wang and Renxi Wang and Yongxin Wang and Yuqi Wang and
+                   Zhenting Wang and Shicheng Wen and Yingquan Wu and Anze Xie and Andrew Xing and Matthew Yang and Shuanghai Yu and Kerem Zaman and
+                   Zenan Zhai and Hongli Zhan and Xuezhou Zhang and Anshun Asher Zheng and Zhe Zhou and Richard Zhuang and Eric P. Xing},
+  year          = {2026},
+  eprint        = {2611.21003},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI},
+  url           = {https://arxiv.org/abs/2611.21003},
+}
+```
 
 ## License
 

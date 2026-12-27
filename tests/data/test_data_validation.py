@@ -1,7 +1,7 @@
 import numpy as np
 
 from xllm.data.buffer_assembler.buffer_assembler import BufferAssembler
-from xllm.data.buffer_assembler.packer.packer import SimpleConcatPacker
+from xllm.data.buffer_assembler.packer.packer import Packer, SimpleConcatPacker
 from xllm.data.data_types import Instance
 from xllm.data.dataset_streamer.feature_builder.feature_builder import ChatTemplateFeatureBuilder
 from xllm.data.dataset_streamer.templator.templator import SimpleJsonlTemplator
@@ -86,7 +86,7 @@ class _FixedTokenStreamer:
         pass
 
 
-class _CapturePacker:
+class _CapturePacker(Packer):
     def __init__(self):
         self.prefilled = []
 

@@ -15,7 +15,7 @@ from xllm.modules.fused_ops import (
     multi_group_matmul_fwd,
     multi_group_matmul_bwd,
 )
-from xllm.modules.moe.router import calc_probs
+from xllm.modules.moe.router.utils import calc_probs
 from .utils import (
     layer_or_rmsnorm_bwd,
     rmsnorm_fwd,
