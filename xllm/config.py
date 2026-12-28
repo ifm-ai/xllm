@@ -247,7 +247,7 @@ class ModelConf(Config):
     layernorm_eps: float = 1e-5
     rmsnorm_eps: float = 1e-6
     apply_rmsnorm: bool = False  # True = RMSNorm, False = LayerNorm
-    residual_func: str = "base"  # Residual connection type: base/add means standard addition, ortho for orthogonal residuals.
+    residual_func: str = "base"  # Residual connection type: base/add means standard addition, ortho for orthogonal residuals, ohc for SO(4) hyper-connections, ohc_ortho for ohc with an orthogonal write.
     residual_heads: Optional[int] = None  # Num of feature groups for orthogonal residuals. Required when using residual_func='ortho'.
     residual_stream_width: int = 1  # stream width of residual connection
     # Rope base
@@ -313,7 +313,11 @@ class ModelConf(Config):
 
         assert self.attn_act_func in ['softmax', 'softdelta']
         assert self.attn_gate_func in ['silu', 'softplus']
-        assert self.residual_func in ['base', 'ortho', 'ihc']
+        assert self.residual_func in ['base', 'ortho', 'ihc', 'ohc', 'ohc_ortho']
+        if self.residual_func in ['ohc', 'ohc_ortho']:
+            assert self.residual_stream_width == 4, 'ohc rotates four streams: requires residual_stream_width=4'
+            assert self.residual_heads, 'ohc requires residual_heads'
+            assert not self.fused_block, 'ohc has no fused block'
 
         if self.num_values > 0:
             assert 0 < self.num_activated_values <= self.num_values

@@ -11,7 +11,9 @@ from .base import (
 from .ortho import OrthoResidualWrite
 from .hc import (
     IdentityHyperConnectionRead,
-    IdentityHyperConnectionWrite
+    IdentityHyperConnectionWrite,
+    OrthogonalHyperConnectionRead,
+    OrthogonalHyperConnectionWrite
 )
 
 
@@ -44,6 +46,8 @@ def build_residual_read(
         return IdentityHyperConnectionRead(
             model_dim, stream_width, num_heads, eps
         )
+    elif read_func in ['ohc', 'ohc_ortho']:
+        return OrthogonalHyperConnectionRead(model_dim, stream_width, num_heads, eps)
     else:
         raise ValueError(f"Unknown residual read function: {read_func}")
 
@@ -66,6 +70,10 @@ def build_residual_write(
         return IdentityHyperConnectionWrite(
             model_dim, stream_width, num_heads, eps
         )
+    elif write_func in ['ohc', 'ohc_ortho']:
+        return OrthogonalHyperConnectionWrite(
+            model_dim, stream_width, num_heads, eps, ortho_write=write_func == 'ohc_ortho'
+        )
     else:
         raise ValueError(f"Unknown residual write function: {write_func}")
 
@@ -76,5 +84,8 @@ def num_params_in_residual(
     stream_width: int,
     num_heads: Optional[int],
 ) -> int:
+    if residual_func in ['ohc', 'ohc_ortho']:
+        logits = 2 * stream_width + 8  # read gates, write gates, two quaternions
+        return stream_width * model_dim * logits + num_heads * (logits + 2)
     # TODO
     return 0
