@@ -240,8 +240,10 @@ class MultiheadAttention(nn.Module):
         )
 
         # register muon params
-        register_muon(self.wq, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
-        register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
+        register_muon(self.wq, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d",
+                      normed=self.qknorm)
+        register_muon(self.wk, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d",
+                      normed=self.qknorm)
         register_muon(self.wv, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")
         if self.wr is not None:
             register_muon(self.wr, layout="(h d) m", fan_out="d", fan_in="m", d=self.head_dim, tp_dim=0, fan_out_override="h d")

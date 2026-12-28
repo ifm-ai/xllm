@@ -48,6 +48,13 @@
   The same two all-to-alls run over the plane of the dp mesh x TP group, every block is
   orthogonalized once by its owner, and update scales use the whole weight's shape. Optimizer state
   is per TP rank, like the parameters.
+- **Size-free step (`--optim.muon.normed_lr`, default 0 = off).** A weight whose output goes straight into a
+  norm is registered with `normed=True` (`wq` and `wk` under `--model.qknorm true`, one block per head, like
+  the norm). The loss cannot see the size of such a block, only the direction of its output. With `normed_lr > 0`
+  each block's direction loses its part along the block's own weight, the update is `normed_lr` x the block's RMS
+  singular value x `U V^T` (a typical output turns by `normed_lr` radians whatever the block's size), and the
+  block is put back at the size it had. No weight decay on these weights; `normed_lr` follows the Muon schedule.
+  A block of zeros stays zero. Costs two all-reduces of one number per block.
 - **Context parallelism and replicas.** Weights are replicated over context-parallel ranks (they sit on the
   replicate dim of the FSDP mesh, with any pure data-parallel replicas), and FSDP2 all-reduces the gradients
   over that dim. Each replica group therefore runs the same Muon step on the same gradients over its own

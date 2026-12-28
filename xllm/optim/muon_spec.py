@@ -55,6 +55,7 @@ class MuonSpec:
     sizes: dict[str, int]  # sizes of the inner axes; each dim's outermost axis is inferred
     tp_dim: int | None = None  # dim split over the tensor-parallel group, at its outermost axis
     fan_out_override: tuple[str, ...] | None = None  # override fan_out when --optim.muon.per_head is false
+    normed: bool = False  # the output goes straight into a norm over each Block's rows: the loss cannot see a Block's size
 
     def __post_init__(self):
         axes = [a for dim in self.dims for a in dim]
@@ -139,10 +140,10 @@ def _parse_layout(layout: str) -> tuple[tuple[str, ...], ...]:
 
 
 def muon_spec(layout: str = "o i", *, fan_out: str = "o", fan_in: str = "i", tp_dim: int | None = None,
-              fan_out_override: str | None = None, **sizes: int) -> MuonSpec:
+              fan_out_override: str | None = None, normed: bool = False, **sizes: int) -> MuonSpec:
     """A MuonSpec from a layout (see register_muon), e.g. muon_spec("(h d) m", fan_out="d", fan_in="m", d=64)."""
     override = tuple(fan_out_override.split()) if fan_out_override is not None else None
-    return MuonSpec(_parse_layout(layout), tuple(fan_out.split()), tuple(fan_in.split()), sizes, tp_dim, override)
+    return MuonSpec(_parse_layout(layout), tuple(fan_out.split()), tuple(fan_in.split()), sizes, tp_dim, override, normed)
 
 
 _UNSET = object()
@@ -150,7 +151,7 @@ _UNSET = object()
 
 def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", *,
                   fan_out: str = "o", fan_in: str = "i", tp_dim=_UNSET,
-                  fan_out_override: str | None = None, **sizes: int):
+                  fan_out_override: str | None = None, normed: bool = False, **sizes: int):
     """Mark module.<name> as a Muon weight; call it in the module's __init__.
 
     layout: the axes of the weight's two dims, named as the forward rearranges them (parentheses
@@ -158,6 +159,8 @@ def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", 
     fan_out / fan_in: the axes of the Newton-Schulz matrix rows / columns, innermost in their dim;
         every other axis indexes separate Blocks.
     fan_out_override: optional override for fan_out when --optim.muon.per_head is false.
+    normed: the weight's output goes straight into a norm that divides each Block's rows together (wq and wk
+        under QK-norm). With --optim.muon.normed_lr it takes the size-free step (xllm/optim/muon.py).
     sizes: the sizes of the inner axes; each dim's outermost axis is inferred from the shape.
     tp_dim: the dim of the weight that tensor parallelism splits (0 or 1; None: not split). Required when
         the tensor-parallel size is above 1: the weight is then this rank's chunk along tp_dim, and the
@@ -174,7 +177,7 @@ def register_muon(module: nn.Module, name: str = "weight", layout: str = "o i", 
     assert tp_dim in (None, 0, 1), f"{where}: tp_dim must be 0, 1 or None, not {tp_dim!r}"
     try:
         spec = muon_spec(layout, fan_out=fan_out, fan_in=fan_in, tp_dim=tp_dim,
-                         fan_out_override=fan_out_override, **sizes)
+                         fan_out_override=fan_out_override, normed=normed, **sizes)
         spec.blocks(spec.global_shape(tuple(param.shape), tp))  # check the layout on the whole weight
     except AssertionError as e:
         raise AssertionError(f"{where}: {e}") from None
