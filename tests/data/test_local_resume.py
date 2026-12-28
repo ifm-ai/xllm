@@ -81,7 +81,7 @@ def test_invalid_packing_type_reports_supported_names(tmp_path, packing_type):
 @pytest.mark.parametrize("overrides", [
     {},
     dict(buffer_size=7, num_workers=2, packing_type="bestfit",
-         skip_long_docs=True, max_consecutive_skips=23, drop_datasets="/data/old"),
+         skip_long_docs=True, max_consecutive_skips=23, drop_datasets="/data/old", save_active_seqs=True),
 ])
 def test_build_data_loader_preserves_config_values(monkeypatch, overrides):
     import xllm.data.build as build_module
@@ -99,7 +99,8 @@ def test_build_data_loader_preserves_config_values(monkeypatch, overrides):
         num_buffered_seq=data_cfg.buffer_size, world_rank=1, world_size=4,
         packing_type=data_cfg.packing_type, num_workers=data_cfg.num_workers,
         max_consecutive_skips=data_cfg.max_consecutive_skips,
-        skip_long_docs=data_cfg.skip_long_docs, drop_datasets=data_cfg.drop_datasets, context_parallel_size=2,
+        skip_long_docs=data_cfg.skip_long_docs, drop_datasets=data_cfg.drop_datasets,
+        context_parallel_size=2, save_active_seqs=data_cfg.save_active_seqs,
     )
 
 
