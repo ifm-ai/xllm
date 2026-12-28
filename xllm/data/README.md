@@ -66,9 +66,10 @@ mixed. xLLM only reads compressed files. They must meet these requirements:
 - **Format:** the [zstd seekable format](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md),
   which ends with a table of the frames, so that a resume can start in the middle
   of a file. The plain `zstd` and `pzstd` commands do not write this table.
-- **Frame size:** 4 MB of uncompressed data is recommended, 64 MB is the maximum.
-  A resume decompresses up to one frame per source; larger frames barely improve
-  compression at level 3.
+- **Frame size:** 16 MB of uncompressed data is recommended, 64 MB is the maximum.
+  A resume decompresses up to one frame per source; smaller frames enlarge the seek
+  table on multi-terabyte files, and larger frames barely improve compression at
+  level 3.
 - **Checksums:** enable frame checksums, so that damaged data is detected.
 - **Name:** `<name>.chunk<N>.jsonl.zst`. A directory must not contain both the
   `.jsonl` and the `.jsonl.zst` version of a chunk.
@@ -80,7 +81,7 @@ from pyzstd import CParameter, SeekableZstdFile
 
 options = {CParameter.compressionLevel: 3, CParameter.checksumFlag: 1}
 with open("web.chunk0.jsonl", "rb") as src, SeekableZstdFile(
-    "web.chunk0.jsonl.zst", "w", level_or_option=options, max_frame_content_size=4 << 20
+    "web.chunk0.jsonl.zst", "w", level_or_option=options, max_frame_content_size=16 << 20
 ) as dst:
     while data := src.read(1 << 20):
         dst.write(data)
