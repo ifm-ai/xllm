@@ -16,3 +16,4 @@ blobfile
 einops
 ninja
 packaging
+zstandard

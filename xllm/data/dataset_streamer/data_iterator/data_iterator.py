@@ -109,7 +109,10 @@ class JSONLFolderIterator(DataIterator):
     def _assign_data(self, path: str):
         path = path.strip()
         assert os.path.isdir(path), path
-        fnames = [x for x in os.listdir(path) if re.fullmatch(r".*chunk\.?\d+.*\.jsonl", x)]
+        fnames = [x for x in os.listdir(path) if re.fullmatch(r".*chunk\.?\d+.*\.jsonl(\.zst)?", x)]
+        both = sorted(x for x in fnames if f"{x}.zst" in fnames)
+        if both:
+            raise ValueError(f"Files present both uncompressed and as .zst in {path}: {both}")
         all_files = [os.path.join(path, fname) for fname in sorted(fnames)]
         if not all_files:
             raise FileNotFoundError(f"No chunk JSONL files found in directory: {path}")
@@ -136,6 +139,11 @@ class JSONLFolderIterator(DataIterator):
             self.reader_world_rank = self.world_rank
             self.reader_world_size = self.world_size
             self.assignment_mode = "all_files_modulo_rank"
+
+        # Opening a .zst checks its seek table: fail now, not when training reaches the file.
+        for fpath in self.files:
+            if fpath.endswith(".zst"):
+                JSONLReader(fpath, self.reader_world_rank, self.reader_world_size).close()
 
     def start(self):
         pass
