@@ -79,3 +79,12 @@ def span_rejection(y: Tensor, streams: Tensor, heads: int, eps: float, ridge: fl
     coef = torch.linalg.solve(system, gram[..., 0, 2:])
     weights = torch.cat([torch.ones_like(size), (along * coef).sum(-1, keepdim=True) / size, -coef], -1)
     return (weights.unsqueeze(-2) @ s).squeeze(-2).flatten(-2).to(y.dtype)
+
+
+class OrthoIdentityHyperConnectionWrite(IdentityHyperConnectionWrite):
+    """iHC write of an output without its part in the span of the streams (https://arxiv.org/abs/2505.11881)."""
+
+    def forward(self, y: Tensor, context: IHCWriteContext) -> Tensor:
+        if not isinstance(context, IHCWriteContext):
+            raise TypeError("iHC write requires the context returned by its read")
+        return ihc_write(span_rejection(y, context.streams, self.n_local_heads, self.eps), context)

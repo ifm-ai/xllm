@@ -1,4 +1,5 @@
 from .ihc import (
     IdentityHyperConnectionRead,
-    IdentityHyperConnectionWrite
+    IdentityHyperConnectionWrite,
+    OrthoIdentityHyperConnectionWrite
 )

@@ -5,6 +5,9 @@ import pytest
 import torch
 
 import tests.health.helpers as helpers  # before any other xllm import
+from xllm.modules.fused_ops import ihc_write
+from xllm.modules.residual import build_residual, num_params_in_residual
+from xllm.modules.residual.hc import IdentityHyperConnectionRead, OrthoIdentityHyperConnectionWrite
 from xllm.modules.residual.hc.ihc import SPAN_RIDGE, span_rejection
 from xllm.modules.residual.ortho import OrthoResidualWrite
 from xllm.modules.rms_norm import GroupRMSNorm
@@ -73,3 +76,18 @@ def test_gradients():
     y = torch.randn(2, 8, dtype=torch.float64, requires_grad=True)
     streams = torch.randn(2, 4, 8, dtype=torch.float64, requires_grad=True)
     assert torch.autograd.gradcheck(lambda y, streams: span_rejection(y, streams, 2, EPS), (y, streams))
+
+
+@pytest.mark.parametrize('heads', [1, 4])
+def test_write(heads):
+    read, write = build_residual('ihc_ortho', DIM, 4, heads, EPS, backend='torch')
+    assert isinstance(read, IdentityHyperConnectionRead) and isinstance(write, OrthoIdentityHyperConnectionWrite)
+    assert not list(write.parameters())
+    assert num_params_in_residual('ihc_ortho', DIM, 4, heads) == sum(p.numel() for p in read.parameters())
+    with torch.no_grad():
+        read.bias.normal_()
+    streams, y = torch.randn(2, 3, 4, DIM), torch.randn(2, 3, DIM)
+    _, ctx = read(streams)
+    assert torch.equal(write(y, ctx), ihc_write(span_rejection(y, streams, heads, EPS), ctx))
+    with pytest.raises(TypeError, match='context returned by its read'):
+        write(y, streams)
