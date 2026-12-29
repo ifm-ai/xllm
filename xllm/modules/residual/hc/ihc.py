@@ -8,6 +8,8 @@ from xllm.optim.muon_spec import register_muon
 from xllm.utils import get_init_fn
 from .hc import HyperConnectionRead, HyperConnectionWrite
 
+SPAN_RIDGE = 1e-4
+
 
 def _separate_generator(device: torch.device) -> torch.Generator:
     """Seeded from the global random state, but leaves it alone: under the same seed, the other weights of the model
@@ -55,3 +57,25 @@ class IdentityHyperConnectionWrite(HyperConnectionWrite):
         return 'dim={}, width={}, heads={} ({}), head_dim={}, eps={}'.format(
             self.model_dim, self.width, self.n_heads, self.n_local_heads, self.head_dim, self.eps
         )
+
+
+def span_rejection(y: Tensor, streams: Tensor, heads: int, eps: float, ridge: float = SPAN_RIDGE) -> Tensor:
+    """Remove from each head of y [..., D] its part in the span of that head's slices of the four streams [..., 4, D].
+
+    The part along the mean stream goes entirely. The parts along the three contrasts between the streams go up to
+    a ridge of `ridge` times the size of the mean stream, which keeps the solve well posed while the streams are close.
+    """
+    dtype = torch.promote_types(streams.dtype, torch.float32)
+    a, b, c, d = streams.to(dtype).unflatten(-1, (heads, -1)).unbind(-3)
+    mean = ((a + b) + (c + d)) / 4
+    size = mean.square().sum(-1, keepdim=True) + eps * mean.shape[-1]
+    u = y.to(dtype).unflatten(-1, (heads, -1))
+    u = u - mean * ((u * mean).sum(-1, keepdim=True) / size)
+    s = torch.stack([u, mean, ((a - b) + (c - d)) / 2, ((a + b) - (c + d)) / 2, ((a - b) - (c - d)) / 2], -2)
+    gram = s @ s.mT
+    along = gram[..., 1, 2:]
+    system = gram[..., 2:, 2:] - along.unsqueeze(-1) * along.unsqueeze(-2) / size.unsqueeze(-1)
+    system = system + ridge * size.unsqueeze(-1) * torch.eye(3, dtype=dtype, device=gram.device)
+    coef = torch.linalg.solve(system, gram[..., 0, 2:])
+    weights = torch.cat([torch.ones_like(size), (along * coef).sum(-1, keepdim=True) / size, -coef], -1)
+    return (weights.unsqueeze(-2) @ s).squeeze(-2).flatten(-2).to(y.dtype)
