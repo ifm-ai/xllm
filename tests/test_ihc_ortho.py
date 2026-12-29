@@ -11,13 +11,16 @@ from tests.test_ihc import BLOCKS, block_id, conf, loss_and_grads, one_rank  # n
 from xllm.config import SlurmConf, TrainerConf
 from xllm.modules.fused_ops import ihc_write
 from xllm.modules.residual import build_residual, num_params_in_residual
-from xllm.modules.residual.hc import IdentityHyperConnectionRead, OrthoIdentityHyperConnectionWrite
+from xllm.modules.residual.hc import (
+    IdentityHyperConnectionRead, IdentityHyperConnectionWrite, OrthoIdentityHyperConnectionWrite
+)
 from xllm.modules.residual.hc.ihc import SPAN_RIDGE, span_rejection
 from xllm.modules.residual.ortho import OrthoResidualWrite
 from xllm.modules.rms_norm import GroupRMSNorm
 
 EPS = 1e-6
 DIM = 24
+BRANCH_OUT = ('.wo.weight', '.fc2.weight')
 MOE = dict(num_experts=4, num_activated_experts=2, expert_inter_dim=8, num_dense_layers=0)
 
 
@@ -124,6 +127,40 @@ def test_gates_get_gradients_on_cpu(routing, monkeypatch):
     gates = [p.grad for n, p in model.named_parameters() if '.res_read.' in n]
     assert len(gates) == 2 * 2 * 3
     assert all(g is not None and g.isfinite().all() and g.any() for g in gates)
+
+
+def eval_loss_and_grads(branch_scale=1.0, residual_eps=None, **kwargs):
+    """Loss of the eval logits and its gradients, with the gates moved off their start. The gradients of the scaled
+    branch outputs are returned as those of the unscaled weights."""
+    model = helpers.tiny_transformer(2, residual_stream_width=4, residual_heads=2, hc_backend='torch', **kwargs)
+    with torch.no_grad():
+        for m in model.modules():
+            if isinstance(m, IdentityHyperConnectionRead):
+                m.bias.normal_()
+                m.scale.fill_(1.0)
+        for n, p in model.named_parameters():
+            if n.endswith(BRANCH_OUT):
+                p.mul_(branch_scale)
+    for m in model.modules():
+        if residual_eps is not None and isinstance(m, (IdentityHyperConnectionRead, IdentityHyperConnectionWrite)):
+            m.eps = residual_eps
+    logits = model.eval()(helpers.TOKENS, multi_segments=False)[0].float()
+    loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), helpers.TARGETS.flatten())
+    loss.backward()
+    return loss, {n: p.grad * (branch_scale if n.endswith(BRANCH_OUT) else 1.0) for n, p in model.named_parameters()}
+
+
+@pytest.mark.parametrize('residual_func', ['ihc', 'ihc_ortho'])
+def test_embed_multiplier_is_the_branch_scale(residual_func, monkeypatch):
+    """Complete(d)P's depth factor c as model.embed_multiplier = 1 / c: bit for bit the model whose branch outputs
+    are scaled by c, because the read and the orthogonal write take the eps of the norms that read the streams."""
+    monkeypatch.setattr(GroupRMSNorm, 'forward', helpers.cpu_rms_norm_forward)
+    want_loss, want = eval_loss_and_grads(branch_scale=0.5, residual_func=residual_func)
+    loss, grads = eval_loss_and_grads(residual_func=residual_func, embed_multiplier=2.0)
+    assert torch.equal(loss, want_loss)
+    assert [n for n in want if not torch.equal(grads[n], want[n])] == []
+    _, grads = eval_loss_and_grads(residual_func=residual_func, embed_multiplier=2.0, residual_eps=EPS)
+    assert any(not torch.equal(grads[n], want[n]) for n in want)
 
 
 @requires_cuda
