@@ -17,6 +17,8 @@ from xllm.modules.residual.hc import (
 from xllm.modules.residual.hc.ihc import SPAN_RIDGE, span_rejection
 from xllm.modules.residual.ortho import OrthoResidualWrite
 from xllm.modules.rms_norm import GroupRMSNorm
+from xllm.optim.muon_spec import split_muon_params
+from xllm.optim.roles import param_roles
 
 EPS = 1e-6
 DIM = 24
@@ -161,6 +163,17 @@ def test_embed_multiplier_is_the_branch_scale(residual_func, monkeypatch):
     assert [n for n in want if not torch.equal(grads[n], want[n])] == []
     _, grads = eval_loss_and_grads(residual_func=residual_func, embed_multiplier=2.0, residual_eps=EPS)
     assert any(not torch.equal(grads[n], want[n]) for n in want)
+
+
+@pytest.mark.parametrize('residual_func', ['ihc', 'ihc_ortho'])
+def test_only_muon_matrices_have_no_role(residual_func):
+    model = helpers.tiny_transformer(2, residual_func=residual_func, residual_stream_width=4, residual_heads=2)
+    muon = {id(p) for p in split_muon_params(model)[0]}
+    roles = param_roles(model)
+    assert {n for n, p in model.named_parameters() if roles[id(p)] is None} == \
+        {n for n, p in model.named_parameters() if id(p) in muon}
+    gates = [roles[id(p)] for n, p in model.named_parameters() if n.endswith(('res_read.bias', 'res_read.scale'))]
+    assert gates == ['hidden_vector'] * 8
 
 
 @requires_cuda

@@ -5,6 +5,7 @@ from torch import Tensor, nn
 
 from xllm.modules.fused_ops import IHCWriteContext, ihc_read, ihc_write
 from xllm.optim.muon_spec import register_muon
+from xllm.optim.roles import register_role
 from xllm.utils import get_init_fn
 from .hc import HyperConnectionRead, HyperConnectionWrite
 
@@ -36,6 +37,8 @@ class IdentityHyperConnectionRead(HyperConnectionRead):
         self.bias = nn.Parameter(bias)
         self.scale = nn.Parameter(torch.full((*head_shape, 2), 0.01))
         register_muon(self, "weight", layout="(h i) o", i=fan_in)
+        register_role(self, "bias", "hidden_vector")
+        register_role(self, "scale", "hidden_vector")
 
     def forward(self, streams: Tensor) -> tuple[Tensor, IHCWriteContext]:
         return ihc_read(streams, self.weight, self.bias, self.scale, self.eps, backend=self.backend)
