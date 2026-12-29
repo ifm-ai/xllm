@@ -57,6 +57,26 @@ def test_malformed_chat_record_is_skipped_before_tokenization():
     assert builder.build(instance, _FailingChatTokenizer()) is None
 
 
+class _AssistantTrackerErrorTokenizer:
+    bos_id = 1
+    eos_id = 2
+
+    def apply_chat_template(self, conversation, **kwargs):
+        raise ValueError("AssistantTracker should not be reused before closed")
+
+
+def test_chat_template_assistant_tracker_error_propagates():
+    builder = ChatTemplateFeatureBuilder("chat_assistant", conversation_key="conversation")
+    instance = Instance(
+        raw_data={"conversation": [{"role": "user", "content": "hello"}]},
+        filename="chat.jsonl",
+        file_pos=0,
+        line_num=9,
+    )
+
+    _assert_raises(ValueError, lambda: builder.build(instance, _AssistantTrackerErrorTokenizer()))
+
+
 class _AlwaysSkippingStreamer:
     def iter_raw(self):
         line_num = 0
