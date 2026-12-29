@@ -1,10 +1,14 @@
 """iHC with an orthogonal write, residual_func ihc_ortho. The GPU-only packages are stood in for on CPU."""
 import itertools
+from dataclasses import fields, is_dataclass
 
 import pytest
 import torch
 
 import tests.health.helpers as helpers  # before any other xllm import
+from tests.ihc_utils import requires_cuda
+from tests.test_ihc import BLOCKS, block_id, conf, loss_and_grads, one_rank  # noqa: F401 (fixture)
+from xllm.config import SlurmConf, TrainerConf
 from xllm.modules.fused_ops import ihc_write
 from xllm.modules.residual import build_residual, num_params_in_residual
 from xllm.modules.residual.hc import IdentityHyperConnectionRead, OrthoIdentityHyperConnectionWrite
@@ -14,6 +18,7 @@ from xllm.modules.rms_norm import GroupRMSNorm
 
 EPS = 1e-6
 DIM = 24
+MOE = dict(num_experts=4, num_activated_experts=2, expert_inter_dim=8, num_dense_layers=0)
 
 
 @pytest.fixture(autouse=True)
@@ -91,3 +96,43 @@ def test_write(heads):
     assert torch.equal(write(y, ctx), ihc_write(span_rejection(y, streams, heads, EPS), ctx))
     with pytest.raises(TypeError, match='context returned by its read'):
         write(y, streams)
+
+
+@pytest.mark.parametrize('kwargs', [
+    dict(residual_stream_width=1), dict(residual_heads=None), dict(residual_heads=3), dict(ddp_backend='fsdp1'),
+    dict(fused_block=True)])
+def test_config_refuses(kwargs):
+    conf(residual_func='ihc_ortho')
+    with pytest.raises(AssertionError):
+        conf(residual_func='ihc_ortho', **kwargs)
+
+
+def test_config_refuses_model_parallel():
+    args = {f.name: f.type() for f in fields(TrainerConf) if is_dataclass(f.type)}
+    args.update(slurm=SlurmConf(), model=conf(residual_func='ihc_ortho'))
+    TrainerConf(**args)
+    with pytest.raises(AssertionError, match='ihc does not support model parallel'):
+        TrainerConf(**args, model_parallel_size=2)
+
+
+@pytest.mark.parametrize('routing', [{}, MOE, dict(MOE, num_values=4, num_activated_values=2)], ids=['dense', 'moe', 'mova'])
+def test_gates_get_gradients_on_cpu(routing, monkeypatch):
+    monkeypatch.setattr(GroupRMSNorm, 'forward', helpers.cpu_rms_norm_forward)
+    model = helpers.tiny_transformer(
+        2, residual_func='ihc_ortho', residual_stream_width=4, residual_heads=2, hc_backend='torch', **routing)
+    model.eval()(helpers.TOKENS, multi_segments=False)[0].float().square().mean().backward()
+    gates = [p.grad for n, p in model.named_parameters() if '.res_read.' in n]
+    assert len(gates) == 2 * 2 * 3
+    assert all(g is not None and g.isfinite().all() and g.any() for g in gates)
+
+
+@requires_cuda
+@pytest.mark.usefixtures('one_rank')
+@pytest.mark.parametrize('kwargs', [*BLOCKS, pytest.param(dict(residual_heads=4), id='multi-head')], ids=block_id)
+def test_blocks(kwargs):
+    model, _, loss, grads = loss_and_grads(conf(residual_func='ihc_ortho', **kwargs))
+    assert any(isinstance(m, OrthoIdentityHyperConnectionWrite) for m in model.modules())
+    assert model.num_parameters()[0] == sum(p.numel() for p in model.parameters())
+    gates = [g for n, g in grads.items() if '.res_read.' in n]
+    assert len(gates) == 2 * 2 * 3
+    assert loss == loss and all(g is not None and g.isfinite().all() and g.any() for g in gates)
