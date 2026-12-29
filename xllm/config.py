@@ -238,9 +238,9 @@ class ModelConf(Config):
     layernorm_eps: float = 1e-5
     rmsnorm_eps: float = 1e-6
     apply_rmsnorm: bool = False  # True = RMSNorm, False = LayerNorm
-    residual_func: str = "base"  # 'base' for addition, 'ortho' for orthogonal residuals, 'ihc' for identity hyper-connections.
-    residual_heads: Optional[int] = None  # Independent feature groups for 'ortho' and 'ihc'.
-    residual_stream_width: int = 1  # Four streams for 'ihc', one for 'base' and 'ortho'.
+    residual_func: str = "base"  # 'base' for addition, 'ortho' for orthogonal residuals, 'ihc' for identity hyper-connections, 'ihc_ortho' for both.
+    residual_heads: Optional[int] = None  # Independent feature groups for 'ortho', 'ihc' and 'ihc_ortho'.
+    residual_stream_width: int = 1  # Four streams for 'ihc' and 'ihc_ortho', one for 'base' and 'ortho'.
     hc_backend: str = 'triton'  # Hyper-connection read and write backend: torch or triton.
     # Rope base
     rope_base: float = 100000  # RoPE frequency base
@@ -306,8 +306,8 @@ class ModelConf(Config):
 
         assert self.attn_act_func in ['softmax', 'softdelta']
         assert self.attn_gate_func in ['silu', 'softplus']
-        assert self.residual_func in ['base', 'ortho', 'ihc']
-        if self.residual_func == 'ihc':
+        assert self.residual_func in ['base', 'ortho', 'ihc', 'ihc_ortho']
+        if self.residual_func in ('ihc', 'ihc_ortho'):
             assert self.residual_stream_width == 4, 'ihc kernels are written for 4 streams: requires residual_stream_width=4'
             assert self.residual_heads is not None and self.residual_heads > 0, 'ihc requires positive residual_heads'
             assert self.model_dim % self.residual_heads == 0, 'ihc requires residual_heads to divide model_dim'
@@ -593,7 +593,8 @@ class TrainerConf(Config):
         assert self.seq_len % self.model.chunk_size == 0, f"{self.seq_len}/{self.model.chunk_size}"
         assert self.valid.seq_len % self.model.chunk_size == 0, f"{self.valid.seq_len}/{self.model.chunk_size}"
 
-        assert self.model.residual_func != 'ihc' or self.model_parallel_size == 1, "ihc does not support model parallel."
+        assert self.model.residual_func not in ('ihc', 'ihc_ortho') or self.model_parallel_size == 1, \
+            "ihc does not support model parallel."
         assert self.model.num_heads % self.model_parallel_size == 0, f"{self.model.num_heads}/{self.model_parallel_size}"
         assert self.model.layernorm_num_groups == 1 or self.model.layernorm_num_groups % self.model_parallel_size == 0, \
             f"{self.model.layernorm_num_groups}/{self.model_parallel_size}"
