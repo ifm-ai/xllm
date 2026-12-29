@@ -1,4 +1,4 @@
-from typing import Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 import torch
 from torch import Tensor
 from torch import nn
@@ -64,29 +64,56 @@ class TransformerOutputLayer(nn.Module):
         register_role(self.final_norm, "weight", "final_norm")
         register_role(self.final_norm, "bias", "final_norm")
         register_role(self.output, "weight", "readout")
+        # multi-token prediction (xllm/modules/mtp.py): a final norm per module, next to the shared output weight so
+        # that they are gathered with this layer; empty without it
+        self.mtp_norms = nn.ModuleList(
+            norm_cls(
+                cfg.model_dim,
+                num_groups=cfg.layernorm_num_groups,
+                elementwise_affine=cfg.norm_affine,
+                eps=norm_eps,
+                memory_efficient=cfg.memory_efficient_norm
+            ) for _ in range(cfg.mtp_depth)
+        )
+        for mtp_norm in self.mtp_norms:
+            register_role(mtp_norm, "weight", "final_norm")
+            register_role(mtp_norm, "bias", "final_norm")
+
+    def _loss(self, norm: nn.Module, x: Tensor, y: Tensor, mask: Optional[Tensor]) -> Tensor:
+        return TransformerOutputLayerFunction.apply(
+            x,
+            y,
+            mask,
+            norm.weight,
+            norm.bias,
+            norm.groups_per_partition,
+            self.output.weight,
+            norm.eps,
+            self.apply_rmsnorm,
+            norm.gather_input,
+            self.recompute_logits,
+        )
+
+    def mtp_loss(self, k: int, x: Tensor, y: Tensor, mask: Tensor) -> Tensor:
+        """The token losses of multi-token prediction module k, with its final norm: one more call of the fused
+        loss, so that each loss gets its own (uniform) gradient scale in backward."""
+        return self._loss(self.mtp_norms[k - 1], x, y, mask)
 
     def forward(
         self,
         x: Tensor,
         y: Optional[Tensor],
         mask: Optional[Tensor] = None,
+        mtp: Optional[Callable[[nn.Module], List[Tensor]]] = None,
     ):
+        """mtp: in training only, runs the multi-token prediction modules inside this forward, where the norms are
+        gathered, and returns their token losses; then the token losses are returned as (main, mtp(self))."""
         if self.training:
             assert y is not None
-            fn = TransformerOutputLayerFunction
-            return fn.apply(
-                x,
-                y,
-                mask,
-                self.final_norm.weight,
-                self.final_norm.bias,
-                self.final_norm.groups_per_partition,
-                self.output.weight,
-                self.final_norm.eps,
-                self.apply_rmsnorm,
-                self.final_norm.gather_input,
-                self.recompute_logits,
-            )
+            loss = self._loss(self.final_norm, x, y, mask)
+            if mtp is None:
+                return loss
+            return loss, mtp(self)
 
         x = self.final_norm(x)
         if not self.final_norm.gather_input:
