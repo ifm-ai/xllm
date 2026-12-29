@@ -11,6 +11,7 @@ from xllm.modules.residual import num_params_in_residual
 from xllm.config import ModelConf
 from xllm.metrics import health
 from xllm.models.fused_blocks import TransformerMoEBlockFunction
+from xllm.models.fused_blocks.moe import DispatchPrefetch
 from xllm.models.blocks.mha_ffn import (
     mha_num_params,
     mha_non_matmul_flops_per_token
@@ -33,6 +34,7 @@ class TransformerMoEBlock(nn.Module):
         self.recompute_fc1_out = cfg.recompute_fc1_out
         self.recompute_fc3_out = cfg.recompute_fc3_out
         self.recompute_router = cfg.recompute_router
+        self.moe_keep_dispatched = cfg.moe_keep_dispatched
         self.dropout = cfg.dropout
         self.apply_nope = cfg.apply_nope_in_causal_attn
         self.apply_causal_conv = cfg.apply_conv_in_causal_attn
@@ -89,12 +91,14 @@ class TransformerMoEBlock(nn.Module):
         deterministic: bool = True,
         cache: Optional[Tuple[Tuple[Tensor, Tensor, int],
                               Tuple[Tensor, Tensor, Tensor]]] = None,
+        experts_gathered: bool = False,
+        prefetch: Optional[DispatchPrefetch] = None,
     ) -> Tuple[Tensor, Optional[Tensor], Optional[Any]]:
         if self.fused_block and self.training:
             fn = TransformerMoEBlockFunction
-            return fn.apply(
+            block = lambda x, expert_w1, expert_w2, expert_w3: fn.apply(
                 self.layer_id,
-                streams,
+                x,
                 None if self.apply_nope else freqs_cis,
                 bos_mask,
                 segments,
@@ -124,9 +128,7 @@ class TransformerMoEBlock(nn.Module):
                 self.moe.fc3.weight if self.moe.fc3 is not None else None,
                 self.moe.router.weight,
                 self.moe.n_experts,
-                self.moe.n_local_experts,
-                self.moe.expert_start_idx,
-                self.moe.expert_end_idx,
+                self.moe.dispatcher,
                 self.moe.topk,
                 self.moe.permutation_backend,
                 self.moe.router.score_func,
@@ -134,9 +136,9 @@ class TransformerMoEBlock(nn.Module):
                 self.moe.router.bias_update_rate,
                 self.moe.router.scaling_factor,
                 moe_router_load_balancing_type,
-                self.moe.experts.weight1,
-                self.moe.experts.weight2,
-                self.moe.experts.weight3,
+                expert_w1,
+                expert_w2,
+                expert_w3,
                 self.moe.experts.backend,
                 self.dropout,
                 self.attention.attention_dropout,
@@ -155,7 +157,14 @@ class TransformerMoEBlock(nn.Module):
                 self.recompute_fc1_out,
                 self.recompute_fc3_out,
                 self.recompute_router,
+                self.moe_keep_dispatched,
+                prefetch.slot() if prefetch is not None else None,
             )
+            if experts_gathered:
+                # the caller runs this layer as the experts' forward (see Transformer.run_layer)
+                return block(streams, self.moe.experts.weight1, self.moe.experts.weight2, self.moe.experts.weight3)
+            # the experts run inside the fused block: run it as their forward, for their FSDP unit
+            return self.moe.experts.run_fused(block, streams)
 
         streams, cache = self.attention(
             streams, freqs_cis, bos_mask, segments, attn_stability_control, deterministic, cache
