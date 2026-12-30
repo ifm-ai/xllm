@@ -177,14 +177,15 @@ def test_gekko_and_hare_layers_log_the_tensors_their_mixer_computed(monkeypatch,
         assert stats(metrics, f"gekko_stats/{layer}/sca_key_l2") == summary(
             normed_key.unflatten(-1, (attention.local_kv_heads, -1)).norm(dim=-1))
         branch = per_head(attention.sliding_chunk_attention, values)  # the stand-in kernels return this and twice it
-        rms = math.sqrt(mean(branch.norm(dim=-1).square().sum(), branch.numel()))  # one energy per token, then summed
+        rms = math.sqrt(branch.norm(dim=-1).square().sum(dtype=torch.float64).item() / branch.numel())
         assert metrics[f"gekko_stats/{layer}/sca_rms"] == rms
         assert metrics[f"gekko_stats/{layer}/awk_rms"] == 2 * rms
         assert metrics[f"gekko_stats/{layer}/awk_energy_fraction"] == 0.8  # 4 / (1 + 4)
         assert metrics[f"gekko_stats/{layer}/awk_live_fraction"] == 1.0  # the stand-in gives every token a memory
         gate = GATES[attention.attn_gate_fn](seen["gate", layer_idx])
         assert stats(metrics, f"gekko_stats/{layer}/output_gate") == summary(gate)
-        assert metrics[f"gekko_stats/{layer}/output_gate/near_zero_fraction"] == summary(gate.abs().lt(1e-3).float())[0]
+        near_zero = gate.abs().lt(1e-3).sum().item()
+        assert metrics[f"gekko_stats/{layer}/output_gate/near_zero_fraction"] == near_zero / gate.numel()
 
 
 @pytest.mark.parametrize("efficient", ["gekko", "hare"])

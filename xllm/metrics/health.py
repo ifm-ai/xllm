@@ -506,26 +506,12 @@ class HealthMetricCollector:
         else:  # Some CP ranks have no update (for example, a single cold-start chunk).
             zero = sca.new_zeros((), dtype=torch.float32)
             layer_stats["awk_update_ratio"] = (zero, zero + float("inf"), zero - float("inf"), 0)
-        # One energy per token. The AWM writes exact zeros where a token has no memory to read (the first one
-        # to two chunks of its document), so the two branches are compared on the other tokens only.
-        sca_energy, awk_energy = (
-            torch.linalg.vector_norm(branch.detach(), dim=-1, dtype=torch.float32).square() for branch in (sca, awk)
-        )
-        live = awk_energy > 0
-        for name, energy in (
-            ("sca_squared", sca_energy), ("awk_squared", awk_energy), ("sca_live_squared", sca_energy * live),
-        ):
-            total = energy.sum()
-            # Only sum/count are used; avoid a full FP32 activation copy for RMS.
-            layer_stats[name] = (total, total, total, sca.numel())
         layer_stats["output_gate"] = self._local_stats(output_gate)
-        for name, mask in (
-            ("gate_near_zero", output_gate.detach().abs().lt(1e-3)),
-            ("awk_live", live),
-        ):
-            # Only sum/count are consumed for fractions, not coordinate extrema.
-            count = mask.sum(dtype=torch.float32)
-            layer_stats[name] = (count, count, count, mask.numel())
+        # Each branch's L2 per token and the number of closed gate entries; the flush reduces every layer's at once.
+        layer_stats["branches"] = (
+            *(torch.linalg.vector_norm(branch.detach(), dim=-1, dtype=torch.float32) for branch in (sca, awk)),
+            output_gate.detach().abs().lt_(1e-3).sum(dtype=torch.float32), sca.shape[-1],
+        )
 
     def _fsdp2_matrix_norms(self, model: Any) -> _FSDP2MatrixNorms:
         if self.fsdp2_matrix_norms is not None:
@@ -1066,6 +1052,7 @@ class HealthMetricCollector:
                         qk_stats[f"{name}_vector_l2"],
                     ))
 
+        gekko_branches = [self.gekko_stats_records[layer_idx].pop("branches") for layer_idx in self.gekko_stats_layers]
         if self.enable_gekko_stats:
             for layer_idx in self.gekko_stats_layers:
                 layer_stats = self.gekko_stats_records[layer_idx]
@@ -1096,6 +1083,17 @@ class HealthMetricCollector:
             counts = torch.cat((counts, logits_count.reshape(1)))
             mins = torch.cat((mins, logits_minimum.reshape(1)))
             maxs = torch.cat((maxs, logits_maximum.reshape(1)))
+        gekko_start = sums.numel()
+        if gekko_branches:
+            sca_l2, awk_l2, near_zero, widths = zip(*gekko_branches)
+            # Energy per layer and token. The AWM writes exact zeros where a token has no memory to read (the first
+            # one to two chunks of its document), so the branches are compared on the other tokens only.
+            sca_energy, awk_energy = energy = torch.stack((*sca_l2, *awk_l2)).view(2, len(widths), -1).square_()
+            live = awk_energy > 0
+            sums = torch.cat((
+                sums, energy.sum(-1, dtype=torch.float64).flatten(), (sca_energy * live).sum(-1, dtype=torch.float64),
+                live.sum(-1, dtype=torch.float64), sums.new_full(live.shape[:1], live.shape[1]), torch.stack(near_zero),
+            ))
         # Every rank records the same parameters in the same order, so blocks pack identically.
         matrix_names, routed_norms = [], []
         for names, _, routed in self.matrix_norm_blocks:
@@ -1145,26 +1143,15 @@ class HealthMetricCollector:
                 (prefix for prefix, _, _ in entries),
                 reduced_counts[:num_stat_entries].cpu().tolist(),
             ))
-            for layer_idx in self.gekko_stats_layers:
+            rows = reduced_sums[gekko_start:matrix_squared_l2_start].view(6, -1).T.tolist()
+            for layer_idx, width, row in zip(self.gekko_stats_layers, widths, rows):
+                sca, awk, sca_live, live, tokens, near_zero = row
                 prefix = f"gekko_stats/layer_{layer_idx:03d}"
-                sca_squared, awk_squared, sca_live_squared, live_fraction = (
-                    metrics.pop(f"{prefix}/{name}/mean")
-                    for name in ("sca_squared", "awk_squared", "sca_live_squared", "awk_live")
-                )
-                metrics[f"{prefix}/sca_rms"] = math.sqrt(sca_squared)
-                # The means are over every token; dividing by the live share leaves the tokens without a memory out.
-                metrics[f"{prefix}/awk_rms"] = (
-                    math.sqrt(awk_squared / live_fraction) if live_fraction > 0 else float("nan")
-                )
-                total_energy = sca_live_squared + awk_squared
-                metrics[f"{prefix}/awk_energy_fraction"] = (
-                    awk_squared / total_energy if total_energy > 0 else float("nan")
-                )
-                metrics[f"{prefix}/awk_live_fraction"] = live_fraction
-                for name in ("sca_squared", "awk_squared", "sca_live_squared", "awk_live", "gate_near_zero"):
-                    for stat in ("min", "max"):
-                        del metrics[f"{prefix}/{name}/{stat}"]
-                metrics[f"{prefix}/output_gate/near_zero_fraction"] = metrics.pop(f"{prefix}/gate_near_zero/mean")
+                metrics[f"{prefix}/sca_rms"] = math.sqrt(sca / (tokens * width))
+                metrics[f"{prefix}/awk_rms"] = math.sqrt(awk / (live * width)) if live else float("nan")
+                metrics[f"{prefix}/awk_energy_fraction"] = awk / (sca_live + awk) if live else float("nan")
+                metrics[f"{prefix}/awk_live_fraction"] = live / tokens
+                metrics[f"{prefix}/output_gate/near_zero_fraction"] = near_zero / entry_counts[f"{prefix}/output_gate"]
                 ratio_count = entry_counts[f"{prefix}/awk_update_ratio"]
                 metrics[f"{prefix}/awk_update_ratio/count"] = ratio_count
                 if ratio_count == 0:
