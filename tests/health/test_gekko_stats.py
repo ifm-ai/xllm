@@ -6,6 +6,7 @@ import torch
 
 from tests.health.helpers import stats
 from xllm.metrics.health import HealthMetricCollector
+from xllm.modules.adaptive_working_memory import AdaptiveWorkingMemory
 
 # The Gekko hooks run inside fused CUDA kernels, so the statistics tests feed the collector exactly the
 # tensors the hooks pass, shaped (batch, seq, heads, head_dim).
@@ -40,6 +41,9 @@ RATIOS = (torch.tensor([0.25, 0.75]), torch.tensor([0.5]))  # one call per AWM m
 SCA = torch.full((1, 2, 8), 3.0)  # (batch, seq, heads * v): RMS 3
 AWK = torch.full((1, 2, 8), 4.0)  # RMS 4
 GATE = torch.tensor([[[0.0, 0.0005, 0.5, -2.0]]])  # 2 of 4 within 1e-3 of zero
+# Four tokens of which the first two have no memory to read: the AWM hands back exact zeros for them.
+SCA_PART = torch.tensor([[[7.0] * 4, [7.0] * 4, [1.0] * 4, [1.0] * 4]])  # RMS 5 over all four, 1 over the last two
+AWK_PART = torch.tensor([[[0.0] * 4, [0.0] * 4, [2.0] * 4, [0.0, 0.0, 0.0, 4.0]]])  # RMS 2 over the last two
 
 
 def _record_layer(collector, layer_idx=0, ratios=RATIOS, sca=SCA, awk=AWK):
@@ -78,8 +82,60 @@ def test_branch_energy_and_gate_metrics():
     assert metrics[f"{PREFIX}/sca_rms"] == pytest.approx(3.0)
     assert metrics[f"{PREFIX}/awk_rms"] == pytest.approx(4.0)
     assert metrics[f"{PREFIX}/awk_energy_fraction"] == pytest.approx(16 / 25)
+    assert metrics[f"{PREFIX}/awk_live_fraction"] == 1.0
     assert stats(metrics, f"{PREFIX}/output_gate") == pytest.approx([-1.4995 / 4, -2.0, 0.5])
     assert metrics[f"{PREFIX}/output_gate/near_zero_fraction"] == 0.5
+
+
+def test_tokens_without_a_memory_are_left_out_of_the_awk_metrics():
+    collector = _collector()
+    _record_layer(collector, sca=SCA_PART, awk=AWK_PART)
+
+    metrics = _flush(collector)
+
+    assert metrics[f"{PREFIX}/awk_live_fraction"] == 0.5
+    assert metrics[f"{PREFIX}/sca_rms"] == 5.0  # the SCA attends on every token
+    assert metrics[f"{PREFIX}/awk_rms"] == 2.0
+    assert metrics[f"{PREFIX}/awk_energy_fraction"] == 0.8  # 4 / (1 + 4) on the last two; 2 / (25 + 2) over all four
+
+
+def test_awk_metrics_are_undefined_when_no_token_has_a_memory():
+    collector = _collector()
+    _record_layer(collector, awk=torch.zeros_like(AWK))
+
+    metrics = _flush(collector)
+
+    assert metrics[f"{PREFIX}/awk_live_fraction"] == 0.0
+    assert metrics[f"{PREFIX}/sca_rms"] == pytest.approx(3.0)
+    assert math.isnan(metrics[f"{PREFIX}/awk_rms"]) and math.isnan(metrics[f"{PREFIX}/awk_energy_fraction"])
+
+
+def test_the_awm_writes_zeros_exactly_where_a_token_has_no_memory():
+    """The collector leans on this: a chunk reads the memory of the chunks up to two back, of its own document."""
+    segment_idx = torch.tensor([
+        [0] * 32,                       # one document
+        [0] * 6 + [1] * 10 + [2] * 16,  # documents starting at 0, mid-chunk at 6, and on a chunk boundary at 16
+    ])
+    has_memory = torch.tensor([
+        [False] * 8 + [True] * 24,
+        [False] * 12 + [True] * 4 + [False] * 8 + [True] * 8,
+    ])
+    awm = AdaptiveWorkingMemory(
+        0, n_heads=2, n_kv_heads=1, head_dim=4, v_head_dim=2, chunk_size=4,
+        forget_gate=False, orthogonal_update=False, rmsnorm_eps=1e-6,
+    )
+    torch.manual_seed(0)
+    xq, xk, xv = torch.randn(2, 32, 8), torch.randn(2, 32, 4), torch.randn(2, 32, 2)
+    collector = _collector()
+    collector.record_gekko_query_key_stats(0, Q, K, SQ, sca_key_l2=SK_L2)
+
+    awk = awm(xq, xk, xv, None, None, None, None, None, None, None, segment_idx)[0]
+    collector.record_gekko_branches(0, torch.ones_like(awk), awk, GATE)
+    metrics = _flush(collector)
+
+    assert torch.equal(awk.ne(0).any(dim=-1), has_memory)
+    assert torch.equal(awk.ne(0).all(dim=-1), has_memory)
+    assert metrics[f"{PREFIX}/awk_live_fraction"] == 36 / 64
 
 
 @pytest.mark.parametrize("ratios, expected", [
@@ -104,7 +160,7 @@ def test_gekko_metric_names():
     assert {name[len(PREFIX) + 1:] for name in metrics if name.startswith(PREFIX)} == {
         *(f"sca_query_l2/{s}" for s in STATS), *(f"sca_key_l2/{s}" for s in STATS),
         *(f"output_gate/{s}" for s in STATS), "output_gate/near_zero_fraction",
-        "sca_rms", "awk_rms", "awk_energy_fraction",
+        "sca_rms", "awk_rms", "awk_energy_fraction", "awk_live_fraction",
         *(f"awk_update_ratio/{s}" for s in (*STATS, "count")),
     }
 

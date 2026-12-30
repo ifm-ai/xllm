@@ -17,7 +17,6 @@ from xllm.metrics.matrix_norms import (
     matrix_slices,
     mixer_of,
     packed_squared_l2,
-    squared_l2,
 )
 
 if TYPE_CHECKING:
@@ -507,14 +506,22 @@ class HealthMetricCollector:
         else:  # Some CP ranks have no update (for example, a single cold-start chunk).
             zero = sca.new_zeros((), dtype=torch.float32)
             layer_stats["awk_update_ratio"] = (zero, zero + float("inf"), zero - float("inf"), 0)
-        # Reduce squared coordinates globally before deriving branch RMS/energy share.
-        for name, branch in (("sca_squared", sca), ("awk_squared", awk)):
-            branch_squared_l2 = squared_l2(branch)
+        # One energy per token. The AWM writes exact zeros where a token has no memory to read (the first one
+        # to two chunks of its document), so the two branches are compared on the other tokens only.
+        sca_energy, awk_energy = (
+            torch.linalg.vector_norm(branch.detach(), dim=-1, dtype=torch.float32).square() for branch in (sca, awk)
+        )
+        live = awk_energy > 0
+        for name, energy in (
+            ("sca_squared", sca_energy), ("awk_squared", awk_energy), ("sca_live_squared", sca_energy * live),
+        ):
+            total = energy.sum()
             # Only sum/count are used; avoid a full FP32 activation copy for RMS.
-            layer_stats[name] = (branch_squared_l2, branch_squared_l2, branch_squared_l2, branch.numel())
+            layer_stats[name] = (total, total, total, sca.numel())
         layer_stats["output_gate"] = self._local_stats(output_gate)
         for name, mask in (
             ("gate_near_zero", output_gate.detach().abs().lt(1e-3)),
+            ("awk_live", live),
         ):
             # Only sum/count are consumed for fractions, not coordinate extrema.
             count = mask.sum(dtype=torch.float32)
@@ -1140,18 +1147,23 @@ class HealthMetricCollector:
             ))
             for layer_idx in self.gekko_stats_layers:
                 prefix = f"gekko_stats/layer_{layer_idx:03d}"
-                sca_squared = metrics[f"{prefix}/sca_squared/mean"]
-                awk_squared = metrics[f"{prefix}/awk_squared/mean"]
+                sca_squared, awk_squared, sca_live_squared, live_fraction = (
+                    metrics.pop(f"{prefix}/{name}/mean")
+                    for name in ("sca_squared", "awk_squared", "sca_live_squared", "awk_live")
+                )
                 metrics[f"{prefix}/sca_rms"] = math.sqrt(sca_squared)
-                metrics[f"{prefix}/awk_rms"] = math.sqrt(awk_squared)
-                total_energy = sca_squared + awk_squared
+                # The means are over every token; dividing by the live share leaves the tokens without a memory out.
+                metrics[f"{prefix}/awk_rms"] = (
+                    math.sqrt(awk_squared / live_fraction) if live_fraction > 0 else float("nan")
+                )
+                total_energy = sca_live_squared + awk_squared
                 metrics[f"{prefix}/awk_energy_fraction"] = (
                     awk_squared / total_energy if total_energy > 0 else float("nan")
                 )
-                for name in ("sca_squared", "awk_squared", "gate_near_zero"):
+                metrics[f"{prefix}/awk_live_fraction"] = live_fraction
+                for name in ("sca_squared", "awk_squared", "sca_live_squared", "awk_live", "gate_near_zero"):
                     for stat in ("min", "max"):
                         del metrics[f"{prefix}/{name}/{stat}"]
-                del metrics[f"{prefix}/sca_squared/mean"], metrics[f"{prefix}/awk_squared/mean"]
                 metrics[f"{prefix}/output_gate/near_zero_fraction"] = metrics.pop(f"{prefix}/gate_near_zero/mean")
                 ratio_count = entry_counts[f"{prefix}/awk_update_ratio"]
                 metrics[f"{prefix}/awk_update_ratio/count"] = ratio_count
