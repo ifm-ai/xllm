@@ -103,6 +103,16 @@ def build_lr_fn(cfg: OptimConf, total_steps: int):
             end_ratio=cfg.lr_end_ratio,
         )
     elif cfg.scheduler == 'wsd':
+        # Fail fast on invalid configs: the checks inside lr_wsd only fire on
+        # decay steps, so a bad decay style or an overlapping warmup would
+        # otherwise surface deep into training (or never, under python -O).
+        if cfg.wsd_decay_style not in ("cosine", "linear"):
+            raise ValueError(f"Unknown WSD decay style: {cfg.wsd_decay_style}.")
+        step_to_decay = total_steps - cfg.wsd_decay_duration_steps
+        if cfg.warmup > step_to_decay:
+            raise ValueError(
+                f"LR decay starts at step {step_to_decay}, which is before the end of warm-up at {cfg.warmup}."
+            )
         lr_fn = partial(
             lr_wsd,
             warmup=cfg.warmup,
